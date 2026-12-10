@@ -13,6 +13,15 @@ const config = {
       },
     ],
   },
+  async redirects() {
+    return [
+      {
+        source: '/docs',
+        destination: '/docs/core',
+        permanent: false,
+      },
+    ];
+  },
   async rewrites() {
     return [
       {
