@@ -116,10 +116,10 @@ import { resolveLogLevel, createLoggerContext } from "../utils/logger";
  *
  * ---
  * ## See Also
- * - [Controller Documentation](https://igniterjs.dev/docs/controllers)
- * - [Plugin System](https://igniterjs.dev/docs/plugins)
- * - [Context Patterns](https://igniterjs.dev/docs/context)
- * - [Testing Guide](https://igniterjs.dev/docs/testing)
+ * - [Controller Documentation](https://igniterjs.com/docs/core/controllers)
+ * - [Plugin System](https://igniterjs.com/docs/core/builder)
+ * - [Context Patterns](https://igniterjs.com/docs/core/context)
+ * - [Testing Guide](https://igniterjs.com/docs/core/router)
  */
 export const createIgniterRouter = <
   TContext extends object | ContextCallback,
