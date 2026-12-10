@@ -12,13 +12,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/felipebarcelospro/igniter-router.git",
+    "url": "git+https://github.com/felipebarcelospro/igniter-js.git",
     "directory": "packages/eslint-config"
   },
   "bugs": {
-    "url": "https://github.com/felipebarcelospro/igniter-router/issues"
+    "url": "https://github.com/felipebarcelospro/igniter-js/issues"
   },
-  "homepage": "https://github.com/felipebarcelospro/igniter-router/tree/main/packages/eslint-config#readme",
+  "homepage": "https://igniterjs.com",
   "keywords": [
     "eslint",
     "eslintconfig",
