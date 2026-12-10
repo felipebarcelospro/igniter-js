@@ -73,11 +73,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/igniter-js/igniter-router.git",
+    "url": "git+https://github.com/felipebarcelospro/igniter-js.git",
     "directory": "packages/adapter-opentelemetry"
   },
   "bugs": {
-    "url": "https://github.com/igniter-js/igniter-router/issues"
+    "url": "https://github.com/felipebarcelospro/igniter-js/issues"
   },
-  "homepage": "https://github.com/igniter-js/igniter-router#readme"
+  "homepage": "https://igniterjs.com"
 }
