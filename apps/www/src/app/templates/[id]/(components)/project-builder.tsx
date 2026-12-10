@@ -732,7 +732,7 @@ Ready to build in public and share the journey! Who else is shipping something c
                           <Button
                             onClick={() => {
                               const text = encodeURIComponent(generateSocialPost());
-                              window.open(`https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent('https://igniterjs.dev')}&summary=${text}`, '_blank');
+                              window.open(`https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent('https://igniterjs.com')}&summary=${text}`, '_blank');
                             }}
                             size="sm"
                             variant="outline"
@@ -815,7 +815,7 @@ Ready to build in public and share the journey! Who else is shipping something c
 
                         <Button
                           onClick={() => {
-                            window.open('https://igniterjs.dev/docs', '_blank');
+                            window.open('https://igniterjs.com/docs', '_blank');
                           }}
                           size="sm"
                           variant="outline"
@@ -827,7 +827,7 @@ Ready to build in public and share the journey! Who else is shipping something c
 
                         <Button
                           onClick={() => {
-                            window.open('https://igniterjs.dev/examples', '_blank');
+                            window.open('https://igniterjs.com/templates', '_blank');
                           }}
                           size="sm"
                           variant="outline"
@@ -839,7 +839,7 @@ Ready to build in public and share the journey! Who else is shipping something c
 
                         <Button
                           onClick={() => {
-                            window.open('https://igniterjs.dev/changelog', '_blank');
+                            window.open('https://igniterjs.com/changelog', '_blank');
                           }}
                           size="sm"
                           variant="outline"
