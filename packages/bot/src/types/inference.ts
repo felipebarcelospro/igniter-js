@@ -59,6 +59,17 @@ export type BotContextAdditions<TReturn> =
 type AddedFields<T> =
   IsAny<T> extends true ? {} : { [K in keyof T as K extends keyof BotContext ? never : K]-?: T[K] }
 
+/**
+ * Context where the fields added by middlewares may be missing: inside another
+ * middleware (the previous one may add them only after `next()`) and in
+ * `onError` (the error may come before they are added).
+ */
+export type BotPartialContext<TContext extends BotContext> =
+  Pick<TContext, keyof TContext & keyof BotContext> & Partial<Omit<TContext, keyof BotContext>> extends infer R extends
+    BotContext
+    ? R
+    : BotContext
+
 type UnionToIntersection<U> = (U extends unknown ? (value: U) => void : never) extends (value: infer I) => void
   ? I
   : never

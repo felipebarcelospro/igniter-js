@@ -39,6 +39,7 @@ import type {
   BotMiddlewareInput,
   BotMiddlewareReturn,
   BotMiddlewaresAdditions,
+  BotPartialContext,
   BotPluginAdapters,
   BotPluginAdditions,
   BotPluginCommands,
@@ -368,7 +369,7 @@ export class IgniterBotBuilder<
    * ```
    */
   addMiddleware<TReturn extends BotMiddlewareReturn>(
-    middleware: BotMiddlewareInput<BotHandlerContext<TContext, TAdapters>, TReturn>
+    middleware: BotMiddlewareInput<BotHandlerContext<BotPartialContext<TContext>, TAdapters>, TReturn>
   ): IgniterBotBuilder<TAdapters, TCommands, TContext & BotContextAdditions<TReturn>> {
     const newConfig = { ...this.config }
     newConfig.middlewares.push(middleware as any)
@@ -388,7 +389,7 @@ export class IgniterBotBuilder<
    * ])
    * ```
    */
-  addMiddlewares<const TMiddlewares extends readonly BotMiddlewareInput<BotHandlerContext<TContext, TAdapters>, BotMiddlewareReturn>[]>(
+  addMiddlewares<const TMiddlewares extends readonly BotMiddlewareInput<BotHandlerContext<BotPartialContext<TContext>, TAdapters>, BotMiddlewareReturn>[]>(
     middlewares: TMiddlewares
   ): IgniterBotBuilder<TAdapters, TCommands, TContext & BotMiddlewaresAdditions<TMiddlewares>> {
     this.config.middlewares.push(...(middlewares as any))
@@ -474,7 +475,7 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  onError(handler: BotErrorHandler<BotHandlerContext<TContext, TAdapters>>): this {
+  onError(handler: BotErrorHandler<BotHandlerContext<BotPartialContext<TContext>, TAdapters>>): this {
     this.config.listeners.error.push(handler as any)
     return this
   }
@@ -524,7 +525,7 @@ export class IgniterBotBuilder<
    * await bot.start()
    * ```
    */
-  build(): Bot<TAdapters, Middleware<TContext, any>[], TCommands> {
+  build(): Bot<TAdapters, Middleware<BotPartialContext<TContext>, any>[], TCommands> {
     // Validate at least one adapter
     if (Object.keys(this.config.adapters).length === 0) {
       throw new Error('At least one adapter is required. Use addAdapter() to add one.')
@@ -579,7 +580,7 @@ export class IgniterBotBuilder<
       handle: this.config.handle,
       adapters: this.config.adapters as TAdapters,
       commands: this.config.commands as TCommands,
-      middlewares: this.config.middlewares as Middleware<TContext, any>[],
+      middlewares: this.config.middlewares as Middleware<BotPartialContext<TContext>, any>[],
       logger: this.config.logger,
       sessionStore: this.config.sessionStore,
       options: this.config.options,

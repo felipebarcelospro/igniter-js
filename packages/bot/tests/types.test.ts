@@ -161,14 +161,20 @@ describe('type inference', () => {
         await next()
         return { user }
       })
-      .addMiddleware(async (ctx, next) => { expectTypeOf(ctx.user).toEqualTypeOf<User>(); await next() })
+      .addMiddleware(async (ctx, next) => {
+        expectTypeOf(ctx.user).toEqualTypeOf<User | undefined>()
+        // @ts-expect-error may not be there yet
+        ctx.user.id
+        expectTypeOf(ctx.message.id).toEqualTypeOf<BotContext['message']['id']>()
+        await next()
+      })
       .addMiddleware(async () => ({ maybe: undefined as string | undefined }))
       .addMiddleware(reusable)
       .addMiddleware(viaFactory)
       .addMiddleware(optional)
       .addMiddlewares([
         authPresets.privateOnly(), loggingPresets.minimal(),
-        async (ctx, next) => { expectTypeOf(ctx.user).toEqualTypeOf<User>(); await next(); return { a: 1 } },
+        async (ctx, next) => { expectTypeOf(ctx.user).toEqualTypeOf<User | undefined>(); await next(); return { a: 1 } },
         async () => ({ b: 'b' }),
       ])
       .addCommand('run', { ...base, args, handle(ctx, params) {
@@ -185,9 +191,9 @@ describe('type inference', () => {
         ctx.nope
       } })
       .onMessage((ctx) => { expectTypeOf(ctx.user).toEqualTypeOf<User>() })
-      .onError((ctx) => { expectTypeOf(ctx.user).toEqualTypeOf<User>() })
+      .onError((ctx) => { expectTypeOf(ctx.user).toEqualTypeOf<User | undefined>(); expectTypeOf(ctx.error).toEqualTypeOf<BotError>() })
       .build()
-      .use(async (ctx, next) => { expectTypeOf(ctx).not.toBeAny(); expectTypeOf(ctx.user).toEqualTypeOf<User>(); await next() })
+      .use(async (ctx, next) => { expectTypeOf(ctx).not.toBeAny(); expectTypeOf(ctx.user).toEqualTypeOf<User | undefined>(); await next() })
   }))
 
   it('sessions', () => types(() => {
@@ -195,7 +201,11 @@ describe('type inference', () => {
     create()
       .withSessionStore(memoryStore<Data>())
       .addMiddleware(authMiddleware({}))
-      .addMiddleware(async (_c, next) => { await next(); return { x: 1 } })
+      .addMiddleware(async (ctx, next) => {
+        expectTypeOf(ctx.session.data.step).toEqualTypeOf<'name' | 'email' | undefined>()
+        await next()
+        return { x: 1 }
+      })
       .addCommand('run', { ...base, handle(ctx) {
         expectTypeOf(ctx.session.data.step).toEqualTypeOf<'name' | 'email' | undefined>()
         expectTypeOf(ctx.x).toEqualTypeOf<number>()

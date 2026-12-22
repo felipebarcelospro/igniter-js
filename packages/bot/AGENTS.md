@@ -298,6 +298,7 @@ src/
 
 **Inference (`types/inference.ts`):**
 - Helpers that carry types through the builder: command params, middleware and plugin additions, session data, adapter keys.
+- Middleware fields are complete in commands and `onMessage`, and optional (`BotPartialContext`) in middlewares, `bot.use()` and `onError`, where they may be missing at runtime.
 - Every public type change needs a case in `tests/types.test.ts`, which `typecheck` compiles.
 - Annotate exported objects that hold `zaileys` (`adapters`, `builtinAdapters`): otherwise the published types point to a path inside the package that does not exist, and the client becomes `any`.
 

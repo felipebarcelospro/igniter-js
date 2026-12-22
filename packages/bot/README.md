@@ -665,9 +665,9 @@ const translationMiddleware: Middleware<BotContext, { lang: 'pt' | 'en' }> = asy
 .addMiddleware(translationMiddleware)
 ```
 
-Commands and `onMessage` always run after the whole chain, so they get every field. Two places may not have them yet:
+Commands and `onMessage` always run after the whole chain, so they get every field. In two places the fields are typed as optional, because they may be missing:
 
-- A later middleware, when the previous one calls `next()` before returning. Return without calling `next()` to make the field available to it.
+- A later middleware, when the previous one calls `next()` before returning. Return without calling `next()` to make the field available to it, and read it with `ctx.lang ?? 'en'`.
 - `onError`, when the error happened before the field was added.
 
 ---
