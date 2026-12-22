@@ -399,9 +399,9 @@ static command<TContext, TArgs = string[]>(
 Validates and returns a middleware function.
 
 ```typescript
-static middleware<TContext, TContextAdditions>(
-  middleware: Middleware<TContext, TContextAdditions>
-): Middleware<TContext, TContextAdditions>
+static middleware<TContext, TReturn>(
+  middleware: (ctx: TContext, next: () => Promise<void>) => Promise<TReturn>
+): (ctx: TContext, next: () => Promise<void>) => Promise<TReturn>
 ```
 
 #### `Bot.create(config): Bot`

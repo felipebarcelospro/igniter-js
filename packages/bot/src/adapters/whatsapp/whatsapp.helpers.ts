@@ -3,7 +3,7 @@
  *
  * Provides parsing utilities for text and media messages coming from
  * the WhatsApp Cloud API webhook payloads and normalizes them into
- * framework BotContent shapes.
+ * framework BotInboundContent shapes.
  *
  * Design Goals:
  *  - No side effects (pure functions)
@@ -50,7 +50,7 @@ export function buildRecipient(
  * Collection of helper parser functions for WhatsApp message payloads.
  *
  * All functions are side‑effect free and return either a specific
- * BotContent implementation or undefined when the input is not applicable.
+ * BotInboundContent implementation or undefined when the input is not applicable.
  *
  * @internal - Subject to evolution during alpha.
  */
@@ -104,7 +104,7 @@ export const parsers = {
   /**
    * Parses WhatsApp media messages (image, video, document, audio, sticker), downloads
    * the underlying binary via the Cloud API, converts it to a base64 representation
-   * and returns the corresponding BotContent variant.
+   * and returns the corresponding BotInboundContent variant.
    *
    * Side Effect:
    *  - Pushes an attachment descriptor to the provided attachments array.

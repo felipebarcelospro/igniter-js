@@ -34,13 +34,13 @@ export interface BotPlugin {
   /** Lifecycle hooks for plugin behavior */
   hooks?: {
     /** Called when bot starts (before adapters init) */
-    onStart?: () => Promise<void> | void
+    onStart?: () => unknown
     /** Called for every message event */
-    onMessage?: (ctx: BotContext) => Promise<void> | void
+    onMessage?: (ctx: BotContext) => unknown
     /** Called when an error occurs */
-    onError?: (ctx: BotContext & { error: BotError }) => Promise<void> | void
+    onError?: (ctx: BotContext & { error: BotError }) => unknown
     /** Called before bot shuts down (cleanup) */
-    onStop?: () => Promise<void> | void
+    onStop?: () => unknown
   }
   
   /** Plugin configuration (optional) */

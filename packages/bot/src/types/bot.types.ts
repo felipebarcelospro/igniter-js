@@ -18,9 +18,11 @@ import type {
   BotDocumentContent,
   BotCommandContent,
   BotContent,
+  BotInboundContent,
   BotButton,
 } from './content'
 import type { AdapterClient, IBotAdapter } from './adapter'
+import type { BotCommandContext, BotCommandParams } from './inference'
 // Re-export adapter types
 export type { IBotAdapter, AdapterClient } from './adapter'
 
@@ -113,7 +115,7 @@ export interface BotContext {
     /** Message ID (if available) */
     id?: string
     /** The content of the message (text, command, etc). */
-    content?: BotContent
+    content?: BotInboundContent
     /** Any attachments sent with the message. */
     attachments?: BotAttachmentContent[]
     /** Author information. */
@@ -258,7 +260,11 @@ export type BotArgsSchema<TArgs> = ZodType & { parse: (data: unknown, ...rest: a
  * Represents a command that can be handled by the bot.
  * Extended with Zod validation support for type-safe arguments.
  */
-export interface BotCommand<TContext extends BotContext = BotContext, TArgs = any> {
+export interface BotCommand<
+  TContext extends BotContext = BotContext,
+  TArgs = any,
+  TSubcommands extends Record<string, any> = Record<string, any>,
+> {
   /** The command name (without the slash). */
   name: string
   /** Alternative names for the command. */
@@ -270,10 +276,16 @@ export interface BotCommand<TContext extends BotContext = BotContext, TArgs = an
   /** Zod schema that validates and types the arguments. Without it, `params` is a list of words. */
   args?: BotArgsSchema<TArgs>
   /** Handler function to execute the command logic. */
-  handle: (ctx: TContext, params: TArgs) => unknown
-  /** Optional subcommands for nested command structures */
-  subcommands?: Record<string, Omit<BotCommand<TContext>, 'name' | 'aliases'>>
+  handle: (ctx: BotCommandContext<TContext>, params: BotCommandParams<TArgs>) => unknown
+  /** Commands chosen by the first word after this one. Each one infers its params from its own `args`. */
+  subcommands?: { [K in keyof TSubcommands]: BotSubcommand<TContext, TSubcommands[K]> }
 }
+
+/** Command nested in another one. */
+export type BotSubcommand<TContext extends BotContext = BotContext, TArgs = any> = Omit<
+  BotCommand<TContext, TArgs>,
+  'name' | 'aliases' | 'subcommands'
+>
 
 /**
  * Parameters for handling an incoming request in a bot adapter.

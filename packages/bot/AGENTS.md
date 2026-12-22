@@ -296,6 +296,11 @@ src/
 - `bot-builder.ts`: `IgniterBotBuilder` class implementing the fluent Builder Pattern API.
 - `index.ts`: Exports builder API.
 
+**Inference (`types/inference.ts`):**
+- Helpers that carry types through the builder: command params, middleware and plugin additions, session data, adapter keys.
+- Every public type change needs a case in `tests/types.test.ts`, which `typecheck` compiles.
+- Annotate exported objects that hold `zaileys` (`adapters`, `builtinAdapters`): otherwise the published types point to a path inside the package that does not exist, and the client becomes `any`.
+
 **Middlewares (`middlewares/`):**
 - `rate-limit.ts`: Rate limiting middleware (`rateLimitMiddleware`), in-memory store (`MemoryRateLimitStore`), factory (`memoryRateLimitStore`), presets (`rateLimitPresets`), and `RateLimitOptions`/`RateLimitStore` interfaces.
 - `auth.ts`: Authentication middleware (`authMiddleware`), presets (`authPresets`), role-based middleware (`roleMiddleware`), and `AuthOptions`/`RoleOptions` interfaces.
@@ -1308,7 +1313,7 @@ dist/
 
 ```bash
 cd packages/bot
-pnpm typecheck        # Verify no type errors
+pnpm typecheck        # Verify no type errors, including tests/types.test.ts
 pnpm lint             # ESLint checks
 pnpm test             # Run test suite
 pnpm build            # Verify build succeeds

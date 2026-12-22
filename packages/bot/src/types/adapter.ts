@@ -11,6 +11,12 @@ import type { BotAdapterCapabilities } from './capabilities'
 import type { BotSendOptions, BotButton, BotInlineKeyboardRow, BotMenu, BotQuickReply } from './content'
 import type { BotHttpOptions } from '../utils/http-client'
 
+/** Message received from a platform, before the bot adds its helpers. */
+export type BotInboundContext = Pick<BotContext, 'event' | 'provider' | 'channel' | 'message'> & {
+  /** ID of the webhook delivery: repeated ones are ignored. */
+  deliveryId?: string
+}
+
 // ============================================
 // PARAMETER TYPES (separated)
 // ============================================
@@ -36,9 +42,7 @@ export interface AdapterInitParams<TConfig extends Record<string, any>> {
    * Connection-based adapters call this whenever a message arrives over
    * their persistent socket (WebSocket, long-poll, etc).
    */
-  processContext?: (
-    ctx: Omit<import('./bot.types').BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>
-  ) => Promise<void>
+  processContext?: (ctx: BotInboundContext) => Promise<void>
 
   /**
    * Reference to the adapter instance. Used by connection-based adapters
@@ -402,9 +406,7 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
    * Processes an inbound request and returns its context(s), null to ignore it,
    * or a Response to answer the platform directly
    */
-  handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<
-    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'> | Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'>[] | Response | null
-  >
+  handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<BotInboundContext | BotInboundContext[] | Response | null>
 
   // ===== OPTIONAL METHODS =====
 

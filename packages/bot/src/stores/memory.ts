@@ -14,8 +14,8 @@ import type { BotSession, BotSessionStore } from '../types/session'
  * 
  * Stores sessions in a Map with automatic expiration cleanup.
  */
-export class MemorySessionStore implements BotSessionStore {
-  private sessions: Map<string, BotSession> = new Map()
+export class MemorySessionStore<TData = Record<string, any>> implements BotSessionStore<TData> {
+  private sessions: Map<string, BotSession<TData>> = new Map()
   private cleanupInterval?: NodeJS.Timeout
 
   constructor(options?: {
@@ -56,7 +56,7 @@ export class MemorySessionStore implements BotSessionStore {
     }
   }
 
-  async get(userId: string, channelId: string): Promise<BotSession | null> {
+  async get(userId: string, channelId: string): Promise<BotSession<TData> | null> {
     const key = this.getKey(userId, channelId)
     const session = this.sessions.get(key)
 
@@ -73,7 +73,7 @@ export class MemorySessionStore implements BotSessionStore {
     return session
   }
 
-  async set(userId: string, channelId: string, session: BotSession): Promise<void> {
+  async set(userId: string, channelId: string, session: BotSession<TData>): Promise<void> {
     const key = this.getKey(userId, channelId)
     this.sessions.set(key, {
       ...session,
@@ -126,11 +126,14 @@ export class MemorySessionStore implements BotSessionStore {
  *   .create()
  *   .withSessionStore(memoryStore())
  *   .build()
+ *
+ * // Types ctx.session.data in every handler
+ * memoryStore<{ step: 'name' | 'email'; name: string }>()
  * ```
  */
-export function memoryStore(options?: {
+export function memoryStore<TData = Record<string, any>>(options?: {
   cleanupIntervalMs?: number
-}): BotSessionStore {
+}): BotSessionStore<TData> {
   return new MemorySessionStore(options)
 }
 

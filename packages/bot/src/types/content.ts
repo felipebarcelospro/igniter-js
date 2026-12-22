@@ -253,6 +253,7 @@ export interface BotCallbackContent extends BotBaseContent {
  * All inbound content types (received by bot)
  */
 export type BotInboundContent =
+  | BotInteractiveContent
   | BotTextContent
   | BotCommandContent
   | BotImageContent

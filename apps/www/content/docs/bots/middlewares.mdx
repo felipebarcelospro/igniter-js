@@ -314,9 +314,14 @@ Add properties to the context for downstream handlers:
 builder.addMiddleware(async (ctx, next) => {
   const user = await db.users.findById(ctx.message.author.id);
   await next();
-  return { user }; // ctx.user now available in all subsequent handlers
+  return { user }; // ctx.user is available, and typed, in the handlers added after it
 });
 ```
+
+Commands and `onMessage` always run after the whole chain, so they get every field. Two places may not have them yet:
+
+- A later middleware, when the previous one calls `next()` before returning. Return without calling `next()` to make the field available to it.
+- `onError`, when the error happened before the field was added.
 
 ### Timing & Performance
 

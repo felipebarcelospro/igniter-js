@@ -9,13 +9,13 @@
  * Represents a user session in a conversation.
  * Sessions persist state across multiple messages and can expire.
  */
-export interface BotSession {
+export interface BotSession<TData = Record<string, any>> {
   /** Unique user identifier */
   userId: string
   /** Channel/chat identifier where the session is active */
   channelId: string
   /** Arbitrary session data - store conversation state, form progress, etc */
-  data: Record<string, any>
+  data: Partial<TData>
   /** Session creation timestamp */
   createdAt: Date
   /** Last update timestamp */
@@ -30,7 +30,7 @@ export interface BotSession {
  * Implement this interface to create custom storage adapters
  * (e.g., Redis, Prisma, MongoDB, etc.)
  */
-export interface BotSessionStore {
+export interface BotSessionStore<TData = any> {
   /**
    * Retrieves a session for a specific user in a specific channel.
    * 
@@ -38,7 +38,7 @@ export interface BotSessionStore {
    * @param channelId - Channel/chat identifier
    * @returns Session if exists and not expired, null otherwise
    */
-  get(userId: string, channelId: string): Promise<BotSession | null>
+  get(userId: string, channelId: string): Promise<BotSession<TData> | null>
 
   /**
    * Stores or updates a session.
@@ -47,7 +47,7 @@ export interface BotSessionStore {
    * @param channelId - Channel/chat identifier
    * @param session - Session data to store
    */
-  set(userId: string, channelId: string, session: BotSession): Promise<void>
+  set(userId: string, channelId: string, session: BotSession<TData>): Promise<void>
 
   /**
    * Deletes a specific session.
@@ -69,7 +69,7 @@ export interface BotSessionStore {
  * Helper interface for session with convenience methods.
  * Attached to BotContext for easy access in handlers.
  */
-export interface BotSessionHelper extends BotSession {
+export interface BotSessionHelper<TData = Record<string, any>> extends BotSession<TData> {
   /**
    * Saves the current session state to the store.
    */
@@ -85,6 +85,6 @@ export interface BotSessionHelper extends BotSession {
    * 
    * @param data - Partial data to merge into session.data
    */
-  update(data: Partial<Record<string, any>>): Promise<void>
+  update(data: Partial<TData>): Promise<void>
 }
 

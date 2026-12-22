@@ -56,7 +56,7 @@ const describeIssues = (issues: readonly any[]) =>
 export async function resolveCommandInput(
   command: BotCommand,
   content: BotCommandContent,
-): Promise<{ handle: (ctx: BotContext, params: any) => unknown; params: unknown }> {
+): Promise<{ handle: (ctx: any, params: any) => unknown; params: unknown }> {
   let target: Pick<BotCommand, 'handle' | 'args'> = command
   let params = content.params
 

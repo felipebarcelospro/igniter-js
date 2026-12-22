@@ -32,6 +32,18 @@ import type {
 import type { BotSessionStore } from '../types/session'
 import type { BotPlugin } from '../types/plugins'
 import type {
+  BotCommandContext,
+  BotContextAdditions,
+  BotContextWithSession,
+  BotHandlerContext,
+  BotMiddlewareInput,
+  BotMiddlewareReturn,
+  BotMiddlewaresAdditions,
+  BotPluginAdapters,
+  BotPluginAdditions,
+  BotPluginCommands,
+} from '../types/inference'
+import type {
   BotOptions,
   BotEventHandler,
   BotErrorHandler,
@@ -180,12 +192,16 @@ export class IgniterBotBuilder<
    * @example
    * ```typescript
    * builder.withSessionStore(memoryStore())
+   * // The type of the store types ctx.session.data in the handlers added after it
+   * builder.withSessionStore(memoryStore<{ step: number }>())
    * builder.withSessionStore(redisStore(redisClient))
    * ```
    */
-  withSessionStore(store: BotSessionStore): this {
+  withSessionStore<TData = Record<string, any>>(
+    store: BotSessionStore<TData>
+  ): IgniterBotBuilder<TAdapters, TCommands, BotContextWithSession<TContext, TData>> {
     this.config.sessionStore = store
-    return this
+    return this as any
   }
 
   /**
@@ -274,17 +290,17 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  addCommand<K extends string, TArgs = string[]>(
+  addCommand<K extends string, TArgs = string[], TSubcommands extends Record<string, any> = {}>(
     name: K,
-    command: BotCommand<TContext, TArgs>
-  ): IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<TContext, TArgs>>, TContext> {
+    command: BotCommand<BotHandlerContext<TContext, TAdapters>, TArgs, TSubcommands>
+  ): IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<any, TArgs>>, TContext> {
     const newConfig = { ...this.config }
     newConfig.commands = { ...newConfig.commands, [name]: command as any }
-    return new IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<TContext, TArgs>>, TContext>(newConfig)
+    return new IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<any, TArgs>>, TContext>(newConfig)
   }
 
   /**
-   * Registers multiple commands at once. Wrap each one in `Bot.command()` to infer its params from `args`.
+   * Registers multiple commands at once. Each one infers its params from its own `args`.
    *
    * @param commands - Record of commands
    * @example
@@ -295,12 +311,12 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  addCommands<C extends Record<string, BotCommand<TContext>>>(
-    commands: C
-  ): IgniterBotBuilder<TAdapters, TCommands & C, TContext> {
+  addCommands<TArgs extends Record<string, any>>(
+    commands: { [K in keyof TArgs]: BotCommand<BotHandlerContext<TContext, TAdapters>, TArgs[K]> }
+  ): IgniterBotBuilder<TAdapters, TCommands & { [K in keyof TArgs]: BotCommand<any, TArgs[K]> }, TContext> {
     const newConfig = { ...this.config }
     newConfig.commands = { ...newConfig.commands, ...(commands as any) }
-    return new IgniterBotBuilder<TAdapters, TCommands & C, TContext>(newConfig)
+    return new IgniterBotBuilder(newConfig) as any
   }
 
   /**
@@ -316,22 +332,26 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  addCommandGroup<C extends Record<string, BotCommand<TContext>>>(
-    prefix: string,
-    commands: C
-  ): IgniterBotBuilder<TAdapters, TCommands, TContext> {
+  addCommandGroup<TPrefix extends string, TArgs extends Record<string, any>>(
+    prefix: TPrefix,
+    commands: { [K in keyof TArgs]: BotCommand<BotHandlerContext<TContext, TAdapters>, TArgs[K]> }
+  ): IgniterBotBuilder<
+    TAdapters,
+    TCommands & { [K in keyof TArgs & string as `${TPrefix}_${K}`]: BotCommand<any, TArgs[K]> },
+    TContext
+  > {
     const newConfig = { ...this.config }
-    for (const [key, command] of Object.entries(commands)) {
+    for (const [key, command] of Object.entries<any>(commands)) {
       const prefixedKey = `${prefix}_${key}`
       newConfig.commands = {
         ...newConfig.commands,
         [prefixedKey]: {
-          ...(command as any),
+          ...command,
           name: `${prefix}_${command.name}`,
         },
       }
     }
-    return new IgniterBotBuilder<TAdapters, TCommands, TContext>(newConfig)
+    return new IgniterBotBuilder(newConfig) as any
   }
 
   /**
@@ -347,12 +367,12 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  addMiddleware<TContextAdditions>(
-    middleware: Middleware<TContext, TContextAdditions>
-  ): IgniterBotBuilder<TAdapters, TCommands, TContext & Awaited<TContextAdditions>> {
+  addMiddleware<TReturn extends BotMiddlewareReturn>(
+    middleware: BotMiddlewareInput<BotHandlerContext<TContext, TAdapters>, TReturn>
+  ): IgniterBotBuilder<TAdapters, TCommands, TContext & BotContextAdditions<TReturn>> {
     const newConfig = { ...this.config }
     newConfig.middlewares.push(middleware as any)
-    return new IgniterBotBuilder<TAdapters, TCommands, TContext & Awaited<TContextAdditions>>(newConfig)
+    return new IgniterBotBuilder(newConfig) as any
   }
 
   /**
@@ -368,11 +388,11 @@ export class IgniterBotBuilder<
    * ])
    * ```
    */
-  addMiddlewares(
-    middlewares: Middleware<TContext, any>[]
-  ): IgniterBotBuilder<TAdapters, TCommands, TContext> {
+  addMiddlewares<const TMiddlewares extends readonly BotMiddlewareInput<BotHandlerContext<TContext, TAdapters>, BotMiddlewareReturn>[]>(
+    middlewares: TMiddlewares
+  ): IgniterBotBuilder<TAdapters, TCommands, TContext & BotMiddlewaresAdditions<TMiddlewares>> {
     this.config.middlewares.push(...(middlewares as any))
-    return this
+    return this as any
   }
 
   /**
@@ -384,7 +404,13 @@ export class IgniterBotBuilder<
    * builder.usePlugin(analyticsPlugin)
    * ```
    */
-  usePlugin(plugin: BotPlugin): this {
+  usePlugin<const TPlugin extends BotPlugin>(
+    plugin: TPlugin
+  ): IgniterBotBuilder<
+    TAdapters & BotPluginAdapters<TPlugin>,
+    TCommands & BotPluginCommands<TPlugin>,
+    TContext & BotPluginAdditions<TPlugin>
+  > {
     this.config.plugins.push(plugin)
 
     // Register plugin commands
@@ -418,7 +444,7 @@ export class IgniterBotBuilder<
       }
     }
 
-    return this
+    return this as any
   }
 
   /**
@@ -432,7 +458,7 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  onMessage(handler: BotEventHandler<TContext>): this {
+  onMessage(handler: BotEventHandler<BotHandlerContext<TContext, TAdapters>>): this {
     this.config.listeners.message.push(handler as any)
     return this
   }
@@ -448,7 +474,7 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  onError(handler: BotErrorHandler<TContext>): this {
+  onError(handler: BotErrorHandler<BotHandlerContext<TContext, TAdapters>>): this {
     this.config.listeners.error.push(handler as any)
     return this
   }
@@ -459,12 +485,12 @@ export class IgniterBotBuilder<
    * @param handler - Command handler function
    * @example
    * ```typescript
-   * builder.onCommand(async (ctx, command) => {
-   *   console.log('Command executed:', command)
+   * builder.onCommand((ctx) => {
+   *   console.log('Command executed:', ctx.message.content.command)
    * })
    * ```
    */
-  onCommand(handler: BotEventHandler<TContext>): this {
+  onCommand(handler: BotEventHandler<BotCommandContext<BotHandlerContext<TContext, TAdapters>>>): this {
     this.config.listeners.command.push(handler as any)
     return this
   }

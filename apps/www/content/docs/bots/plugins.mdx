@@ -35,6 +35,8 @@ When a plugin is loaded via `.usePlugin()`, the builder automatically:
 3. Registers all plugin adapters
 4. Attaches all lifecycle hooks to the bot
 
+Declare plugins with `satisfies BotPlugin` instead of `: BotPlugin` to keep the types of their adapters, commands and middleware fields in the bot that uses them.
+
 ---
 
 ## Built-in Plugin: Analytics

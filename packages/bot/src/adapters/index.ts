@@ -47,12 +47,17 @@ import { whatsapp } from './whatsapp'
 import { discord } from './discord'
 import { zaileys } from './zaileys'
 
-export const builtinAdapters = {
+export const builtinAdapters: {
+  readonly telegram: typeof telegram
+  readonly whatsapp: typeof whatsapp
+  readonly discord: typeof discord
+  readonly zaileys: typeof zaileys
+} = {
   telegram,
   whatsapp,
   discord,
   zaileys,
-} as const
+}
 
 /**
  * Type helper: derives the literal keys of builtin adapters.

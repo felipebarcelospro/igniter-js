@@ -70,6 +70,8 @@ export * from './types/content'
 export * from './types/session'
 export * from './types/plugins'
 export * from './types/builder'
+export * from './types/inference'
+export * from './types/adapter'
 
 // -----------------------------
 // Session Stores
@@ -115,12 +117,17 @@ import { zaileys } from './adapters/zaileys'
  *     adapters: { zaileys: adapters.zaileys({ authType: 'qr' }) }
  *   })
  */
-export const adapters = {
+export const adapters: {
+  readonly telegram: typeof telegram
+  readonly whatsapp: typeof whatsapp
+  readonly discord: typeof discord
+  readonly zaileys: typeof zaileys
+} = {
   telegram,
   whatsapp,
   discord,
   zaileys,
-} as const
+}
 
 /**
  * Version helper (injected / replaced at build or publish time if desired).

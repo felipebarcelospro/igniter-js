@@ -655,16 +655,20 @@ import { loggingMiddleware, loggingPresets, commandLoggingMiddleware } from '@ig
   `ctx.onFinish((error) => ...)` to run code after they finish, e.g. to measure time.
 
 ```typescript
-import type { Middleware } from '@igniter-js/bot'
+import type { BotContext, Middleware } from '@igniter-js/bot'
 
-const translationMiddleware: Middleware = async (ctx, next) => {
-  const lang = ctx.message.author.id.startsWith('BR') ? 'pt' : 'en'
-  ;(ctx as any).lang = lang
-  return next()
+const translationMiddleware: Middleware<BotContext, { lang: 'pt' | 'en' }> = async (ctx) => {
+  return { lang: ctx.message.author.id.startsWith('BR') ? 'pt' : 'en' }
 }
 
+// ctx.lang is typed in the handlers added after it
 .addMiddleware(translationMiddleware)
 ```
+
+Commands and `onMessage` always run after the whole chain, so they get every field. Two places may not have them yet:
+
+- A later middleware, when the previous one calls `next()` before returning. Return without calling `next()` to make the field available to it.
+- `onError`, when the error happened before the field was added.
 
 ---
 
@@ -814,6 +818,13 @@ On Zaileys, a button named after a command runs that command instead.
 without breaking code blocks. Use `{ autoFormat: false }` to send the text untouched.
 
 ### Session Helpers
+
+Give the store a type to get `ctx.session.data` typed in the handlers added after it. Its fields are optional,
+because a new session starts empty:
+
+```typescript
+IgniterBot.create().withSessionStore(memoryStore<{ step: 'name' | 'email'; name: string }>())
+```
 
 ```typescript
 // Access session data
@@ -1236,10 +1247,10 @@ const notifyBot = IgniterBot
 | `addAdapters(adapters)` | `(adapters: A): Builder<A, ...>` | Add multiple adapters at once |
 | `addCommand(name, cmd)` | `(name: K, cmd: C): Builder<..., C, ...>` | Register a command |
 | `addCommands(commands)` | `(commands: C): Builder<..., C, ...>` | Register multiple commands |
-| `addCommandGroup(prefix, cmds)` | `(prefix: string, cmds: C): Builder` | Register prefixed commands |
+| `addCommandGroup(prefix, cmds)` | `(prefix: string, cmds: C): Builder<..., prefixed, ...>` | Register prefixed commands |
 | `addMiddleware(mw)` | `(mw: Middleware): Builder<..., ..., extended>` | Add to pipeline |
-| `addMiddlewares(mws)` | `(mws: Middleware[]): Builder` | Add multiple middlewares |
-| `usePlugin(plugin)` | `(plugin: BotPlugin): this` | Load a plugin |
+| `addMiddlewares(mws)` | `(mws: Middleware[]): Builder<..., ..., extended>` | Add multiple middlewares |
+| `usePlugin(plugin)` | `(plugin: P): Builder<extended>` | Load a plugin. Declare it with `satisfies BotPlugin` to keep its types |
 | `onMessage(handler)` | `(handler: BotEventHandler): this` | Message event listener |
 | `onError(handler)` | `(handler: BotErrorHandler): this` | Error event listener |
 | `onCommand(handler)` | `(handler: BotEventHandler): this` | Command event listener |
@@ -1375,7 +1386,7 @@ ctx.session.data.cart = newCart  // Won't persist without save()
 | `COMMAND_NOT_FOUND` | Command not registered | Verify command name matches (case-insensitive). Check for typos in `.addCommand()` or that the plugin was loaded. |
 | Session data not persisting | `ctx.session.save()` not called | Always call `await ctx.session.save()` after modifying `ctx.session.data`. |
 | Rate limit not working across restarts | Using default in-memory store | Switch to a persistent store (Redis, database). The `MemoryRateLimitStore` is ephemeral. |
-| Type inference breaks | Middleware chain type mismatch | Ensure `addMiddleware` types are consistent. Use `addMiddlewares([...])` for batch additions. |
+| Type inference breaks | Middleware chain type mismatch | Add middlewares, plugins and the session store **before** the handlers that use them, and keep the builder calls chained. Declare plugins with `satisfies BotPlugin` instead of `: BotPlugin`. |
 | Webhook verification fails (WhatsApp) | Missing or wrong `verifyToken` | Use the same token in the Meta dashboard and in the adapter config. |
 | Webhook verification fails (Discord) | Missing or wrong `publicKey` | Pass `publicKey` in Discord adapter config. Discord requires Ed25519 signature verification. |
 | Build fails with missing exports | Wrong import path | Use exact subpath exports: `@igniter-js/bot/adapters`, `@igniter-js/bot/middlewares`, etc. |

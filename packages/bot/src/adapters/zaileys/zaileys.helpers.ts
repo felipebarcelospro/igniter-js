@@ -15,11 +15,11 @@
  */
 
 import type { BotContext, BotAttachmentContent, BotLogger } from '../../types/bot.types'
-import type { BotContent } from '../../types/content'
+import type { BotInboundContent } from '../../types/content'
 import { parseMessageText } from '../../utils/message-text'
 
 /** A click runs the command with the same name, or arrives as a callback. */
-function buildClickContent(id: string, clickId: string | undefined, isCommand: (id: string) => boolean): BotContent {
+function buildClickContent(id: string, clickId: string | undefined, isCommand: (id: string) => boolean): BotInboundContent {
   return isCommand(id)
     ? { type: 'command', command: id, params: [], raw: id }
     : { type: 'callback', callbackId: clickId ?? id, data: id, raw: id }
@@ -86,10 +86,10 @@ export const zaileysHelpers = {
   },
 
   /**
-   * Parses a zaileys message into BotContent.
-   * Maps zaileys chatType to the corresponding BotContent variant.
+   * Parses a zaileys message into BotInboundContent.
+   * Maps zaileys chatType to the corresponding BotInboundContent variant.
    */
-  parseContent(ctx: any): BotContent | undefined {
+  parseContent(ctx: any): BotInboundContent | undefined {
     const text = zaileysHelpers.getTextFromCtx(ctx)
 
     switch (ctx.chatType) {

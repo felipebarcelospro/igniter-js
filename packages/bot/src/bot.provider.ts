@@ -1,4 +1,4 @@
-import type { TypeOf, ZodObject } from 'zod'
+import type { TypeOf, ZodObject, input } from 'zod'
 import {
   BotEvent,
   BotContext,
@@ -34,12 +34,14 @@ import type {
   AdapterEditMessageParams,
   AdapterDeleteMessageParams,
   AdapterClient,
+  BotInboundContext,
 } from './types/adapter'
 import { memoryStore } from './stores/memory'
 import { resolveCommandInput } from './utils/command-input'
 import { splitText } from './utils/message-text'
 import { BotApiError, type BotHttpOptions } from './utils/http-client'
 import type { BotOptions } from './types/builder'
+import type { BotMiddlewareInput, BotMiddlewareReturn } from './types/inference'
 import type { BotButton } from './types/content'
 
 // Regex patterns for rich content auto-detection (platform-agnostic)
@@ -157,12 +159,12 @@ export class Bot<
    * Optional hook executed just before middleware pipeline
    * to allow last‑minute context enrichment (e.g., session loading).
    */
-  private preProcessHooks: Array<(ctx: BotContext) => Promise<void> | void> = []
+  private preProcessHooks: Array<(ctx: BotContext) => unknown> = []
 
   /**
    * Optional hook executed after successful processing (not on thrown errors).
    */
-  private postProcessHooks: Array<(ctx: BotContext) => Promise<void> | void> = []
+  private postProcessHooks: Array<(ctx: BotContext) => unknown> = []
 
   /**
    * Creates a new Bot instance.
@@ -240,9 +242,11 @@ export class Bot<
    * Dynamically register a new command at runtime.
    * Useful for plugin systems / hot-reload dev flows.
    */
-  registerCommand(name: string, command: BotCommand): this {
-    // @ts-expect-error augmenting generic map
-    this.commands[name] = command
+  registerCommand<TArgs = string[], TSubcommands extends Record<string, any> = {}>(
+    name: string,
+    command: BotCommand<BotContext, TArgs, TSubcommands>,
+  ): this {
+    ;(this.commands as Record<string, unknown>)[name] = command
     this.rebuildCommandIndex()
     this.logger?.debug?.(`Command registered '${name}'`, `Bot:${this.name}#${this.id}`)
     return this
@@ -251,7 +255,7 @@ export class Bot<
   /**
    * Dynamically register a middleware (appended to the chain).
    */
-  use(mw: Middleware<any, any>): this {
+  use(mw: TMiddlewares[number]): this {
     this.middlewares.push(mw)
     this.logger?.debug?.(`Middleware registered (#${this.middlewares.length})`, `Bot:${this.name}#${this.id}`)
     return this
@@ -260,18 +264,21 @@ export class Bot<
   /**
    * Dynamically register an adapter.
    */
-  registerAdapter<K extends string, A extends IBotAdapter<any>>(key: K, adapter: A): this {
+  registerAdapter<K extends string, A extends IBotAdapter<any, any>>(
+    key: K,
+    adapter: A,
+  ): Bot<TAdapters & { [P in K]: A }, TMiddlewares, TCommands> {
     // @ts-expect-error generic expansion
     this.adapters[key] = adapter
     this.applyHttpOptions(adapter)
     this.logger?.debug?.(`Adapter registered '${key}'`, `Bot:${this.name}#${this.id}`)
-    return this
+    return this as any
   }
 
   /**
    * Hook executed before processing pipeline. Runs in registration order.
    */
-  onPreProcess(hook: (ctx: BotContext) => Promise<void> | void): this {
+  onPreProcess(hook: (ctx: BotContext) => unknown): this {
     this.preProcessHooks.push(hook)
     return this
   }
@@ -279,7 +286,7 @@ export class Bot<
   /**
    * Hook executed after successful processing (not on thrown errors).
    */
-  onPostProcess(hook: (ctx: BotContext) => Promise<void> | void): this {
+  onPostProcess(hook: (ctx: BotContext) => unknown): this {
     this.postProcessHooks.push(hook)
     return this
   }
@@ -305,7 +312,7 @@ export class Bot<
     capabilities: import('./types/capabilities').BotAdapterCapabilities
     verify?: (params: AdapterVerifyParams<TypeOf<TConfig>>) => Promise<Response | null>
     init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
-    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>[] | Response | null>
+    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<BotInboundContext | BotInboundContext[] | Response | null>
     sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
     client?: (config: TypeOf<TConfig>, logger?: BotLogger, http?: BotHttpOptions) => AdapterClient<TypeOf<TConfig>>
     // Send methods (based on capabilities)
@@ -327,8 +334,8 @@ export class Bot<
     editMessage?: (params: AdapterEditMessageParams<TypeOf<TConfig>>) => Promise<void>
     deleteMessage?: (params: AdapterDeleteMessageParams<TypeOf<TConfig>>) => Promise<void>
     reactMessage?: (params: AdapterReactParams<TypeOf<TConfig>>) => Promise<void>
-  }): (config?: Partial<TypeOf<TConfig>>) => IBotAdapter<TConfig, TRawClient> {
-    return (config?: Partial<TypeOf<TConfig>>) => {
+  }): (config?: Partial<input<TConfig>>) => IBotAdapter<TConfig, TRawClient> {
+    return (config?: Partial<input<TConfig>>) => {
       // Merge with ENV vars - parse empty config first to get defaults
       const parsedConfig = adapter.parameters.parse(config || {}) as TypeOf<TConfig>
 
@@ -443,9 +450,11 @@ export class Bot<
    * })
    * ```
    */
-  static command<TContext extends BotContext = BotContext, TArgs = string[]>(
-    command: BotCommand<TContext, TArgs>,
-  ): BotCommand<TContext, TArgs> {
+  static command<
+    TContext extends BotContext = BotContext,
+    TArgs = string[],
+    TSubcommands extends Record<string, any> = {},
+  >(command: BotCommand<TContext, TArgs, TSubcommands>): BotCommand<TContext, TArgs, TSubcommands> {
     // Validate required fields
     if (!command.name || typeof command.name !== 'string') {
       throw new Error('Command must have a valid name (string)')
@@ -505,7 +514,9 @@ export class Bot<
    * })
    * ```
    */
-  static middleware<TContext extends BotContext, TContextAdditions>(middleware: Middleware<TContext, TContextAdditions>): Middleware<TContext, TContextAdditions> {
+  static middleware<TContext extends BotContext = BotContext, TReturn extends BotMiddlewareReturn = void>(
+    middleware: BotMiddlewareInput<TContext, TReturn>,
+  ): BotMiddlewareInput<TContext, TReturn> {
     if (typeof middleware !== 'function') {
       throw new Error('Middleware must be a function')
     }
@@ -546,11 +557,14 @@ export class Bot<
   /**
    * Register (subscribe) to a lifecycle/event stream.
    */
-  on(event: BotEvent, callback: (ctx: BotContext) => Promise<void>): void {
+  on<E extends BotEvent>(
+    event: E,
+    callback: (ctx: E extends 'error' ? BotContext & { error: BotError } : BotContext) => unknown,
+  ): void {
     if (!this.listeners[event]) {
       this.listeners[event] = []
     }
-    this.listeners[event]!.push(callback)
+    this.listeners[event]!.push(callback as (ctx: BotContext) => Promise<void>)
     this.logger?.debug?.(`Listener registered '${event}'`, `Bot:${this.name}#${this.id}`)
   }
 
@@ -1055,7 +1069,7 @@ export class Bot<
    * This function enriches the raw context from adapters with convenient methods.
    */
   private async createContextHelpers(
-    rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'replyRich'>,
+    rawCtx: BotInboundContext,
     provider: string,
     finishCallbacks: Array<(error?: unknown) => unknown> = [],
   ): Promise<BotContext> {

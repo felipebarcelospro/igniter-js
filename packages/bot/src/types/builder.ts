@@ -20,7 +20,7 @@ export interface BotOptions {
   /** Whether `bot.start()` registers commands on the platforms. Default: true */
   autoRegisterCommands?: boolean
   /** Custom error handler */
-  errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
+  errorHandler?: (error: BotError, context?: BotContext) => unknown
 }
 
 /**

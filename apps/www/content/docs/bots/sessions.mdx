@@ -51,15 +51,32 @@ builder.addCommand('start', {
 });
 ```
 
+### Typed Session Data
+
+Give the store a type, before the handlers that use it:
+
+```typescript
+type Onboarding = { step: 'awaiting_name' | 'done'; name: string };
+
+const bot = IgniterBot.create()
+  .withSessionStore(memoryStore<Onboarding>())
+  .onMessage(async (ctx) => {
+    ctx.session.data.step; // 'awaiting_name' | 'done' | undefined
+    await ctx.session.update({ step: 'done' }); // checked against Onboarding
+  });
+```
+
+Fields are optional because a new session starts empty. Custom stores get the same by implementing `BotSessionStore<Onboarding>`.
+
 ---
 
 ## The BotSession Interface
 
 ```typescript
-interface BotSession {
+interface BotSession<TData = Record<string, any>> {
   userId: string          // Unique user identifier
   channelId: string       // Chat/channel identifier
-  data: Record<string, any> // Your application state
+  data: Partial<TData>    // Your application state
   createdAt: Date         // Session creation timestamp
   updatedAt: Date         // Last update timestamp
   expiresAt?: Date        // Auto-cleanup on expiration

@@ -1,5 +1,6 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
-import type { AdapterClient, BotAttachmentContent, BotContent, BotLogger } from '../../types/bot.types'
+import type { AdapterClient, BotAttachmentContent, BotLogger } from '../../types/bot.types'
+import type { BotInboundContent } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { buildInteractive, buildRecipient, parsers, verifyWhatsAppSignature } from './whatsapp.helpers'
 import {
@@ -531,7 +532,7 @@ async function parseMessage(params: {
     isMentioned = true
   }
 
-  let content: BotContent | undefined
+  let content: BotInboundContent | undefined
   switch (message.type) {
     case 'text':
       content = parsers.text(message)

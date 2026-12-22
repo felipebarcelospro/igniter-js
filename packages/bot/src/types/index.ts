@@ -36,6 +36,9 @@ export * from './builder'
 // Adapter types
 export * from './adapter'
 
+// Inference helpers
+export * from './inference'
+
 /**
  * Versioned typing note:
  *  The exported surface here is considered semver‑governed.

@@ -1,4 +1,4 @@
-import type { Bot } from "@/bot.provider";
+import type { Bot } from '../../bot.provider';
 
 export const tanstackStartRouteHandlerAdapter = (bots: Record<string, Bot<any, any, any>>) => {
   return {
