@@ -77,10 +77,19 @@ The package provides organized imports for better code organization:
 - `BotError`, `BotErrorCodes`, `BotErrorCode` — Error handling
 
 **Adapters:**
-- `telegram`, `whatsapp`, `discord` — Adapter factories
-- `adapters` namespace — Convenience object `{ telegram, whatsapp, discord }`
+- `telegram`, `whatsapp`, `discord`, `zaileys` — Adapter factories
+- `adapters` namespace — Convenience object `{ telegram, whatsapp, discord, zaileys }`
 - `nextRouteHandlerAdapter` — Next.js route helper
 - `tanstackStartRouteHandlerAdapter` — TanStack Start route helper
+
+**Formatting Utilities (Telegram):**
+- `escapeMarkdownV2`, `escapeCode`, `escapeLinkUrl` — Context-aware escaping
+- `convertMarkdownToTelegramHTML` / `convertMarkdownToTelegramV2` / `convertMarkdownToTelegramLegacy` — Format conversion
+- `stripMarkdown` — Remove all markdown formatting
+- `formatTelegramText` — Combines parse mode selection + auto-formatting
+- `truncateForTelegram` — Safe truncation that doesn't break markdown entities
+- `isRichContent` — Detects if text should be sent as Rich Message
+- `TELEGRAM_MESSAGE_LIMIT` (4096) / `TELEGRAM_CAPTION_LIMIT` (1024) — Constants
 
 **Middlewares:**
 - `rateLimitMiddleware`, `rateLimitPresets`, `MemoryRateLimitStore`, `memoryRateLimitStore`
@@ -105,12 +114,13 @@ The package provides organized imports for better code organization:
 #### Via `@igniter-js/bot/adapters` (Organized)
 
 ```typescript
-import { telegram, whatsapp, discord, builtinAdapters } from '@igniter-js/bot/adapters'
+import { telegram, whatsapp, discord, zaileys, builtinAdapters } from '@igniter-js/bot/adapters'
 ```
 
 - `telegram` — Telegram adapter factory
-- `whatsapp` — WhatsApp adapter factory
+- `whatsapp` — WhatsApp Cloud API adapter factory
 - `discord` — Discord adapter factory
+- `zaileys` — Zaileys WhatsApp adapter factory (Baileys-based, no webhooks)
 - `builtinAdapters` — Namespace with all adapters
 - `BuiltinAdapterName` — Type helper
 
@@ -180,7 +190,7 @@ import type {
 | What You Need | Import Path | Example |
 |---------------|-------------|---------|
 | Everything | `@igniter-js/bot` | `import { IgniterBot, telegram } from '@igniter-js/bot'` |
-| Adapters only | `@igniter-js/bot/adapters` | `import { telegram, whatsapp, discord } from '@igniter-js/bot/adapters'` |
+| Adapters only | `@igniter-js/bot/adapters` | `import { telegram, whatsapp, discord, zaileys } from '@igniter-js/bot/adapters'` |
 | Next.js route helper | `@igniter-js/bot/adapters/nextjs` | `import { nextRouteHandlerAdapter } from '@igniter-js/bot/adapters/nextjs'` |
 | TanStack Start helper | `@igniter-js/bot/adapters/tanstack-start` | `import { tanstackStartRouteHandlerAdapter } from '@igniter-js/bot/adapters/tanstack-start'` |
 | Middlewares only | `@igniter-js/bot/middlewares` | `import { rateLimitMiddleware } from '@igniter-js/bot/middlewares'` |
@@ -361,6 +371,7 @@ After calling `.build()`, you get a `Bot` instance that supports runtime extensi
 | Method | Purpose |
 |--------|---------|
 | `start()` | Initialize all adapters (webhooks, command registration) |
+| `adapter` | Type-safe access to raw platform clients (e.g. `bot.adapter.whatsapp.group.create(...)`) |
 | `handle(provider)` | Returns a `(request: Request) => Promise<Response>` handler |
 | `send(params)` | Send message via adapter — routes to adapter-specific send methods based on content type |
 
@@ -407,11 +418,18 @@ If an adapter doesn't implement the required method, a `BotError` with code `CON
 - `parameters`: Zod schema for config validation
 - `capabilities`: `BotAdapterCapabilities` declaration
 - `verify?`: Webhook verification handler (GET requests)
-- `init`: Initialization handler (webhook setup, command registration)
-- `handle`: Inbound request handler (POST requests)
+- `init`: Initialization handler (webhook setup, command registration, connection-based setup)
+- `handle`: Inbound request handler (POST requests; returns null for connection-based adapters)
 - `client?`: HTTP client factory `(config, logger?) => AdapterClient`
 - `sendText?`, `sendImage?`, etc.: Type-specific send methods
-- `editMessage?`, `deleteMessage?`: Action methods
+- `editMessage?`, `deleteMessage?`, `reactMessage?`: Action methods
+
+**Type parameters:** `Bot.adapter<TConfig, TRawClient>(...)` — The second generic `TRawClient` sets the type exposed via `bot.adapter.<name>`. Pass the platform's native client type for full IDE autocomplete:
+```typescript
+import type { Client } from 'zaileys'
+export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, Client>({...})
+// bot.adapter.whatsapp → typed as Client ✅
+```
 
 **`Bot.command(command)`** — Validates a command definition (name, aliases, description, help, handle). Throws if any required field is missing or invalid.
 
@@ -622,28 +640,74 @@ export const myAdapter = Bot.adapter({
 
 ### 7.5 Built-in Adapter Capabilities Matrix
 
-| Feature | Telegram | WhatsApp | Discord |
-|---------|----------|----------|---------|
-| Text | ✅ | ✅ | ✅ |
-| Image | ✅ | ✅ | ✅ |
-| Video | ✅ | ✅ | ✅ |
-| Audio | ✅ | ✅ | ✅ |
-| Document | ✅ | ✅ | ✅ |
-| Sticker | ✅ | ❌ | ❌ |
-| Location | ✅ | ✅ | ❌ |
-| Contact | ✅ | ✅ | ❌ |
-| Poll | ✅ | ❌ | ❌ |
-| Interactive (buttons) | ✅ | ✅ | ✅ |
-| Edit messages | ✅ | ❌ | ✅ |
-| Delete messages | ✅ | ❌ | ✅ |
-| Reactions | ❌ | ✅ | ✅ |
-| Pin messages | ✅ | ❌ | ❌ |
-| Webhooks | ✅ | ✅ | ✅ |
-| Long polling | ✅ | ❌ | ❌ |
-| Slash commands | ✅ | ❌ | ✅ |
-| Max message length | 4,096 | 4,096 | 2,000 |
-| Max file size | 50 MB | 100 MB | 25 MB |
-| Max buttons/message | 8 | 3 | 5 per row |
+| Feature | Telegram | WhatsApp (Cloud API) | Discord | Zaileys (Baileys) |
+|---------|----------|---------------------|---------|--------------------|
+| Text | ✅ | ✅ | ✅ | ✅ |
+| Rich Messages | ✅ | ❌ | ❌ | ✅ (AIRich markdown) |
+| Image | ✅ | ✅ | ✅ | ✅ |
+| Video | ✅ | ✅ | ✅ | ✅ |
+| Audio | ✅ | ✅ | ✅ | ✅ (voice notes) |
+| Voice | ✅ | ❌ | ❌ | ✅ (ptt audio) |
+| Document | ✅ | ✅ | ✅ | ✅ |
+| Sticker | ✅ | ✅ | ❌ | ✅ |
+| Location | ✅ | ✅ | ❌ | ✅ |
+| Contact | ✅ | ✅ | ❌ | ✅ |
+| Poll | ✅ | ❌ | ❌ | ✅ |
+| Interactive (buttons) | ✅ | ✅ | ✅ | ✅ (buttons, lists, carousels) |
+| Edit messages | ✅ | ❌ | ✅ | ✅ (text only) |
+| Delete messages | ✅ | ❌ | ✅ | ✅ |
+| Reactions | ✅ | ✅ | ✅ | ✅ |
+| Pin messages | ✅ | ❌ | ❌ | ❌ |
+| Streaming drafts | ✅ | ❌ | ❌ | ❌ |
+| Webhooks | ✅ | ✅ | ✅ | ❌ (WebSocket) |
+| Long polling | ✅ | ❌ | ❌ | ❌ |
+| Slash commands | ✅ | ❌ | ✅ | ❌ |
+| Groups | ✅ | ✅ | ✅ | ✅ |
+| Channels | ✅ | ❌ | ❌ | ✅ (WhatsApp newsletters) |
+| QR / Pairing auth | ❌ | ❌ | ❌ | ✅ |
+| Max message length | 4,096 / 32,768* | 4,096 | 2,000 | 65,536 |
+| Max file size | 50 MB | 100 MB | 25 MB | 100 MB |
+| Max buttons/message | 8 | 3 | 5 per row | 10 |
+
+\* 32,768 for Rich Messages via `sendRichMessage`
+
+### 7.6 Zaileys Adapter (Connection-Based)
+
+The Zaileys adapter is the first **non-webhook** adapter in the bot framework.
+Instead of processing HTTP webhook requests, it establishes a persistent WebSocket
+connection to WhatsApp using the [zaileys](https://github.com/zeative/zaileys) library
+(a type-safe Baileys wrapper).
+
+**Key differences from the WhatsApp Cloud API adapter:**
+- No Meta Business account required — works with personal WhatsApp numbers.
+- Authentication via QR code scan or 8-digit pairing code.
+- Session/auth persists across restarts (default: `./.zaileys/auth/<sessionId>/`).
+- Uses `processContext` callback (injected by the framework) to push inbound
+  messages into the bot pipeline, bypassing the HTTP webhook path.
+
+**Configuration:**
+```typescript
+const bot = IgniterBot.create()
+  .addAdapters({
+    zaileys: zaileys({
+      authType: 'qr',           // 'qr' | 'pairing'
+      sessionId: 'my-bot',      // Unique per phone number
+      phoneNumber: '628123...', // E.164, required for pairing
+      ignoreMe: true,           // Don't reply to own messages
+      qrTerminal: true,         // Print QR to terminal
+    })
+  })
+  .build()
+
+await bot.start()
+// Scan QR code from terminal → WhatsApp > Linked Devices
+```
+
+**Architecture note:** The framework passes a `processContext` callback to the
+adapter during `start()`. This allows connection-based adapters to feed inbound
+events into the same pipeline (middleware → commands → listeners) that webhook
+adapters use. The `handle()` method returns `null` for HTTP requests since there
+are no webhooks to process.
 
 ---
 
@@ -679,12 +743,14 @@ interface BotContext {
 
   // Helper methods (injected by createContextHelpers)
   reply(content, options?): Promise<void>
+  replyRich(markdown, options?): Promise<void>         // Rich Messages (headings, tables, 32K chars)
   replyWithButtons(text, buttons, options?): Promise<void>
   replyWithImage(image, caption?, options?): Promise<void>
+  replyWithVoice(voice, caption?, options?): Promise<void>
   replyWithDocument(file, caption?, options?): Promise<void>
   editMessage?(messageId, content): Promise<void>
   deleteMessage?(messageId): Promise<void>
-  react?(emoji, messageId?): Promise<void>
+  react?(emoji, messageId?): Promise<void>             // Now functional on Telegram
   sendTyping?(): Promise<void>
 }
 ```
@@ -708,6 +774,41 @@ type Middleware<TContextIn = BotContext, TContextOut = TContextIn> = (
   ctx: TContextIn,
   next: () => Promise<void>
 ) => Promise<void | Partial<TContextOut>>
+```
+
+### 8.1.1 Content Types & Send Options
+
+**`BotRichContent`** — Rich structured messages (Telegram Bot API 10.1+):
+```typescript
+interface BotRichContent {
+  type: 'rich'
+  markdown?: string       // GitHub Flavored Markdown
+  html?: string            // Rich HTML
+  isRtl?: boolean          // Right-to-left rendering
+  skipEntityDetection?: boolean  // Don't auto-link URLs/mentions
+}
+```
+
+**`BotOutboundContent`** — All content types you can send:
+```typescript
+type BotOutboundContent = BotTextContent | BotRichContent | BotImageContent |
+  BotVideoContent | BotAudioContent | BotVoiceContent | BotDocumentContent |
+  BotStickerContent | BotLocationContent | BotContactContent | BotPollContent |
+  BotInteractiveContent | BotReplyContent
+```
+
+**`BotSendOptions`** — Options for sending messages:
+```typescript
+interface BotSendOptions {
+  replyToMessageId?: string
+  disableWebPagePreview?: boolean
+  disableNotification?: boolean
+  parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2' | 'Rich'
+  protectContent?: boolean
+  autoFormat?: boolean          // Auto-convert Markdown to HTML (default: true)
+  isRtl?: boolean               // RTL rendering (Rich Messages only)
+  skipEntityDetection?: boolean // Skip auto-link detection (Rich Messages only)
+}
 ```
 
 ### 8.2 Session Types
@@ -1159,8 +1260,9 @@ dist/
 4. Add export to `src/index.ts`
 5. Add tsup entry in `package.json`
 6. Add exports map in `package.json`
-7. Update this AGENTS.md (Sections 3, 4, 7.5)
-8. Update README.md with adapter details
+7. Declare capabilities including new fields: `rich`, `streaming`
+8. Update this AGENTS.md (Sections 3, 4, 7.5, 8.1.1)
+9. Update README.md with adapter details
 
 ### 17.2 When Adding a New Middleware
 

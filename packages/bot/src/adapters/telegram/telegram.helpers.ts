@@ -1,4 +1,5 @@
 import type { BotCommandContent, BotTextContent } from '../../types/bot.types'
+import type { BotSendOptions } from '../../types/content'
 
 export const getServiceURL = (token: string, url?: string) =>
   `https://api.telegram.org/bot${token}${url}`
@@ -246,6 +247,310 @@ export function convertMarkdownToTelegramLegacy(text: string): string {
     .replace(/\x00CODEBLOCK(\d+)\x00/g, (_, idx) => codeBlocks[parseInt(idx)])
   
   return result
+}
+
+// ============================================================================
+// Context-aware escape functions
+// ============================================================================
+
+// Inside code blocks, only ` and \ need escaping
+const CODE_SPECIAL_CHARS = /([`\\])/g
+
+// Inside link URLs, only ) and \ need escaping
+const LINK_URL_SPECIAL_CHARS = /([)\\])/g
+
+/**
+ * Escape text inside code/pre blocks (only ` and \ need escaping).
+ */
+export function escapeCode(text: string): string {
+  if (!text) return ''
+  return text.replace(CODE_SPECIAL_CHARS, '\\$1')
+}
+
+/**
+ * Escape text inside link URLs (only ) and \ need escaping).
+ */
+export function escapeLinkUrl(text: string): string {
+  if (!text) return ''
+  return text.replace(LINK_URL_SPECIAL_CHARS, '\\$1')
+}
+
+// ============================================================================
+// Safe truncation for Telegram messages
+// ============================================================================
+
+/** Maximum length of a Telegram text message body in characters. */
+export const TELEGRAM_MESSAGE_LIMIT = 4096
+
+/** Maximum length of a Telegram media caption in characters. */
+export const TELEGRAM_CAPTION_LIMIT = 1024
+
+// Entity delimiters whose opener/closer pairing must be preserved when
+// truncating a rendered MarkdownV2 string.
+const MARKDOWN_V2_ENTITY_MARKERS = ['*', '_', '~', '`'] as const
+
+const MARKDOWN_V2_ELLIPSIS = '\\.\\.\\.'
+
+/**
+ * Return indices of every occurrence of `marker` in `text` that is NOT
+ * preceded by an odd number of backslashes (i.e. not escaped).
+ */
+export function findUnescapedPositions(text: string, marker: string): number[] {
+  const positions: number[] = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== marker) continue
+    let backslashes = 0
+    let j = i - 1
+    while (j >= 0 && text[j] === '\\') {
+      backslashes++
+      j--
+    }
+    if (backslashes % 2 === 0) {
+      positions.push(i)
+    }
+  }
+  return positions
+}
+
+/**
+ * Like `findUnescapedPositions` but skips occurrences inside fenced code
+ * blocks (``` ```), inline code spans (` `` `), or the `(...)` URL part
+ * of an inline link, where Telegram treats entity markers as literal text.
+ */
+function findUnescapedPositionsOutsideCode(
+  text: string,
+  marker: string,
+): number[] {
+  const positions: number[] = []
+  let inFence = false
+  let inInline = false
+  let backslashes = 0
+  let linkCloseBracket = -1
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+
+    if (ch === '\\') {
+      backslashes++
+      continue
+    }
+
+    const escaped = backslashes % 2 === 1
+    backslashes = 0
+
+    if (linkCloseBracket >= 0) {
+      if (ch === ')' && !escaped) {
+        if (marker === ']') {
+          positions.push(linkCloseBracket)
+        }
+        linkCloseBracket = -1
+      }
+      continue
+    }
+
+    if (ch === '`' && !escaped) {
+      const isTriple = text[i + 1] === '`' && text[i + 2] === '`'
+      if (isTriple && !inInline) {
+        inFence = !inFence
+        i += 2
+        continue
+      }
+      if (!inFence) {
+        inInline = !inInline
+      }
+      continue
+    }
+
+    if (
+      ch === ']' &&
+      !escaped &&
+      !inFence &&
+      !inInline &&
+      text[i + 1] === '('
+    ) {
+      linkCloseBracket = i
+      i += 1
+      continue
+    }
+
+    if (ch === marker && !escaped && !inFence && !inInline) {
+      positions.push(i)
+    }
+  }
+
+  return positions
+}
+
+function endsWithOrphanBackslash(text: string): boolean {
+  let trailing = 0
+  for (let i = text.length - 1; i >= 0 && text[i] === '\\'; i--) {
+    trailing++
+  }
+  return trailing % 2 === 1
+}
+
+/**
+ * Drop any trailing characters that would produce invalid MarkdownV2 after
+ * a length-based truncation:
+ *
+ *  - orphan trailing `\` (would escape the appended ellipsis or nothing)
+ *  - unclosed entity delimiter (`*`, `_`, `~`, `` ` ``) left open because
+ *    the slice cut between the opener and its closer
+ *  - unmatched `[` from a link whose closer was cut off, or whose `(...)`
+ *    URL part was left unterminated by the slice
+ */
+function trimToMarkdownV2SafeBoundary(text: string): string {
+  let current = text
+  const maxIterations = current.length + 1
+
+  for (let i = 0; i < maxIterations; i++) {
+    if (endsWithOrphanBackslash(current)) {
+      current = current.slice(0, -1)
+      continue
+    }
+
+    let minUnsafePosition = current.length
+
+    for (const marker of MARKDOWN_V2_ENTITY_MARKERS) {
+      const positions =
+        marker === '`'
+          ? findUnescapedPositions(current, marker)
+          : findUnescapedPositionsOutsideCode(current, marker)
+      if (positions.length % 2 === 1) {
+        const lastUnpaired = positions.at(-1) ?? current.length
+        if (lastUnpaired < minUnsafePosition) {
+          minUnsafePosition = lastUnpaired
+        }
+      }
+    }
+
+    // Check for unmatched [ from links
+    const openBrackets = findUnescapedPositionsOutsideCode(current, '[')
+    const closeBrackets = findUnescapedPositionsOutsideCode(current, ']')
+    if (openBrackets.length > closeBrackets.length) {
+      const lastOpen = openBrackets.at(-1) ?? current.length
+      if (lastOpen < minUnsafePosition) {
+        minUnsafePosition = lastOpen
+      }
+    }
+
+    if (minUnsafePosition >= current.length) {
+      return current
+    }
+
+    current = current.slice(0, minUnsafePosition)
+  }
+
+  return current
+}
+
+/**
+ * Truncate a rendered string to `limit` characters, appending a
+ * parse-mode-appropriate ellipsis.
+ *
+ * For MarkdownV2, the naive slice + "..." is unsafe: `.` is reserved and
+ * must be escaped, and the slice can leave orphan escape characters (`\`)
+ * or cut through a paired entity (`*bold*`, `` `code` ``) resulting in
+ * `Bad Request: can't parse entities`.
+ *
+ * @param text The text to truncate
+ * @param limit Maximum character count
+ * @param parseMode The Telegram parse mode (affects ellipsis escaping)
+ * @returns Safely truncated text
+ */
+export function truncateForTelegram(
+  text: string,
+  limit: number,
+  parseMode?: string,
+): string {
+  const isMarkdownV2 = parseMode === 'MarkdownV2'
+
+  if (text.length <= limit) {
+    return isMarkdownV2 ? trimToMarkdownV2SafeBoundary(text) : text
+  }
+
+  const ellipsis = isMarkdownV2 ? MARKDOWN_V2_ELLIPSIS : '...'
+  let slice = text.slice(0, limit - ellipsis.length)
+
+  if (isMarkdownV2) {
+    slice = trimToMarkdownV2SafeBoundary(slice)
+  }
+
+  return `${slice}${ellipsis}`
+}
+
+/**
+ * Format text for sending via the Telegram API.
+ *
+ * Combines parse mode selection and auto-formatting logic:
+ *
+ * - If `parseMode` is explicitly set, the text is sent as-is with that mode
+ *   (user is responsible for correct formatting).
+ * - If `autoFormat` is `false`, the text is sent as plain text (no parse_mode).
+ * - Default behavior (neither set): converts standard Markdown to Telegram
+ *   HTML format, which is the most reliable option for AI-generated content.
+ *
+ * @param text Raw text or standard Markdown text
+ * @param options Send options containing parseMode and autoFormat settings
+ * @returns Object with formatted text and the appropriate parse_mode value
+ */
+export function formatTelegramText(
+  text: string,
+  options?: BotSendOptions,
+): { text: string; parse_mode?: string } {
+  // Explicit parse mode: user controls formatting entirely
+  if (options?.parseMode) {
+    return { text, parse_mode: options.parseMode }
+  }
+
+  // autoFormat disabled: plain text, no parse_mode
+  if (options?.autoFormat === false) {
+    return { text }
+  }
+
+  // Default: auto-convert standard Markdown to HTML (most reliable)
+  return { text: convertMarkdownToTelegramHTML(text), parse_mode: 'HTML' }
+}
+
+/**
+ * Detect whether the given text contains rich content markers
+ * that would benefit from being sent as a Rich Message instead
+ * of a plain text message.
+ *
+ * Detects: headings, tables, checklists, media blocks, math blocks,
+ * details/collapsible tags, blockquotes, and content exceeding 4096 chars.
+ *
+ * @param text The text to analyze
+ * @returns true if the content should be sent as a Rich Message
+ */
+export function isRichContent(text: string): boolean {
+  if (!text) return false
+
+  // Headings: # Title through ###### Title
+  if (/^#{1,6}\s/m.test(text)) return true
+
+  // Tables: | col1 | col2 | with separator line
+  if (/\|.+/m.test(text) && /^\|[\s\-:]+\|$/m.test(text)) return true
+
+  // Checklists: - [ ] or - [x] or * [ ] or + [ ]
+  if (/^[\s]*[-*+]\s\[[ x]\]/m.test(text)) return true
+
+  // Media blocks: ![](url) as standalone block
+  if (/^!\[([^\]]*)\]\(https?:\/\/[^)]+\)/m.test(text)) return true
+
+  // Math blocks: $$...$$
+  if (/\$\$[^$]+\$\$/.test(text)) return true
+
+  // Details/collapsible: <details> tag
+  if (/<details/i.test(text)) return true
+
+  // Blockquote with multiple lines
+  if (/^>\s.+/m.test(text)) return true
+
+  // Exceeds regular message limit (4096 chars)
+  if (text.length > TELEGRAM_MESSAGE_LIMIT) return true
+
+  return false
 }
 
 /**

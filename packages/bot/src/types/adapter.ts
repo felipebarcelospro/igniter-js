@@ -1,6 +1,6 @@
 /**
  * Adapter Types
- * 
+ *
  * Separate types for all adapter method parameters.
  * This ensures type-safety and better code organization.
  */
@@ -23,6 +23,26 @@ export interface AdapterInitParams<TConfig extends Record<string, any>> {
   commands: BotCommand[]
   logger?: BotLogger
   botHandle?: string
+  /**
+   * Callback for non-webhook adapters (e.g., zaileys/WhatsApp via Baileys)
+   * to push inbound message contexts into the bot's processing pipeline.
+   *
+   * Webhook-based adapters (Telegram, Discord, WhatsApp Cloud API) ignore
+   * this callback — they return contexts synchronously from handle().
+   *
+   * Connection-based adapters call this whenever a message arrives over
+   * their persistent socket (WebSocket, long-poll, etc).
+   */
+  processContext?: (
+    ctx: Omit<import('./bot.types').BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>
+  ) => Promise<void>
+
+  /**
+   * Reference to the adapter instance. Used by connection-based adapters
+   * (e.g. zaileys) to set `rawClient` after initialization.
+   * @internal
+   */
+  _adapterRef?: IBotAdapter<any, any>
 }
 
 /**
@@ -101,6 +121,19 @@ export interface AdapterSendAudioParams<TConfig extends Record<string, any>> {
   client?: AdapterClient<TConfig>
   channel: string
   audio: string | File
+  options?: BotSendOptions
+  config: TConfig
+  logger?: BotLogger
+}
+
+/**
+ * Parameters for sending voice message
+ */
+export interface AdapterSendVoiceParams<TConfig extends Record<string, any>> {
+  client?: AdapterClient<TConfig>
+  channel: string
+  voice: string | File
+  caption?: string
   options?: BotSendOptions
   config: TConfig
   logger?: BotLogger
@@ -193,6 +226,36 @@ export interface AdapterSendInteractiveParams<TConfig extends Record<string, any
 }
 
 /**
+ * Parameters for sending a rich structured message
+ */
+export interface AdapterSendRichMessageParams<TConfig extends Record<string, any>> {
+  client?: AdapterClient<TConfig>
+  channel: string
+  markdown?: string
+  html?: string
+  isRtl?: boolean
+  skipEntityDetection?: boolean
+  options?: BotSendOptions
+  config: TConfig
+  logger?: BotLogger
+}
+
+/**
+ * Parameters for reacting to a message
+ */
+export interface AdapterReactParams<TConfig extends Record<string, any>> {
+  client?: AdapterClient<TConfig>
+  channel: string
+  messageId: string
+  /** Emoji to react with (e.g., "👍", "❤️", "🔥") */
+  emoji: string
+  /** Whether to show the reaction with a big animation */
+  isBig?: boolean
+  config: TConfig
+  logger?: BotLogger
+}
+
+/**
  * Parameters for editing an existing message
  */
 export interface AdapterEditMessageParams<TConfig extends Record<string, any>> {
@@ -225,27 +288,27 @@ export interface AdapterClient<TConfig extends Record<string, any>> {
    * Makes a GET request to the provider API
    */
   get<T = any>(endpoint: string, params?: Record<string, any>): Promise<T>
-  
+
   /**
    * Makes a POST request to the provider API
    */
   post<T = any>(endpoint: string, body?: Record<string, any>): Promise<T>
-  
+
   /**
    * Makes a PUT request to the provider API
    */
   put<T = any>(endpoint: string, body?: Record<string, any>): Promise<T>
-  
+
   /**
    * Makes a PATCH request to the provider API
    */
   patch<T = any>(endpoint: string, body?: Record<string, any>): Promise<T>
-  
+
   /**
    * Makes a DELETE request to the provider API
    */
   delete<T = any>(endpoint: string, params?: Record<string, any>): Promise<T>
-  
+
   /**
    * Makes a custom generic request
    */
@@ -260,131 +323,162 @@ export interface AdapterClient<TConfig extends Record<string, any>> {
 
 /**
  * Complete adapter interface
- * 
+ *
  * Required methods: init, handle
  * Optional methods: verify, sendTyping, client
  * Send methods: based on capabilities (sendText, sendImage, etc.)
  */
-export interface IBotAdapter<TConfig extends ZodObject<any>> {
+export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
   /** Adapter name (e.g., 'telegram', 'whatsapp') */
   name: string
-  
+
   /** Zod schema for parameter validation */
   parameters: TConfig
-  
+
   /** Declared adapter capabilities */
   capabilities: BotAdapterCapabilities
-  
+
   /** Stored configuration (for internal use) */
   _config?: TypeOf<TConfig>
-  
+
+  /**
+   * Raw platform client for advanced usage.
+   *
+   * - Zaileys: the zaileys Client instance (groups, newsletters, profile, broadcast, etc)
+   * - Telegram/Discord/WhatsApp Cloud API: the AdapterClient (HTTP client with pre-configured auth)
+   *
+   * Access via `bot.adapter.<providerName>`:
+   * ```typescript
+   * await bot.adapter.whatsapp.group.create('My Group', ['628xxx@s.whatsapp.net'])
+   * await bot.adapter.telegram.post('/sendMessage', { chat_id, text })
+   * ```
+   */
+  rawClient?: TRawClient
+
   // ===== REQUIRED METHODS =====
-  
+
   /**
    * Initializes the adapter with configuration and commands
    */
   init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Processes an inbound request and returns context or null
    */
   handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<
-    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'sendTyping'> | null
+    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'> | null
   >
-  
+
   // ===== OPTIONAL METHODS =====
-  
+
   /**
    * Verifies webhook (for GET requests, challenges, etc)
    * Returns Response if should respond, null otherwise
    */
   verify?: (params: AdapterVerifyParams<TypeOf<TConfig>>) => Promise<Response | null>
-  
+
   /**
    * Sends typing indicator
    */
   sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Pre-configured HTTP client for custom requests to the provider API
    * Similar to axios.create() - comes with token, base URL, headers, etc pre-configured
    */
   client?: AdapterClient<TypeOf<TConfig>>
-  
+
   // ===== SEND METHODS (based on capabilities) =====
-  
+
   /**
    * Sends a text message
    * Required if capabilities.content.text === true
    */
   sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends an image
    * Required if capabilities.content.image === true
    */
   sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends a video
    * Required if capabilities.content.video === true
    */
   sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends audio
    * Required if capabilities.content.audio === true
    */
   sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
-  
+
+  /**
+   * Sends a voice message (Telegram sendVoice - microphone icon, waveform)
+   * Required if capabilities.content.voice === true
+   */
+  sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<void>
+
   /**
    * Sends a document/file
    * Required if capabilities.content.document === true
    */
   sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends a sticker
    * Required if capabilities.content.sticker === true
    */
   sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends location
    * Required if capabilities.content.location === true
    */
   sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends contact
    * Required if capabilities.content.contact === true
    */
   sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends poll
    * Required if capabilities.content.poll === true
    */
   sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Sends interactive message with buttons
    * Required if capabilities.content.interactive === true
    */
   sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<void>
-  
+
+  /**
+   * Sends a rich structured message (headings, tables, media, etc)
+   * Required if capabilities.content.rich === true
+   */
+  sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<void>
+
   // ===== ACTION METHODS (based on capabilities.actions) =====
-  
+
   /**
    * Edits an existing message
    * Required if capabilities.actions.edit === true
    */
   editMessage?: (params: AdapterEditMessageParams<TypeOf<TConfig>>) => Promise<void>
-  
+
   /**
    * Deletes a message
    * Required if capabilities.actions.delete === true
    */
   deleteMessage?: (params: AdapterDeleteMessageParams<TypeOf<TConfig>>) => Promise<void>
-}
 
+  /**
+   * Reacts to a message with an emoji
+   * Required if capabilities.actions.react === true
+   */
+  reactMessage?: (params: AdapterReactParams<TypeOf<TConfig>>) => Promise<void>
+}

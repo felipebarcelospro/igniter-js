@@ -1,9 +1,9 @@
 /**
  * Igniter Bot Builder
- * 
+ *
  * Fluent API for constructing bot instances with type safety and excellent DX.
  * Inspired by the @adapter-mcp-server builder pattern.
- * 
+ *
  * @example
  * ```typescript
  * const bot = IgniterBot
@@ -42,21 +42,25 @@ import { Bot } from '../bot.provider'
 
 /**
  * Main Builder class for creating Igniter Bot instances.
- * 
+ *
  * Provides a fluent API for configuring all aspects of a bot:
  * - Adapters (Telegram, WhatsApp, Discord, etc)
  * - Commands with validation
  * - Middlewares and plugins
  * - Session management
  * - Event handlers
- * 
+ *
  * @template TAdapters - Record of registered adapters
  * @template TCommands - Record of registered commands
  * @template TContext - The current, possibly extended, bot context type
  */
 export class IgniterBotBuilder<
-  TAdapters extends Record<string, IBotAdapter<any>> = Record<string, never>,
-  TCommands extends Record<string, BotCommand> = Record<string, never>,
+  TAdapters extends Record<string, IBotAdapter<any, any>> = {
+    [key: string]: IBotAdapter<any, any>;
+  },
+  TCommands extends Record<string, BotCommand> = {
+    [key: string]: BotCommand;
+  },
   TContext extends BotContext = BotContext
 > {
   private config: BotBuilderConfig
@@ -79,23 +83,23 @@ export class IgniterBotBuilder<
 
   /**
    * Creates a new bot builder instance.
-   * 
+   *
    * @example
    * ```typescript
    * const bot = IgniterBot.create()
    * ```
    */
-  static create(): IgniterBotBuilder {
+  static create(): IgniterBotBuilder<{}, {}, BotContext> {
     return new IgniterBotBuilder()
   }
 
   /**
    * Sets the bot handle (used for mentions in groups).
    * This is the primary identifier for your bot.
-   * 
+   *
    * If not set, each adapter must provide its own handle.
    * If id or name are not provided, they will be derived from the handle.
-   * 
+   *
    * @param handle - Bot handle (e.g., '@mybot' for Telegram, 'mybot' for WhatsApp)
    * @example
    * ```typescript
@@ -104,12 +108,12 @@ export class IgniterBotBuilder<
    */
   withHandle(handle: string): this {
     this.config.handle = handle
-    
+
     // Auto-generate ID from handle if not already set
     if (!this.config.id) {
       this.config.id = handle.replace(/^@/, '')
     }
-    
+
     // Auto-generate name from handle if not already set
     if (!this.config.name) {
       const cleanHandle = handle.replace(/^@/, '')
@@ -118,15 +122,15 @@ export class IgniterBotBuilder<
         .map(word => word.charAt(0).toUpperCase() + word.slice(1))
         .join(' ')
     }
-    
+
     return this
   }
 
   /**
    * Sets the unique identifier for this bot.
-   * 
+   *
    * Optional - if not provided, will be derived from handle.
-   * 
+   *
    * @param id - Unique bot identifier
    * @example
    * ```typescript
@@ -140,9 +144,9 @@ export class IgniterBotBuilder<
 
   /**
    * Sets the display name for this bot.
-   * 
+   *
    * Optional - if not provided, will be derived from handle.
-   * 
+   *
    * @param name - Bot display name
    * @example
    * ```typescript
@@ -156,7 +160,7 @@ export class IgniterBotBuilder<
 
   /**
    * Configures a logger for structured logging.
-   * 
+   *
    * @param logger - Logger instance implementing BotLogger interface
    * @example
    * ```typescript
@@ -171,7 +175,7 @@ export class IgniterBotBuilder<
 
   /**
    * Configures session storage for maintaining conversational state.
-   * 
+   *
    * @param store - Session store implementation
    * @example
    * ```typescript
@@ -186,7 +190,7 @@ export class IgniterBotBuilder<
 
   /**
    * Sets advanced bot options (timeouts, retries, etc).
-   * 
+   *
    * @param options - Bot configuration options
    * @example
    * ```typescript
@@ -204,7 +208,7 @@ export class IgniterBotBuilder<
 
   /**
    * Adds a platform adapter to the bot.
-   * 
+   *
    * @param key - Unique adapter key (e.g., 'telegram', 'whatsapp')
    * @param adapter - Adapter instance
    * @example
@@ -215,18 +219,18 @@ export class IgniterBotBuilder<
    * }))
    * ```
    */
-  addAdapter<K extends string, A extends IBotAdapter<any>>(
-    key: K,
-    adapter: A
-  ): IgniterBotBuilder<TAdapters & Record<K, A>, TCommands, TContext> {
+  addAdapter<TKey extends string, TAdapter extends IBotAdapter<any, any>>(
+    key: TKey,
+    adapter: TAdapter
+  ): IgniterBotBuilder<TAdapters & { [K in TKey]: TAdapter }, TCommands, TContext> {
     const newConfig = { ...this.config }
     newConfig.adapters = { ...newConfig.adapters, [key]: adapter }
-    return new IgniterBotBuilder<TAdapters & Record<K, A>, TCommands, TContext>(newConfig)
+    return new IgniterBotBuilder<TAdapters & { [K in TKey]: TAdapter }, TCommands, TContext>(newConfig)
   }
 
   /**
    * Adds multiple adapters at once.
-   * 
+   *
    * @param adapters - Record of adapters
    * @example
    * ```typescript
@@ -236,7 +240,7 @@ export class IgniterBotBuilder<
    * })
    * ```
    */
-  addAdapters<A extends Record<string, IBotAdapter<any>>>(
+  addAdapters<A extends Record<string, IBotAdapter<any, any>>>(
     adapters: A
   ): IgniterBotBuilder<TAdapters & A, TCommands, TContext> {
     const newConfig = { ...this.config }
@@ -246,7 +250,7 @@ export class IgniterBotBuilder<
 
   /**
    * Registers a command with the bot.
-   * 
+   *
    * @param name - Command name (without slash)
    * @param command - Command configuration
    * @example
@@ -273,7 +277,7 @@ export class IgniterBotBuilder<
 
   /**
    * Registers multiple commands at once.
-   * 
+   *
    * @param commands - Record of commands
    * @example
    * ```typescript
@@ -293,7 +297,7 @@ export class IgniterBotBuilder<
 
   /**
    * Adds a command group with a common prefix.
-   * 
+   *
    * @param prefix - Prefix for all commands in the group
    * @param commands - Record of commands (prefix will be prepended)
    * @example
@@ -324,7 +328,7 @@ export class IgniterBotBuilder<
 
   /**
    * Adds a middleware to the processing pipeline.
-   * 
+   *
    * @param middleware - Middleware function
    * @example
    * ```typescript
@@ -345,7 +349,7 @@ export class IgniterBotBuilder<
 
   /**
    * Adds multiple middlewares to the pipeline.
-   * 
+   *
    * @param middlewares - Array of middleware functions
    * @example
    * ```typescript
@@ -365,7 +369,7 @@ export class IgniterBotBuilder<
 
   /**
    * Loads a plugin with all its commands, middlewares, and hooks.
-   * 
+   *
    * @param plugin - Plugin instance
    * @example
    * ```typescript
@@ -374,22 +378,22 @@ export class IgniterBotBuilder<
    */
   usePlugin(plugin: BotPlugin): this {
     this.config.plugins.push(plugin)
-    
+
     // Register plugin commands
     if (plugin.commands) {
       this.config.commands = { ...this.config.commands, ...plugin.commands }
     }
-    
+
     // Register plugin middlewares
     if (plugin.middlewares) {
       this.config.middlewares.push(...plugin.middlewares)
     }
-    
+
     // Register plugin adapters
     if (plugin.adapters) {
       this.config.adapters = { ...this.config.adapters, ...plugin.adapters }
     }
-    
+
     // Register plugin hooks
     if (plugin.hooks) {
       if (plugin.hooks.onMessage) {
@@ -402,13 +406,13 @@ export class IgniterBotBuilder<
         this.config.listeners.start.push(plugin.hooks.onStart)
       }
     }
-    
+
     return this
   }
 
   /**
    * Registers a message event listener.
-   * 
+   *
    * @param handler - Message handler function
    * @example
    * ```typescript
@@ -424,7 +428,7 @@ export class IgniterBotBuilder<
 
   /**
    * Registers an error event listener.
-   * 
+   *
    * @param handler - Error handler function
    * @example
    * ```typescript
@@ -440,7 +444,7 @@ export class IgniterBotBuilder<
 
   /**
    * Registers a command event listener (called for all commands).
-   * 
+   *
    * @param handler - Command handler function
    * @example
    * ```typescript
@@ -456,7 +460,7 @@ export class IgniterBotBuilder<
 
   /**
    * Registers a start hook (called when bot initializes).
-   * 
+   *
    * @param handler - Start handler function
    * @example
    * ```typescript
@@ -473,9 +477,9 @@ export class IgniterBotBuilder<
   /**
    * Builds the final Bot instance.
    * Validates configuration and returns an immutable bot.
-   * 
+   *
    * Auto-generates id and name from handle if not provided.
-   * 
+   *
    * @throws {Error} If required configuration is missing
    * @example
    * ```typescript
@@ -571,4 +575,3 @@ export class IgniterBotBuilder<
  * Convenience export with shorter name
  */
 export const IgniterBot = IgniterBotBuilder
-

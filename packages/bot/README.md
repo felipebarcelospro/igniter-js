@@ -336,9 +336,9 @@ telegram({
 - ✅ Slash commands
 - **Limits:** 4,096 chars, 50 MB files, 8 buttons per message
 
-### WhatsApp
+### WhatsApp (Cloud API)
 
-WhatsApp Cloud API adapter:
+WhatsApp Cloud API adapter (Meta Business):
 
 ```typescript
 import { whatsapp } from '@igniter-js/bot/adapters'
@@ -361,6 +361,71 @@ whatsapp({
 - ✅ Message reactions
 - ❌ No edit/delete via API
 - **Limits:** 4,096 chars, 100 MB files, 3 buttons per message
+
+### WhatsApp (Zaileys — Baileys-based)
+
+A **non-webhook** adapter using [zaileys](https://github.com/zeative/zaileys), a type-safe
+Baileys wrapper. Connects via persistent WebSocket — no Meta Business account required.
+Works with personal WhatsApp numbers.
+
+```typescript
+import { zaileys } from '@igniter-js/bot/adapters'
+
+zaileys({
+  authType: 'qr',              // 'qr' (default) | 'pairing'
+  sessionId: 'my-bot',         // Unique per phone number
+  phoneNumber: '628123456789', // E.164, required for pairing auth
+  ignoreMe: true,              // Drop own messages (default: true)
+  qrTerminal: true,            // Print QR to terminal (default: true)
+  statusLog: true,             // Show connection status (default: true)
+  handle: 'mybot',             // Bot keyword for group mentions
+})
+```
+
+**Configuration options:**
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `authType` | `'qr' \| 'pairing'` | `'qr'` | Login method: QR code scan or pairing code |
+| `phoneNumber` | `string` | — | Phone in E.164 (digits only, with country code). Required for pairing |
+| `sessionId` | `string` | `'igniter-bot'` | Auth persistence key. Unique per phone number |
+| `ignoreMe` | `boolean` | `true` | Drop messages from your own account |
+| `qrTerminal` | `boolean` | `true` | Print QR to terminal (set `false` for headless/remote) |
+| `statusLog` | `boolean` | `true` | Print human-readable connection status lines |
+| `handle` | `string` | — | Bot keyword for mention detection in groups |
+| `debug` | `boolean` | `false` | Enable zaileys debug logging (`ZAILEYS_DEBUG=1`) |
+
+**Authentication flow:**
+1. Start your bot → a QR code prints in the terminal (or `pairing-code` event fires).
+2. Open **WhatsApp → Linked Devices → Link a Device** and scan the QR.
+3. Session persists in `./.zaileys/auth/<sessionId>/` — no re-scan on restart.
+
+**Capabilities:**
+- ✅ Text, images, videos, audio (voice notes), documents, stickers
+- ✅ Locations, contacts, polls
+- ✅ Interactive messages (buttons, lists, carousels, templates)
+- ✅ Rich Messages (AIRich markdown via zaileys `{ rich: true }`)
+- ✅ Edit text messages, delete messages for everyone
+- ✅ Emoji reactions
+- ✅ Group chat support
+- ✅ WhatsApp newsletters/channels
+- ✅ QR code and pairing-code authentication
+- ✅ Auto-reconnect with exponential backoff
+- ❌ No webhooks — uses persistent WebSocket (no `bot.handle()` needed)
+- **Limits:** 65,536 chars, 100 MB files, 10 buttons per message
+
+**Multi-bot support:** Create multiple adapter instances with different `sessionId` values.
+Each instance connects to a different WhatsApp number.
+
+```typescript
+const bot = IgniterBot.create()
+  .addAdapters({
+    support: zaileys({ sessionId: 'support-desk', authType: 'qr' }),
+    sales: zaileys({ sessionId: 'sales-team', authType: 'pairing', phoneNumber: '628987654321' }),
+  })
+  .build()
+
+await bot.start()
+```
 
 ### Discord
 
@@ -386,6 +451,24 @@ discord({
 - ✅ Ed25519 signature verification
 - ❌ No stickers, location, contact, or polls via API
 - **Limits:** 2,000 chars, 25 MB files (100 MB for verified bots), 5 buttons per row
+
+### Raw Client Access
+
+Every adapter exposes its raw platform client via `bot.adapter.<name>` with full
+type inference. Use this for any platform-specific functionality beyond messaging:
+
+```typescript
+// WhatsApp (Zaileys) — full Baileys-based Client
+bot.adapter.whatsapp.on('qr', ({ qrString }) => { /* send to frontend */ })
+await bot.adapter.whatsapp.group.create('My Group', ['628xxx@s.whatsapp.net'])
+await bot.adapter.whatsapp.newsletter.create('Channel')
+await bot.adapter.whatsapp.profile.setStatus('Online via Igniter.js')
+await bot.adapter.whatsapp.broadcast(recipients, (b) => b.text('Hi!'))
+
+// Telegram — HTTP client for direct Bot API calls
+await bot.adapter.telegram.post('/sendMessage', { chat_id: 123, text: 'Hi' })
+const me = await bot.adapter.telegram.get('/getMe')
+```
 
 ### Creating Custom Adapters
 
@@ -600,8 +683,20 @@ const welcomePlugin: BotPlugin = {
 The `BotContext` includes convenient helper methods for common operations:
 
 ```typescript
-// Simple text reply
+// Simple text reply (auto-detects Rich Messages when content has headings/tables/etc)
 await ctx.reply('Hello!')
+
+// Rich Message reply (headings, tables, media blocks, 32K chars)
+await ctx.replyRich(`# Sales Report Q2
+
+| Month  | Revenue |
+|--------|---------|
+| Jan    | $42K    |
+| Feb    | $58K    |
+`)
+
+// Rich Message with options
+await ctx.replyRich('# Report', { isRtl: false, skipEntityDetection: true })
 
 // Reply with interactive buttons
 await ctx.replyWithButtons('Choose an option:', [
@@ -610,16 +705,15 @@ await ctx.replyWithButtons('Choose an option:', [
   { id: '3', label: 'Website', action: 'url', data: { url: 'https://example.com' } },
 ])
 
-// Reply with inline keyboard (Telegram-style)
-await ctx.replyWithButtons('Menu:', [], {
-  parseMode: 'MarkdownV2'
-})
-
 // Reply with image
 await ctx.replyWithImage('https://example.com/photo.jpg', 'Check this out!')
 
 // Reply with document
 await ctx.replyWithDocument(fileObject, 'Important document')
+
+// React to a message with emoji (Telegram, WhatsApp, Discord)
+await ctx.react('👍')               // reacts to current message
+await ctx.react('❤️', 'msg-456')    // reacts to specific message
 
 // Edit an existing message (if adapter supports it)
 if (ctx.editMessage) {
@@ -636,11 +730,6 @@ if (ctx.sendTyping) {
   await ctx.sendTyping()
   // Simulate processing...
   await ctx.reply('Here is your answer!')
-}
-
-// React to a message (if adapter supports it)
-if (ctx.react) {
-  await ctx.react('👍')
 }
 ```
 
@@ -684,8 +773,8 @@ Adapters declare their capabilities. Check support before using features:
 ```
 
 **Capability categories:**
-- **content** — `text`, `image`, `video`, `audio`, `document`, `sticker`, `location`, `contact`, `poll`, `interactive`
-- **actions** — `edit`, `delete`, `react`, `pin`, `thread`
+- **content** — `text`, `rich`, `image`, `video`, `audio`, `voice`, `document`, `sticker`, `location`, `contact`, `poll`, `interactive`
+- **actions** — `edit`, `delete`, `react`, `pin`, `thread`, `streaming`
 - **features** — `webhooks`, `longPolling`, `commands`, `mentions`, `groups`, `channels`, `users`, `files`
 - **limits** — `maxMessageLength`, `maxFileSize`, `maxButtonsPerMessage`
 
@@ -1088,6 +1177,7 @@ const notifyBot = IgniterBot
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `start()` | `(): Promise<void>` | Initialize all adapters |
+| `adapter` | `get adapter(): Record<string, Client>` | Access raw platform clients (typed) |
 | `handle(provider)` | `(provider: string): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
 | `send(params)` | `(params: BotSendParams): Promise<void>` | Send a message through an adapter |
 | `registerAdapter(key, adapter)` | `(key: string, adapter: IBotAdapter): this` | Add adapter at runtime |

@@ -1,5 +1,6 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
 import type {
+    AdapterClient,
   BotAudioContent,
   BotDocumentContent,
   BotImageContent,
@@ -44,16 +45,18 @@ function buildBasePayload(channel: string, options?: BotSendOptions) {
  * Logger Integration:
  *  All console logging replaced by structured logger (if provided).
  */
-export const discord = Bot.adapter({
+export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<any>>({
   name: 'discord',
   parameters: DiscordAdapterParams,
   capabilities: {
     content: {
       text: true,
+      rich: false,
       image: true,
       video: true,
       audio: true,
       document: true,
+      voice: false, // Discord doesn't have a dedicated voice message type
       sticker: false, // Discord doesn't support sending stickers via API
       location: false, // Discord doesn't support location sharing
       contact: false, // Discord doesn't support contact sharing
@@ -66,6 +69,7 @@ export const discord = Bot.adapter({
       react: true, // Discord supports reactions
       pin: false, // Discord doesn't support pinning via bot API
       thread: true, // Discord supports threads
+      streaming: false,
     },
     features: {
       webhooks: true, // Discord uses interactions, not traditional webhooks
@@ -110,7 +114,7 @@ export const discord = Bot.adapter({
         type: 1, // CHAT_INPUT
       }))
 
-      await tryCatch(() => 
+      await tryCatch(() =>
         client.post(`/applications/${config.applicationId}/commands`, discordCommands)
       )
 
@@ -167,7 +171,7 @@ export const discord = Bot.adapter({
     }
 
     const basePayload = buildBasePayload(channel, options)
-    
+
     // If image is a File, use multipart/form-data
     if (image instanceof File) {
       const formData = {
@@ -202,7 +206,7 @@ export const discord = Bot.adapter({
     }
 
     const basePayload = buildBasePayload(channel, options)
-    
+
     // If video is a File, use multipart/form-data
     if (video instanceof File) {
       const formData = {
@@ -232,7 +236,7 @@ export const discord = Bot.adapter({
     }
 
     const basePayload = buildBasePayload(channel, options)
-    
+
     // If audio is a File, use multipart/form-data
     if (audio instanceof File) {
       const formData = {
@@ -358,7 +362,7 @@ export const discord = Bot.adapter({
     await client.post(`/channels/${channel}/messages`, payload)
     logger?.debug?.('[discord] interactive message sent', { channel })
   },
-  
+
   // Send typing indicator
   sendTyping: async ({ client, channel, logger }) => {
     if (!client) {
@@ -366,7 +370,7 @@ export const discord = Bot.adapter({
     }
 
     const result = await tryCatch(() => client.post(`/channels/${channel}/typing`, {}))
-    
+
     if (isTryCatchError(result)) {
       logger?.warn?.('[discord] sendTyping error', result.error)
       // Don't throw - typing indicator failures are not critical
@@ -395,7 +399,7 @@ export const discord = Bot.adapter({
     } else if (content.type === 'interactive') {
       // For interactive messages, we can edit the components
       const components: any[] = []
-      
+
       if (content.inlineKeyboard && content.inlineKeyboard.length > 0) {
         for (const row of content.inlineKeyboard.slice(0, 5)) {
           const discordRow = {
@@ -644,4 +648,3 @@ export const discord = Bot.adapter({
     return null
   },
 })
-

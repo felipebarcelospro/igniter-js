@@ -128,5 +128,77 @@ export const TelegramUpdateSchema = z
       })
       .optional()
       .describe('Message data (present for message updates)'),
+
+    /**
+     * Callback query — sent when a user clicks an inline keyboard button.
+     * Reference: https://core.telegram.org/bots/api#callbackquery
+     */
+    callback_query: z
+      .object({
+        id: z.string().describe('Unique identifier for this query'),
+        from: z
+          .object({
+            id: z.number().describe('User identifier'),
+            is_bot: z.boolean().describe('Whether the user is a bot'),
+            first_name: z.string().describe('First name'),
+            last_name: z.string().optional().describe('Last name'),
+            username: z.string().optional().describe('Username'),
+            language_code: z.string().optional().describe('Language code'),
+          })
+          .describe('Sender of the callback query'),
+        message: z
+          .object({
+            message_id: z.number().describe('Message identifier'),
+            chat: z
+              .object({
+                id: z.number().describe('Chat identifier'),
+                first_name: z.string().optional(),
+                last_name: z.string().optional(),
+                username: z.string().optional(),
+                title: z.string().optional(),
+                type: z.enum(['private', 'group', 'supergroup', 'channel']),
+              })
+              .describe('Chat where the message was sent'),
+          })
+          .optional()
+          .describe('Message with the callback button (absent for inline keyboards in inline mode)'),
+        data: z.string().optional().describe('Callback data associated with the button'),
+      })
+      .optional()
+      .describe('Callback query (present for button press updates)'),
+
+    /**
+     * Poll answer — sent when a user votes in a poll.
+     * Reference: https://core.telegram.org/bots/api#pollanswer
+     */
+    poll_answer: z
+      .object({
+        poll_id: z.string().describe('Unique poll identifier'),
+        voter_chat: z
+          .object({
+            id: z.number().describe('Chat identifier'),
+            type: z.enum(['private', 'group', 'supergroup', 'channel']).describe('Chat type'),
+            title: z.string().optional().describe('Group/channel title'),
+            username: z.string().optional().describe('Username'),
+            first_name: z.string().optional().describe('Private chat first name'),
+            last_name: z.string().optional().describe('Private chat last name'),
+          })
+          .optional()
+          .describe('Chat that changed the answer (for anonymous polls in supergroups)'),
+        user: z
+          .object({
+            id: z.number().describe('User identifier'),
+            is_bot: z.boolean().describe('Whether the user is a bot'),
+            first_name: z.string().describe('First name'),
+            last_name: z.string().optional().describe('Last name'),
+            username: z.string().optional().describe('Username'),
+            language_code: z.string().optional().describe('Language code'),
+          })
+          .optional()
+          .describe('User that changed the answer (absent for anonymous polls)'),
+        option_ids: z.array(z.number()).describe('0-based identifiers of chosen options (empty if retracted)'),
+      })
+      .optional()
+      .describe('Poll answer (present for poll vote updates)'),
   })
   .describe('Telegram Update object subset leveraged by the adapter')

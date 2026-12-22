@@ -42,10 +42,12 @@ export const whatsapp = Bot.adapter({
   capabilities: {
     content: {
       text: true,
+      rich: false,
       image: true,
       video: true,
       audio: true,
       document: true,
+      voice: false,
       sticker: true,
       location: true,
       contact: true,
@@ -58,6 +60,7 @@ export const whatsapp = Bot.adapter({
       react: true, // WhatsApp supports reactions
       pin: false,
       thread: false,
+      streaming: false,
     },
     features: {
       webhooks: true,

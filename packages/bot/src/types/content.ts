@@ -60,6 +60,18 @@ export interface BotAudioContent extends BotBaseContent {
 }
 
 /**
+ * Voice message content (Telegram sendVoice - microphone icon, waveform)
+ */
+export interface BotVoiceContent extends BotBaseContent {
+  type: 'voice'
+  content: string // URL or file_id or base64
+  file?: File
+  duration?: number
+  mimeType?: string
+  caption?: string
+}
+
+/**
  * Document/file message content
  */
 export interface BotDocumentContent extends BotBaseContent {
@@ -113,6 +125,17 @@ export interface BotPollContent extends BotBaseContent {
   allowsMultipleAnswers?: boolean
   isAnonymous?: boolean
   correctOptionId?: number
+}
+
+/**
+ * Poll answer content (received when someone votes in a poll)
+ */
+export interface BotPollAnswerContent extends BotBaseContent {
+  type: 'poll_answer'
+  /** Unique poll identifier */
+  pollId: string
+  /** 0-based identifiers of the chosen options (empty if retracted vote) */
+  optionIds: number[]
 }
 
 /**
@@ -193,6 +216,26 @@ export interface BotReplyContent extends BotBaseContent {
 }
 
 /**
+ * Rich structured message content (headings, tables, media blocks, etc).
+ * Uses Telegram's native Rich Messages API (Bot API 10.1+).
+ * 
+ * Supports: headings (h1-h6), tables, lists, checklists, blockquotes,
+ * collapsible details, math blocks, media embeds, anchor links,
+ * up to 32.768 characters.
+ */
+export interface BotRichContent extends BotBaseContent {
+  type: 'rich'
+  /** Rich Markdown (GitHub Flavored Markdown-like) */
+  markdown?: string
+  /** Rich HTML content */
+  html?: string
+  /** Force right-to-left rendering */
+  isRtl?: boolean
+  /** Skip auto-detection of URLs, emails, mentions, etc */
+  skipEntityDetection?: boolean
+}
+
+/**
  * Callback query (button press) content
  */
 export interface BotCallbackContent extends BotBaseContent {
@@ -212,10 +255,12 @@ export type BotInboundContent =
   | BotVideoContent
   | BotAudioContent
   | BotDocumentContent
+  | BotVoiceContent
   | BotStickerContent
   | BotLocationContent
   | BotContactContent
   | BotPollContent
+  | BotPollAnswerContent
   | BotCallbackContent
 
 /**
@@ -226,6 +271,7 @@ export type BotOutboundContent =
   | BotImageContent
   | BotVideoContent
   | BotAudioContent
+  | BotVoiceContent
   | BotDocumentContent
   | BotStickerContent
   | BotLocationContent
@@ -233,6 +279,7 @@ export type BotOutboundContent =
   | BotPollContent
   | BotInteractiveContent
   | BotReplyContent
+  | BotRichContent
 
 /**
  * Union of all content types
@@ -255,7 +302,7 @@ export interface BotSendOptions {
    * When not set, Telegram adapter will automatically convert standard Markdown to HTML.
    * Set explicitly if you have pre-formatted content.
    */
-  parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2'
+  parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2' | 'Rich'
   /** Protect content from forwarding */
   protectContent?: boolean
   /**
@@ -267,5 +314,15 @@ export interface BotSendOptions {
    * Set to false to send raw text without any formatting.
    */
   autoFormat?: boolean
+  /**
+   * Force right-to-left rendering for the message.
+   * Only used when the message is sent as a Rich Message.
+   */
+  isRtl?: boolean
+  /**
+   * Skip automatic detection of URLs, emails, mentions, hashtags, etc.
+   * Only used when the message is sent as a Rich Message.
+   */
+  skipEntityDetection?: boolean
 }
 

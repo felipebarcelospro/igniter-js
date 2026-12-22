@@ -15,6 +15,7 @@ import type {
   BotTextContent,
   BotImageContent,
   BotAudioContent,
+  BotVoiceContent,
   BotDocumentContent,
   BotCommandContent,
   BotContent,
@@ -28,6 +29,7 @@ export type {
   BotTextContent,
   BotImageContent,
   BotAudioContent,
+  BotVoiceContent,
   BotDocumentContent,
   BotCommandContent,
   BotContent,
@@ -82,6 +84,14 @@ export interface BotContext {
     name: string
     /** Method to send a message from this bot. */
     send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<void>
+    /** Method to react to a message with an emoji. */
+    react: (params: {
+      provider: string
+      channel: string
+      messageId: string
+      emoji: string
+      isBig?: boolean
+    }) => Promise<void>
     /** Get adapter for a specific provider */
     getAdapter?: (provider: string) => IBotAdapter<any> | undefined
     /** Get all registered adapters */
@@ -146,13 +156,31 @@ export interface BotContext {
   replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<void>
   
   /**
+   * Reply with a voice message (Telegram sendVoice - microphone icon, waveform)
+   * @param voice - Voice file URL, file_id, or File object
+   * @param caption - Optional caption
+   * @param options - Optional send options
+   */
+  replyWithVoice(voice: string | File, caption?: string, options?: BotSendOptions): Promise<void>
+  
+  /**
    * Reply with a document/file
    * @param file - File to send
    * @param caption - Optional caption
    * @param options - Optional send options
    */
   replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<void>
-  
+
+  /**
+   * Reply with a Rich Message (headings, tables, media blocks, etc).
+   * Uses Telegram's native Rich Messages API (Bot API 10.1+).
+   * Supports GitHub Flavored Markdown-like syntax.
+   * 
+   * @param markdown - Rich Markdown content (GFM-like)
+   * @param options - Optional send options (isRtl, skipEntityDetection, etc)
+   */
+  replyRich(markdown: string, options?: BotSendOptions): Promise<void>
+
   /**
    * Edit an existing message
    * @param messageId - ID of message to edit

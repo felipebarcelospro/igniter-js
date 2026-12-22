@@ -25,6 +25,7 @@
 export * from './telegram'
 export * from './whatsapp'
 export * from './discord'
+export * from './zaileys'
 
 /**
  * Namespace-style export for optional ergonomic access:
@@ -44,11 +45,13 @@ export * from './discord'
 import { telegram } from './telegram'
 import { whatsapp } from './whatsapp'
 import { discord } from './discord'
+import { zaileys } from './zaileys'
 
 export const builtinAdapters = {
   telegram,
   whatsapp,
   discord,
+  zaileys,
 } as const
 
 /**

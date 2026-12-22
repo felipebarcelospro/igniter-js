@@ -91,6 +91,7 @@ export * from './plugins'
 export * from './adapters/telegram'
 export * from './adapters/whatsapp'
 export * from './adapters/discord'
+export * from './adapters/zaileys'
 export * from './adapters/nextjs'
 export * from './adapters/tanstack-start'
 
@@ -100,6 +101,7 @@ export * from './adapters/tanstack-start'
 import { telegram } from './adapters/telegram'
 import { whatsapp } from './adapters/whatsapp'
 import { discord } from './adapters/discord'
+import { zaileys } from './adapters/zaileys'
 
 /**
  * Convenience collection of built-in adapter factories.
@@ -109,13 +111,14 @@ import { discord } from './adapters/discord'
  *   const bot = Bot.create({
  *     id: 'x',
  *     name: 'x',
- *     adapters: { telegram: adapters.telegram({...}) }
+ *     adapters: { zaileys: adapters.zaileys({ authType: 'qr' }) }
  *   })
  */
 export const adapters = {
   telegram,
   whatsapp,
   discord,
+  zaileys,
 } as const
 
 /**

@@ -29,6 +29,7 @@ export default defineConfig({
     'adapters/telegram/index': 'src/adapters/telegram/index.ts',
     'adapters/whatsapp/index': 'src/adapters/whatsapp/index.ts',
     'adapters/discord/index': 'src/adapters/discord/index.ts',
+    'adapters/zaileys/index': 'src/adapters/zaileys/index.ts',
 
     // Middlewares barrel (for @igniter-js/bot/middlewares)
     'middlewares/index': 'src/middlewares/index.ts',
@@ -51,6 +52,7 @@ export default defineConfig({
   // Mark libraries we do not want to bundle (keep as dependencies / peer)
   external: [
     'zod',
+    'zaileys',
   ],
   // Ensures we don't accidentally bundle Node built-ins or optional deps
   noExternal: [],

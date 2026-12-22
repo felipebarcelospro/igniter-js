@@ -20,17 +20,43 @@ import type {
   AdapterSendImageParams,
   AdapterSendVideoParams,
   AdapterSendAudioParams,
+  AdapterSendVoiceParams,
   AdapterSendDocumentParams,
   AdapterSendStickerParams,
   AdapterSendLocationParams,
   AdapterSendContactParams,
   AdapterSendPollParams,
   AdapterSendInteractiveParams,
+  AdapterSendRichMessageParams,
+  AdapterReactParams,
   AdapterEditMessageParams,
   AdapterDeleteMessageParams,
   AdapterClient,
 } from './types/adapter'
 import { memoryStore } from './stores/memory'
+
+// Regex patterns for rich content auto-detection (platform-agnostic)
+const RICH_HEADING = /^#{1,6}\s/m
+const RICH_TABLE_SEP = /^\|[\s\-:]+\|$/m
+const RICH_TABLE = /\|.+/m
+const RICH_CHECKLIST = /^[\s]*[-*+]\s\[[ x]\]/m
+const RICH_MEDIA_BLOCK = /^!\[([^\]]*)\]\(https?:\/\/[^)]+\)/m
+const RICH_MATH_BLOCK = /\$\$[^$]+\$\$/
+const RICH_DETAILS = /<details/i
+const RICH_BLOCKQUOTE = /^>\s.+/m
+
+function isRichContent(text: string): boolean {
+  if (!text) return false
+  if (RICH_HEADING.test(text)) return true
+  if (RICH_TABLE.test(text) && RICH_TABLE_SEP.test(text)) return true
+  if (RICH_CHECKLIST.test(text)) return true
+  if (RICH_MEDIA_BLOCK.test(text)) return true
+  if (RICH_MATH_BLOCK.test(text)) return true
+  if (RICH_DETAILS.test(text)) return true
+  if (RICH_BLOCKQUOTE.test(text)) return true
+  if (text.length > 4096) return true
+  return false
+}
 
 /**
  * Error code constants – centralized for consistency & future i18n / mapping.
@@ -82,7 +108,7 @@ interface CommandIndexEntry {
  *  - Type-safe adapter factory helper
  */
 export class Bot<
-  TAdapters extends Record<string, IBotAdapter<any>>,
+  TAdapters extends Record<string, IBotAdapter<any, any>>,
   TMiddlewares extends Middleware<any, any>[],
   TCommands extends Record<string, BotCommand>,
 > {
@@ -235,13 +261,13 @@ export class Bot<
    * Now logger-aware: logger will be injected at call sites (init/send/handle).
    * Extended with capabilities support, global handle fallback, and specific send methods.
    */
-  static adapter<TConfig extends ZodObject<any>>(adapter: {
+  static adapter<TConfig extends ZodObject<any>, TRawClient = any>(adapter: {
     name: string
     parameters: TConfig
     capabilities: import('./types/capabilities').BotAdapterCapabilities
     verify?: (params: AdapterVerifyParams<TypeOf<TConfig>>) => Promise<Response | null>
     init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
-    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'sendTyping'> | null>
+    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null>
     sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
     client?: (config: TypeOf<TConfig>, logger?: BotLogger) => AdapterClient<TypeOf<TConfig>>
     // Send methods (based on capabilities)
@@ -249,19 +275,22 @@ export class Bot<
     sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
     sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
     sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
+    sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<void>
     sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<void>
     sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<void>
     sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<void>
     sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<void>
     sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<void>
     sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<void>
+    sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<void>
     editMessage?: (params: AdapterEditMessageParams<TypeOf<TConfig>>) => Promise<void>
     deleteMessage?: (params: AdapterDeleteMessageParams<TypeOf<TConfig>>) => Promise<void>
-  }): (config?: Partial<TypeOf<TConfig>>) => IBotAdapter<TConfig> {
+    reactMessage?: (params: AdapterReactParams<TypeOf<TConfig>>) => Promise<void>
+  }): (config?: Partial<TypeOf<TConfig>>) => IBotAdapter<TConfig, TRawClient> {
     return (config?: Partial<TypeOf<TConfig>>) => {
       // Merge with ENV vars - parse empty config first to get defaults
       const parsedConfig = adapter.parameters.parse(config || {}) as TypeOf<TConfig>
-      
+
       // Helper to wrap methods with config injection
       const wrapMethod = <T extends (...args: any[]) => any>(
         method?: T
@@ -273,53 +302,65 @@ export class Bot<
       }
 
       // Store config for validation in builder
-      const adapterInstance: IBotAdapter<TConfig> = {
+      const adapterInstance: IBotAdapter<TConfig, TRawClient> = {
         name: adapter.name,
         parameters: adapter.parameters,
         capabilities: adapter.capabilities,
-        _config: parsedConfig, // Store for builder validation
-        
+        _config: parsedConfig,
+
+        // Raw platform client — set by the adapter during init().
+        // - Zaileys: the zaileys Client instance (groups, newsletters, etc.)
+        // - Telegram/Discord/WhatsApp: the AdapterClient (HTTP client)
+        // @ts-expect-error - Expected Error
+        rawClient: adapter.client ? adapter.client(parsedConfig, undefined) : null,
+
+
         verify: adapter.verify ? wrapMethod(adapter.verify) : undefined,
-        
-        async init(options?: { commands: BotCommand[]; logger?: BotLogger; botHandle?: string }) {
+
+        async init(options?: { commands: BotCommand[]; logger?: BotLogger; botHandle?: string; processContext?: (ctx: any) => Promise<void> }) {
           await adapter.init({
             client: adapter.client ? adapter.client(parsedConfig, options?.logger) : undefined,
             config: parsedConfig,
             commands: options?.commands || [],
             logger: options?.logger,
             botHandle: options?.botHandle,
+            processContext: options?.processContext,
+            _adapterRef: adapterInstance,
           })
         },
-        
+
         // @ts-expect-error augmenting generic type
         async handle(params: BotHandleParams<TConfig> & { logger?: BotLogger; botHandle?: string }) {
-          return adapter.handle({ 
-            ...params, 
-            config: parsedConfig, 
-            logger: params.logger, 
+          return adapter.handle({
+            ...params,
+            config: parsedConfig,
+            logger: params.logger,
             botHandle: params.botHandle,
             client: adapter.client ? adapter.client(parsedConfig, params.logger) : undefined,
           }) as any
         },
-        
-        
+
+
         // Send methods
         sendTyping: adapter.sendTyping ? wrapMethod(adapter.sendTyping) : undefined,
         sendText: adapter.sendText ? wrapMethod(adapter.sendText) : undefined,
         sendImage: adapter.sendImage ? wrapMethod(adapter.sendImage) : undefined,
         sendVideo: adapter.sendVideo ? wrapMethod(adapter.sendVideo) : undefined,
         sendAudio: adapter.sendAudio ? wrapMethod(adapter.sendAudio) : undefined,
+        sendVoice: adapter.sendVoice ? wrapMethod(adapter.sendVoice) : undefined,
         sendDocument: adapter.sendDocument ? wrapMethod(adapter.sendDocument) : undefined,
         sendSticker: adapter.sendSticker ? wrapMethod(adapter.sendSticker) : undefined,
         sendLocation: adapter.sendLocation ? wrapMethod(adapter.sendLocation) : undefined,
         sendContact: adapter.sendContact ? wrapMethod(adapter.sendContact) : undefined,
         sendPoll: adapter.sendPoll ? wrapMethod(adapter.sendPoll) : undefined,
         sendInteractive: adapter.sendInteractive ? wrapMethod(adapter.sendInteractive) : undefined,
-        
+        sendRichMessage: adapter.sendRichMessage ? wrapMethod(adapter.sendRichMessage) : undefined,
+
         // Action methods
         editMessage: adapter.editMessage ? wrapMethod(adapter.editMessage) : undefined,
         deleteMessage: adapter.deleteMessage ? wrapMethod(adapter.deleteMessage) : undefined,
-        
+        reactMessage: adapter.reactMessage ? wrapMethod(adapter.reactMessage) : undefined,
+
         // Client
         client: adapter.client ? adapter.client(parsedConfig, undefined) : undefined,
       }
@@ -329,15 +370,15 @@ export class Bot<
 
   /**
    * Factory helper for creating commands with validation and type safety.
-   * 
+   *
    * This method validates that all required fields are present and provides
    * type safety when creating commands in separate files.
-   * 
+   *
    * @example
    * ```typescript
    * // src/bot/commands/start.ts
    * import { Bot } from '@igniter-js/bot'
-   * 
+   *
    * export const startCommand = Bot.command({
    *   name: 'start',
    *   aliases: ['hello'],
@@ -391,15 +432,15 @@ export class Bot<
 
   /**
    * Factory helper for creating middleware with validation and type safety.
-   * 
+   *
    * This method validates that the middleware function is properly structured
    * and provides type safety when creating middleware in separate files.
-   * 
+   *
    * @example
    * ```typescript
    * // src/bot/middleware/auth.ts
    * import { Bot } from '@igniter-js/bot'
-   * 
+   *
    * export const authMiddleware = Bot.middleware(async (ctx, next) => {
    *   if (!isAuthorized(ctx.message.author.id)) {
    *     await ctx.bot.send({
@@ -428,12 +469,12 @@ export class Bot<
 
   /**
    * Internal factory for constructing a Bot with strong typing.
-   * 
+   *
    * @deprecated Use IgniterBot builder pattern instead.
    * @internal This is used by the builder and should not be called directly.
    */
   static create<
-    TAdapters extends Record<string, IBotAdapter<any>>,
+    TAdapters extends Record<string, IBotAdapter<any>> = {},
     TMiddlewares extends Middleware<any, any>[] = [],
     TCommands extends Record<string, BotCommand> = {},
   >(config: {
@@ -462,6 +503,27 @@ export class Bot<
   }
 
   /**
+   * Direct access to raw platform clients with full type inference.
+   *
+   * ```typescript
+   * // Zaileys — full WhatsApp client (groups, newsletters, profile, etc.)
+   * await bot.adapter.whatsapp.group.create('My Group', ['628xxx@s.whatsapp.net'])
+   * bot.adapter.whatsapp.on('qr', ({ qrString }) => { ... })
+   *
+   * // Telegram — HTTP client for direct API calls
+   * await bot.adapter.telegram.post('/sendMessage', { chat_id: 123, text: 'Hi' })
+   * ```
+   */
+  get adapter(): { [K in keyof TAdapters]: NonNullable<TAdapters[K]['rawClient']> } {
+    const result: Record<string, any> = {}
+    for (const [key, a] of Object.entries(this.adapters)) {
+      const adapter = a as any
+      result[key] = adapter.rawClient || adapter.client || null
+    }
+    return result as any
+  }
+
+  /**
    * Resolve command by name or alias (case-insensitive).
    */
   private resolveCommand(raw: string): CommandIndexEntry | undefined {
@@ -484,14 +546,35 @@ export class Bot<
 
     const config = (adapter as any)._config || {}
     const logger = this.logger
-    const commonParams = { 
-      channel: params.channel, 
-      config, 
-      logger, 
-      options: params.options 
+    const commonParams = {
+      channel: params.channel,
+      config,
+      logger,
+      options: params.options
     }
 
     const content = params.content
+
+    // Auto-detect: if text content has rich markers and adapter supports
+    // Rich Messages, upgrade to 'rich' type automatically.
+    if (
+      content.type === 'text' &&
+      adapter.sendRichMessage &&
+      (params.options?.parseMode === 'Rich' ||
+        (!params.options?.parseMode && isRichContent(content.content)))
+    ) {
+      await adapter.sendRichMessage({
+        ...commonParams,
+        markdown: content.content,
+        isRtl: params.options?.isRtl,
+        skipEntityDetection: params.options?.skipEntityDetection,
+      })
+      this.logger?.debug?.(
+        `Message sent {provider=${params.provider}, channel=${params.channel}, type=rich (auto-detected)}`,
+        `Bot:${this.name}#${this.id}`,
+      )
+      return
+    }
 
     // Route to specific method based on content type
     switch (content.type) {
@@ -550,6 +633,22 @@ export class Bot<
         await adapter.sendAudio({
           ...commonParams,
           audio: content.file || content.content,
+        })
+        break
+      }
+
+      case 'voice': {
+        if (!adapter.sendVoice) {
+          throw new BotError(
+            'CONTENT_TYPE_NOT_SUPPORTED',
+            `Voice content not supported by adapter '${params.provider}'`,
+            { provider: params.provider, contentType: 'voice' }
+          )
+        }
+        await adapter.sendVoice({
+          ...commonParams,
+          voice: content.file || content.content,
+          caption: content.caption,
         })
         break
       }
@@ -682,6 +781,24 @@ export class Bot<
         return
       }
 
+      case 'rich': {
+        if (!adapter.sendRichMessage) {
+          throw new BotError(
+            'CONTENT_TYPE_NOT_SUPPORTED',
+            `Rich content not supported by adapter '${params.provider}'`,
+            { provider: params.provider, contentType: 'rich' }
+          )
+        }
+        await adapter.sendRichMessage({
+          ...commonParams,
+          markdown: content.markdown,
+          html: content.html,
+          isRtl: content.isRtl ?? params.options?.isRtl,
+          skipEntityDetection: content.skipEntityDetection ?? params.options?.skipEntityDetection,
+        })
+        break
+      }
+
       default: {
         const contentType = (content as any).type
         throw new BotError(
@@ -694,6 +811,51 @@ export class Bot<
 
     this.logger?.debug?.(
       `Message sent {provider=${params.provider}, channel=${params.channel}, type=${content.type}}`,
+      `Bot:${this.name}#${this.id}`,
+    )
+  }
+
+  /**
+   * Reacts to a message with an emoji (provider abstraction).
+   * Routes to the adapter's reactMessage method.
+   */
+  async react(params: {
+    provider: string
+    channel: string
+    messageId: string
+    emoji: string
+    isBig?: boolean
+    options?: BotSendOptions
+  }): Promise<void> {
+    const adapter = this.adapters[params.provider]
+    if (!adapter) {
+      const err = new BotError(BotErrorCodes.PROVIDER_NOT_FOUND, `Provider ${params.provider} not found`, {
+        provider: params.provider,
+      })
+      this.logger?.error?.(err.message, `Bot:${this.name}#${this.id}`, err.meta)
+      throw err
+    }
+
+    if (!adapter.reactMessage) {
+      throw new BotError(
+        'CONTENT_TYPE_NOT_SUPPORTED',
+        `Reactions not supported by adapter '${params.provider}'`,
+        { provider: params.provider }
+      )
+    }
+
+    const config = (adapter as any)._config || {}
+    await adapter.reactMessage({
+      channel: params.channel,
+      messageId: params.messageId,
+      emoji: params.emoji,
+      isBig: params.isBig,
+      config,
+      logger: this.logger,
+    })
+
+    this.logger?.debug?.(
+      `Reaction sent {provider=${params.provider}, channel=${params.channel}, emoji=${params.emoji}}`,
       `Bot:${this.name}#${this.id}`,
     )
   }
@@ -719,13 +881,13 @@ export class Bot<
       if (index >= this.middlewares.length) {
         return context
       }
-      
+
       const current = this.middlewares[index]
-      
+
       let enrichedContext = context
       let nextCalled = false
       let nextResult: BotContext = context
-      
+
       const next = async () => {
         if (!nextCalled) {
           nextCalled = true
@@ -734,7 +896,7 @@ export class Bot<
       }
 
       const additions = await current(context, next)
-      
+
       if (additions && typeof additions === 'object') {
         enrichedContext = { ...context, ...additions }
         // If next wasn't called yet, call it with enriched context
@@ -746,12 +908,12 @@ export class Bot<
         }
         return nextResult
       }
-      
+
       // If next wasn't called, ensure we call it
       if (!nextCalled) {
         await next()
       }
-      
+
       return nextResult
     }
     currentCtx = await runner(0, currentCtx)
@@ -819,11 +981,12 @@ export class Bot<
    * This function enriches the raw context from adapters with convenient methods.
    */
   private createContextHelpers(
-    rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument'>,
+    rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'replyRich'>,
     provider: string
   ): BotContext {
     const userId = rawCtx.message.author.id
     const channelId = rawCtx.channel.id
+    const botAdapters = this.adapters // capture for use in ctx helpers
 
     // Get or create session
     const sessionStore = this.sessionStore!
@@ -834,7 +997,7 @@ export class Bot<
       if (sessionData) return sessionData
 
       let session = await sessionStore.get(userId, channelId)
-      
+
       if (!session) {
         const now = new Date()
         session = {
@@ -871,6 +1034,7 @@ export class Bot<
         id: this.id,
         name: this.name,
         send: async (params) => this.send(params),
+        react: async (params) => this.react(params),
         getAdapter: (p: string) => this.adapters[p as keyof TAdapters] as IBotAdapter<any> | undefined,
         getAdapters: () => this.adapters as Record<string, IBotAdapter<any>>,
       },
@@ -893,14 +1057,35 @@ export class Bot<
         },
       },
       async reply(content: BotOutboundContent | string, options?: BotSendOptions) {
-        const contentObj: BotOutboundContent = typeof content === 'string'
+        let contentObj: BotOutboundContent = typeof content === 'string'
           ? { type: 'text', content, raw: content }
           : content
+
+        // Auto-detect rich content: if the text has rich markers and the
+        // adapter supports Rich Messages, route to sendRichMessage instead.
+        if (
+          contentObj.type === 'text' &&
+          (options?.parseMode === 'Rich' ||
+            (!options?.parseMode && isRichContent(contentObj.content)))
+        ) {
+          const adapter = botAdapters[provider as keyof TAdapters] as any
+          if (adapter?.sendRichMessage) {
+            contentObj = { type: 'rich', markdown: contentObj.content }
+          }
+        }
 
         await ctx.bot.send({
           provider,
           channel: channelId,
           content: contentObj,
+          options,
+        })
+      },
+      async replyRich(markdown: string, options?: BotSendOptions) {
+        await ctx.bot.send({
+          provider,
+          channel: channelId,
+          content: { type: 'rich', markdown },
           options,
         })
       },
@@ -921,6 +1106,20 @@ export class Bot<
           type: 'image',
           content: typeof image === 'string' ? image : '',
           file: typeof image === 'object' ? image : undefined,
+          caption,
+        }
+        await ctx.bot.send({
+          provider,
+          channel: channelId,
+          content,
+          options,
+        })
+      },
+      async replyWithVoice(voice: string | File, caption?: string, options?: BotSendOptions) {
+        const content: BotOutboundContent = {
+          type: 'voice',
+          content: typeof voice === 'string' ? voice : '',
+          file: typeof voice === 'object' ? voice : undefined,
           caption,
         }
         await ctx.bot.send({
@@ -988,11 +1187,20 @@ export class Bot<
       }
 
       // Check if adapter supports reactions
-      // Note: Telegram doesn't support reactions via API, but we keep the interface for other adapters
-      if (adapter.capabilities.actions.react) {
+      if (adapter.capabilities.actions.react && adapter.reactMessage) {
         ctx.react = async (emoji: string, messageId?: string) => {
-          // This would need to be implemented by each adapter that supports reactions
-          this.logger?.warn?.('react not yet implemented', `Bot:${this.name}#${this.id}`)
+          const targetId = (messageId ?? rawCtx.message.id)!
+          if (!targetId) {
+            this.logger?.warn?.('react: no messageId available', `Bot:${this.name}#${this.id}`)
+            return
+          }
+          await adapter.reactMessage!({
+            channel: channelId,
+            messageId: targetId,
+            emoji,
+            config: (adapter as any)._config,
+            logger: this.logger,
+          })
         }
       }
 
@@ -1069,15 +1277,22 @@ export class Bot<
    */
   async start(): Promise<void> {
     const commandArray = Object.values(this.commands || {})
-    for (const adapter of Object.values(this.adapters)) {
+    for (const adapterKey of Object.keys(this.adapters)) {
+      const adapter = this.adapters[adapterKey]
       this.logger?.debug?.(
         `Initializing adapter '${adapter.name}'`,
         `Bot:${this.name}#${this.id}`,
       )
-      await (adapter as any).init({ 
-        commands: commandArray, 
+      await (adapter as any).init({
+        commands: commandArray,
         logger: this.logger,
-        botHandle: this.botHandle 
+        botHandle: this.botHandle,
+        // Connection-based adapters (e.g. zaileys) use this callback to push
+        // inbound messages into the bot pipeline without going through HTTP webhooks.
+        processContext: async (rawCtx: any) => {
+          const ctx = this.createContextHelpers(rawCtx, adapterKey)
+          await this.process(ctx)
+        },
       })
       this.logger?.debug?.(
         `Adapter '${adapter.name}' initialized`,

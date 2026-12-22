@@ -1,17 +1,24 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
 import type {
+    AdapterClient,
   BotAudioContent,
   BotDocumentContent,
   BotImageContent,
 } from '../../types/bot.types'
-import type { BotSendOptions, BotVideoContent } from '../../types/content'
+import type { BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { TelegramAdapterParams, TelegramUpdateSchema } from './telegram.schemas'
 import {
   fetchTelegramFileAsFile,
   parseTelegramMessageContent,
+  formatTelegramText,
+  truncateForTelegram,
+  TELEGRAM_MESSAGE_LIMIT,
+  TELEGRAM_CAPTION_LIMIT,
 } from './telegram.helpers'
 import { createTelegramClient } from './telegram.client'
+
+export { isRichContent } from './telegram.helpers'
 
 // Helper to build base payload with common options
 function buildBasePayload(channel: string, options?: BotSendOptions) {
@@ -20,7 +27,6 @@ function buildBasePayload(channel: string, options?: BotSendOptions) {
   if (options?.disableNotification) payload.disable_notification = true
   if (options?.disableWebPagePreview) payload.disable_web_page_preview = true
   if (options?.protectContent) payload.protect_content = true
-  // Note: parse_mode is now handled by formatTelegramText
   return payload
 }
 
@@ -36,15 +42,17 @@ function buildBasePayload(channel: string, options?: BotSendOptions) {
  * Logger Integration:
  *  All console logging replaced by structured logger (if provided).
  */
-export const telegram = Bot.adapter({
+export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<any>>({
   name: 'telegram',
   parameters: TelegramAdapterParams,
   capabilities: {
     content: {
       text: true,
+      rich: true, // Telegram supports Rich Messages (API 10.1+)
       image: true,
       video: true,
       audio: true,
+      voice: true,
       document: true,
       sticker: true,
       location: true,
@@ -55,9 +63,10 @@ export const telegram = Bot.adapter({
     actions: {
       edit: true,
       delete: true,
-      react: false, // Telegram doesn't support reactions (only in channels)
+      react: true, // Telegram supports setMessageReaction (API 10.1+)
       pin: true,
       thread: false, // Telegram doesn't support threads in the same way
+      streaming: true, // Telegram supports sendRichMessageDraft
     },
     features: {
       webhooks: true,
@@ -129,9 +138,12 @@ export const telegram = Bot.adapter({
     }
 
     const basePayload = buildBasePayload(channel, options)
-    const payload = { 
-      ...basePayload, 
-      text,
+    const formatted = formatTelegramText(text, options)
+    const truncated = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
+    const payload = {
+      ...basePayload,
+      text: truncated,
+      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
     }
     await client.post('/sendMessage', payload)
     logger?.debug?.('[telegram] text message sent', { channel })
@@ -146,7 +158,9 @@ export const telegram = Bot.adapter({
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, photo: image }
     if (caption) {
-      payload.caption = caption
+      const formatted = formatTelegramText(caption, options)
+      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
+      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
     }
     await client.post('/sendPhoto', payload)
     logger?.debug?.('[telegram] image sent', { channel })
@@ -161,7 +175,9 @@ export const telegram = Bot.adapter({
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, video }
     if (caption) {
-      payload.caption = caption
+      const formatted = formatTelegramText(caption, options)
+      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
+      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
     }
     await client.post('/sendVideo', payload)
     logger?.debug?.('[telegram] video sent', { channel })
@@ -180,6 +196,23 @@ export const telegram = Bot.adapter({
     logger?.debug?.('[telegram] audio sent', { channel })
   },
 
+  // Send voice message
+  sendVoice: async ({ client, channel, voice, caption, options, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
+    }
+
+    const basePayload = buildBasePayload(channel, options)
+    const payload: any = { ...basePayload, voice }
+    if (caption) {
+      const formatted = formatTelegramText(caption, options)
+      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
+      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
+    }
+    await client.post('/sendVoice', payload)
+    logger?.debug?.('[telegram] voice message sent', { channel })
+  },
+
   // Send document
   sendDocument: async ({ client, channel, file, filename, caption, options, logger }) => {
     if (!client) {
@@ -190,7 +223,9 @@ export const telegram = Bot.adapter({
     const payload: any = { ...basePayload, document: file }
     if (filename) payload.filename = filename
     if (caption) {
-      payload.caption = caption
+      const formatted = formatTelegramText(caption, options)
+      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
+      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
     }
     await client.post('/sendDocument', payload)
     logger?.debug?.('[telegram] document sent', { channel })
@@ -258,9 +293,12 @@ export const telegram = Bot.adapter({
     }
 
     const basePayload = buildBasePayload(channel, options)
-    const payload: any = { 
-      ...basePayload, 
-      text
+    const formatted = formatTelegramText(text, options)
+    const truncated = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
+    const payload: any = {
+      ...basePayload,
+      text: truncated,
+      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
     }
 
     // Convert BotButton[] to Telegram inline_keyboard format
@@ -269,7 +307,7 @@ export const telegram = Bot.adapter({
         inline_keyboard: inlineKeyboard.map(row =>
           row.map(button => {
             const telegramButton: any = { text: button.label }
-            
+
             switch (button.action) {
               case 'url':
                 telegramButton.url = typeof button.data === 'string' ? button.data : (button.data as any)?.url
@@ -287,7 +325,7 @@ export const telegram = Bot.adapter({
                 telegramButton.switch_inline_query = typeof button.data === 'string' ? button.data : ''
                 break
             }
-            
+
             return telegramButton
           })
         ),
@@ -305,7 +343,26 @@ export const telegram = Bot.adapter({
     await client.post('/sendMessage', payload)
     logger?.debug?.('[telegram] interactive message sent', { channel })
   },
-  
+
+  // Send rich structured message (headings, tables, media blocks, etc)
+  sendRichMessage: async ({ client, channel, markdown, html, isRtl, skipEntityDetection, options, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
+    }
+
+    const basePayload = buildBasePayload(channel, options)
+    const rich_message: any = {}
+
+    if (markdown) rich_message.markdown = markdown
+    if (html) rich_message.html = html
+    if (isRtl) rich_message.is_rtl = true
+    if (skipEntityDetection) rich_message.skip_entity_detection = true
+
+    const payload: any = { ...basePayload, rich_message }
+    await client.post('/sendRichMessage', payload)
+    logger?.debug?.('[telegram] rich message sent', { channel })
+  },
+
   // Send typing indicator to show the bot is processing
   sendTyping: async ({ client, channel, logger }) => {
     if (!client) {
@@ -316,7 +373,7 @@ export const telegram = Bot.adapter({
       chat_id: channel,
       action: 'typing',
     }))
-    
+
     if (isTryCatchError(result)) {
       logger?.warn?.('[telegram] sendTyping error', result.error)
       // Don't throw - typing indicator failures are not critical
@@ -338,7 +395,9 @@ export const telegram = Bot.adapter({
 
     // Handle different content types
     if (content.type === 'text') {
-      payload.text = content.content
+      const formatted = formatTelegramText(content.content, options)
+      payload.text = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
+      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
       if (options?.disableWebPagePreview) payload.disable_web_page_preview = true
 
       await client.post('/editMessageText', payload)
@@ -347,9 +406,11 @@ export const telegram = Bot.adapter({
       // For media messages, we can only edit the caption
       const mediaContent = content as BotImageContent | BotVideoContent
       if (mediaContent.caption !== undefined) {
+        const formatted = formatTelegramText(mediaContent.caption, options)
         await client.post('/editMessageCaption', {
           ...payload,
-          caption: mediaContent.caption,
+          caption: truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode),
+          ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
         })
         logger?.debug?.('[telegram] message caption edited', { channel, messageId })
       } else {
@@ -363,12 +424,12 @@ export const telegram = Bot.adapter({
     } else if (content.type === 'interactive') {
       // For interactive messages, we can edit the reply markup
       const replyMarkup: any = {}
-      
+
       if (content.inlineKeyboard && content.inlineKeyboard.length > 0) {
         replyMarkup.inline_keyboard = content.inlineKeyboard.map(row =>
           row.map(button => {
             const telegramButton: any = { text: button.label }
-            
+
             switch (button.action) {
               case 'url':
                 telegramButton.url = typeof button.data === 'string' ? button.data : (button.data as any)?.url
@@ -386,7 +447,7 @@ export const telegram = Bot.adapter({
                 telegramButton.switch_inline_query = typeof button.data === 'string' ? button.data : ''
                 break
             }
-            
+
             return telegramButton
           })
         )
@@ -425,8 +486,26 @@ export const telegram = Bot.adapter({
 
     logger?.debug?.('[telegram] message deleted', { channel, messageId })
   },
+
+  // React to a message with an emoji
+  reactMessage: async ({ client, channel, messageId, emoji, isBig, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
+    }
+
+    const payload: any = {
+      chat_id: channel,
+      message_id: parseInt(messageId),
+      reaction: [{ type: 'emoji', emoji }],
+    }
+    if (isBig) payload.is_big = true
+
+    await client.post('/setMessageReaction', payload)
+    logger?.debug?.('[telegram] reaction sent', { channel, messageId, emoji })
+  },
+
   // Handle Telegram webhook: return bot context or null if unhandled
-  handle: async ({ request, config, logger, botHandle }) => {
+  handle: async ({ request, client, config, logger, botHandle }) => {
     // 1. Verify Secret Token (if configured)
     if (config.webhook?.secret) {
       const secretTokenHeader = request.headers.get(
@@ -566,6 +645,7 @@ export const telegram = Bot.adapter({
             isGroup,
           },
             message: {
+            id: String(msg.message_id),
             content,
             attachments,
             author: {
@@ -576,6 +656,101 @@ export const telegram = Bot.adapter({
             isMentioned,
           },
         }
+      }
+    }
+
+    // Callback query (button press on inline keyboard)
+    if (update.callback_query) {
+      const cb = update.callback_query
+
+      // Auto-answer to stop Telegram loading indicator
+      // (fire-and-forget — user can send a custom answer via the client if needed)
+      client?.post('/answerCallbackQuery', {
+        callback_query_id: cb.id,
+      }).catch(() => { /* non-critical, ignore */ })
+
+      if (!cb.message) {
+        logger?.warn?.('[telegram] callback without message context (inline mode not supported yet)')
+        return null
+      }
+
+      const chat = cb.message.chat
+
+      return {
+        event: 'message',
+        provider: 'telegram',
+        channel: {
+          id: String(chat.id),
+          name: chat.title || chat.first_name || String(chat.id),
+          isGroup: ['group', 'supergroup'].includes(chat.type),
+        },
+        message: {
+          id: String(cb.message.message_id),
+          content: {
+            type: 'callback',
+            callbackId: cb.id,
+            data: cb.data || '',
+            messageId: String(cb.message.message_id),
+            raw: cb.data || '',
+          } as BotCallbackContent,
+          attachments: [],
+          author: {
+            id: String(cb.from.id),
+            name: `${cb.from.first_name}${cb.from.last_name ? ` ${cb.from.last_name}` : ''}`,
+            username: cb.from.username || 'unknown',
+          },
+          isMentioned: true,
+        },
+      }
+    }
+
+    // Poll answer (someone voted in a poll)
+    if (update.poll_answer) {
+      const pa = update.poll_answer
+
+      // Determine channel and author
+      // - Anonymous polls in supergroups: voter_chat present
+      // - Non-anonymous polls: user present
+      const voterChat = pa.voter_chat
+      const user = pa.user
+
+      return {
+        event: 'message',
+        provider: 'telegram',
+        channel: {
+          id: voterChat
+            ? String(voterChat.id)
+            : user
+              ? String(user.id)
+              : 'unknown',
+          name: voterChat
+            ? voterChat.title || voterChat.first_name || String(voterChat.id)
+            : user
+              ? user.first_name || String(user.id)
+              : 'unknown',
+          isGroup: voterChat
+            ? ['group', 'supergroup', 'channel'].includes(voterChat.type)
+            : false,
+        },
+        message: {
+          content: {
+            type: 'poll_answer',
+            pollId: pa.poll_id,
+            optionIds: pa.option_ids,
+            raw: pa.poll_id,
+          } as BotPollAnswerContent,
+          attachments: [],
+          author: {
+            id: user ? String(user.id) : voterChat ? String(voterChat.id) : 'unknown',
+            name: user
+              ? `${user.first_name}${user.last_name ? ` ${user.last_name}` : ''}`
+              : voterChat
+                ? voterChat.title || voterChat.first_name || String(voterChat.id)
+                : 'unknown',
+            username: user?.username || voterChat?.username || 'unknown',
+          },
+          isMentioned: false,
+        },
       }
     }
 

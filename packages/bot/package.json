@@ -1,6 +1,6 @@
 {
   "name": "@igniter-js/bot",
-  "version": "0.2.13",
+  "version": "0.2.105",
   "description": "A modern, type-safe multi-platform bot framework for the Igniter.js ecosystem (adapters, middleware, commands, rich content).",
   "author": "Felipe Barcelos <felipebarcelospro@gmail.com>",
   "license": "MIT",
@@ -13,20 +13,22 @@
   },
   "homepage": "https://igniterjs.tryfractal.co",
   "keywords": [
-    "igniter-js",
-    "bot",
-    "chatbot",
-    "telegram",
-    "whatsapp",
-    "messaging",
-    "adapter",
-    "middleware",
-    "commands",
-    "typescript",
-    "zod",
-    "framework",
-    "type-safe"
-  ],
+  "igniter-js",
+  "bot",
+  "chatbot",
+  "telegram",
+  "whatsapp",
+  "zaileys",
+  "baileys",
+  "messaging",
+  "adapter",
+  "middleware",
+  "commands",
+  "typescript",
+  "zod",
+  "framework",
+  "type-safe"
+],
   "sideEffects": false,
   "type": "module",
   "main": "dist/index.js",
@@ -91,7 +93,13 @@
     "zod": "^3.25.67"
   },
   "peerDependencies": {
-    "typescript": ">=5.0.0"
+    "typescript": ">=5.0.0",
+    "zaileys": "*"
+  },
+  "peerDependenciesMeta": {
+    "zaileys": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@igniter-js/eslint-config": "*",
@@ -99,7 +107,8 @@
     "eslint": "^8.57.0",
     "tsup": "^8.3.5",
     "typescript": "^5.6.3",
-    "vitest": "^2.1.4"
+    "vitest": "^2.1.4",
+    "zaileys": "*"
   },
   "tsup": {
     "entry": {
@@ -108,6 +117,7 @@
       "adapters/telegram/index": "src/adapters/telegram/index.ts",
       "adapters/whatsapp/index": "src/adapters/whatsapp/index.ts",
       "adapters/discord/index": "src/adapters/discord/index.ts",
+      "adapters/zaileys/index": "src/adapters/zaileys/index.ts",
       "middlewares/index": "src/middlewares/index.ts",
       "plugins/index": "src/plugins/index.ts",
       "stores/index": "src/stores/index.ts",

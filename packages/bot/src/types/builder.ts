@@ -51,7 +51,7 @@ export interface BotBuilderConfig {
   id?: string
   name?: string
   logger?: BotLogger
-  adapters: Record<string, IBotAdapter<any>>
+  adapters: Record<string, IBotAdapter<any, any>>
   commands: Record<string, BotCommand>
   middlewares: Middleware<any, any>[]
   sessionStore?: BotSessionStore
