@@ -1209,6 +1209,7 @@ export class Bot<
         ctx.sendTyping = async () => {
           await adapter.sendTyping!({
             channel: channelId,
+            messageId: rawCtx.message.id,
             config: (adapter as any)._config,
             logger: this.logger,
           })

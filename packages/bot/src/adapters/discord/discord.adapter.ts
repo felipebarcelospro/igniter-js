@@ -514,7 +514,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
 
     if (!parsedInteraction.success) {
       logger?.warn?.('[discord] invalid interaction structure', {
-        errors: parsedInteraction.error.errors,
+        errors: parsedInteraction.error.issues,
       })
       throw new Error(
         `Invalid Discord interaction structure: ${parsedInteraction.error.message}`,

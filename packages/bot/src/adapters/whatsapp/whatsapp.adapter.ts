@@ -2,7 +2,7 @@ import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
 import type { BotAttachmentContent, BotContent } from '../../types/bot.types'
 import { z } from 'zod'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
-import { parsers } from './whatsapp.helpers'
+import { buildRecipient, parsers } from './whatsapp.helpers'
 import {
   WhatsAppAdapterParams,
   type WhatsAppWebhookSchema,
@@ -102,7 +102,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'text',
       text: { body: text },
     }
@@ -132,7 +132,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'image',
       image: {
         link: imageUrl,
@@ -165,7 +165,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'video',
       video: {
         link: videoUrl,
@@ -198,7 +198,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'audio',
       audio: {
         link: audioUrl,
@@ -227,7 +227,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'document',
       document: {
         link: fileUrl,
@@ -260,7 +260,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'sticker',
       sticker: {
         link: stickerUrl,
@@ -284,7 +284,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'location',
       location: {
         latitude,
@@ -311,7 +311,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'contacts',
       contacts: [{
         name: {
@@ -344,7 +344,7 @@ export const whatsapp = Bot.adapter({
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
-      to: channel,
+      ...buildRecipient(channel),
       type: 'interactive',
       interactive: {
         type: inlineKeyboard && inlineKeyboard.length > 0 ? 'button' : 'list',
@@ -408,16 +408,22 @@ export const whatsapp = Bot.adapter({
   },
 
   // Send typing indicator to show the bot is processing
-  sendTyping: async ({ client, channel, logger }) => {
+  sendTyping: async ({ client, channel, messageId, logger }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
+    // The Cloud API binds the indicator to an inbound message (and marks it as read)
+    if (!messageId) {
+      logger?.debug?.('[whatsapp] typing indicator skipped: no inbound message id', { channel })
+      return
+    }
+
     const result = await tryCatch(() => client.post('/messages', {
       messaging_product: 'whatsapp',
-      to: channel,
-      type: 'typing',
-      action: 'typing', // 'typing' or 'cancel'
+      status: 'read',
+      message_id: messageId,
+      typing_indicator: { type: 'text' },
     }))
 
     if (isTryCatchError(result)) {
@@ -453,14 +459,20 @@ export const whatsapp = Bot.adapter({
       return null as any
     }
 
-    const authorId = message.from
-    const authorName = value.contacts?.[0]?.profile?.name || authorId
+    // Users with a username may hide their phone number: fall back to the business-scoped user ID
+    const contact = value.contacts?.[0]
+    const authorId = message.from || message.from_user_id || contact?.user_id
+    if (!authorId) {
+      logger?.warn?.('[whatsapp] ignoring message without sender id', { messageId: message.id })
+      return null as any
+    }
+    const authorName = contact?.profile?.name || authorId
     // For WhatsApp, the channel is the sender (from field)
     // In groups, message.from is the sender, but we need the group ID from metadata
-    const channelId = message.from
+    const channelId = authorId
 
     // Determine if this is a group chat
-    const isGroup = channelId?.includes('@g.us') || false
+    const isGroup = channelId.includes('@g.us')
 
     // Determine if bot was mentioned
     let isMentioned = false
@@ -504,17 +516,18 @@ export const whatsapp = Bot.adapter({
       event: 'message',
       provider: 'whatsapp',
       channel: {
-        id: channelId as string,
+        id: channelId,
         name: value.metadata?.display_phone_number || channelId,
         isGroup,
       },
       message: {
+        id: message.id,
         content,
         attachments,
         author: {
           id: authorId,
           name: authorName,
-          username: authorId,
+          username: contact?.profile?.username || authorId,
         },
         isMentioned,
       },

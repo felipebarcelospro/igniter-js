@@ -530,7 +530,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     if (!parsedUpdate.success) {
       logger?.warn?.('[telegram] invalid update structure', {
-        errors: parsedUpdate.error.errors,
+        errors: parsedUpdate.error.issues,
       })
       throw new Error(
         `Invalid Telegram update structure: ${parsedUpdate.error.message}`,

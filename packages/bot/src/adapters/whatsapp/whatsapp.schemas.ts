@@ -45,15 +45,18 @@ export const WhatsAppAdapterParams = z
 
 /**
  * Schema for WhatsApp contact information.
- * - wa_id: WhatsApp user ID.
+ * - wa_id: WhatsApp user ID (phone), when shared.
+ * - user_id: Business-scoped user ID (BSUID).
  * - profile: Optional profile object containing the user's name.
  */
 export const WhatsAppContactSchema = z
   .object({
-    wa_id: z.string().describe('WhatsApp unique user identifier'),
+    wa_id: z.string().optional().describe('WhatsApp ID (phone). Omitted when the user hides it behind a username'),
+    user_id: z.string().optional().describe('Business-scoped user ID (BSUID)'),
     profile: z
       .object({
         name: z.string().optional().describe('Display name (if provided)'),
+        username: z.string().optional().describe('WhatsApp username (if adopted)'),
       })
       .optional()
       .describe('Optional profile metadata'),
@@ -63,7 +66,8 @@ export const WhatsAppContactSchema = z
 /**
  * Schema for WhatsApp message object.
  * - id: Message ID.
- * - from: Sender's WhatsApp ID.
+ * - from: Sender's WhatsApp ID (phone), when shared.
+ * - from_user_id: Sender's business-scoped user ID (BSUID).
  * - type: Message type ('text', 'image', 'document', 'audio').
  * - text: Optional text content.
  * - image: Optional image file reference.
@@ -74,7 +78,8 @@ export const WhatsAppContactSchema = z
 export const WhatsAppMessageSchema = z
   .object({
     id: z.string().describe('Unique message ID'),
-    from: z.string().describe('Sender WhatsApp ID (phone)'),
+    from: z.string().optional().describe('Sender WhatsApp ID (phone). Omitted when the user hides it behind a username'),
+    from_user_id: z.string().optional().describe('Sender business-scoped user ID (BSUID)'),
     type: z.enum(['text', 'image', 'document', 'audio']).describe('Message kind'),
     text: z
       .object({ body: z.string().describe('Text body content') })

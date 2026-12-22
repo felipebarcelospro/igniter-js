@@ -13,62 +13,97 @@
   },
   "homepage": "https://igniterjs.tryfractal.co",
   "keywords": [
-  "igniter-js",
-  "bot",
-  "chatbot",
-  "telegram",
-  "whatsapp",
-  "zaileys",
-  "baileys",
-  "messaging",
-  "adapter",
-  "middleware",
-  "commands",
-  "typescript",
-  "zod",
-  "framework",
-  "type-safe"
-],
+    "igniter-js",
+    "bot",
+    "chatbot",
+    "telegram",
+    "whatsapp",
+    "zaileys",
+    "baileys",
+    "messaging",
+    "adapter",
+    "middleware",
+    "commands",
+    "typescript",
+    "zod",
+    "framework",
+    "type-safe"
+  ],
   "sideEffects": false,
   "type": "module",
-  "main": "dist/index.js",
+  "main": "dist/index.cjs",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./adapters": {
-      "types": "./dist/adapters/index.d.ts",
-      "import": "./dist/adapters/index.mjs",
-      "require": "./dist/adapters/index.cjs"
+      "import": {
+        "types": "./dist/adapters/index.d.ts",
+        "default": "./dist/adapters/index.mjs"
+      },
+      "require": {
+        "types": "./dist/adapters/index.d.cts",
+        "default": "./dist/adapters/index.cjs"
+      }
     },
     "./adapters/*": {
-      "types": "./dist/adapters/*.d.ts",
-      "import": "./dist/adapters/*.mjs",
-      "require": "./dist/adapters/*.cjs"
+      "import": {
+        "types": "./dist/adapters/*/index.d.ts",
+        "default": "./dist/adapters/*/index.mjs"
+      },
+      "require": {
+        "types": "./dist/adapters/*/index.d.cts",
+        "default": "./dist/adapters/*/index.cjs"
+      }
     },
     "./middlewares": {
-      "types": "./dist/middlewares/index.d.ts",
-      "import": "./dist/middlewares/index.mjs",
-      "require": "./dist/middlewares/index.cjs"
+      "import": {
+        "types": "./dist/middlewares/index.d.ts",
+        "default": "./dist/middlewares/index.mjs"
+      },
+      "require": {
+        "types": "./dist/middlewares/index.d.cts",
+        "default": "./dist/middlewares/index.cjs"
+      }
     },
     "./plugins": {
-      "types": "./dist/plugins/index.d.ts",
-      "import": "./dist/plugins/index.mjs",
-      "require": "./dist/plugins/index.cjs"
+      "import": {
+        "types": "./dist/plugins/index.d.ts",
+        "default": "./dist/plugins/index.mjs"
+      },
+      "require": {
+        "types": "./dist/plugins/index.d.cts",
+        "default": "./dist/plugins/index.cjs"
+      }
     },
     "./stores": {
-      "types": "./dist/stores/index.d.ts",
-      "import": "./dist/stores/index.mjs",
-      "require": "./dist/stores/index.cjs"
+      "import": {
+        "types": "./dist/stores/index.d.ts",
+        "default": "./dist/stores/index.mjs"
+      },
+      "require": {
+        "types": "./dist/stores/index.d.cts",
+        "default": "./dist/stores/index.cjs"
+      }
     },
     "./types": {
-      "types": "./dist/types/index.d.ts",
-      "import": "./dist/types/index.mjs",
-      "require": "./dist/types/index.cjs"
+      "import": {
+        "types": "./dist/types/index.d.ts",
+        "default": "./dist/types/index.mjs"
+      },
+      "require": {
+        "types": "./dist/types/index.d.cts",
+        "default": "./dist/types/index.cjs"
+      }
     },
     "./package.json": "./package.json"
   },
@@ -90,7 +125,7 @@
     "prepublishOnly": "npm run clean && npm run build && npm run typecheck"
   },
   "dependencies": {
-    "zod": "^3.25.67"
+    "zod": "^3.25.0 || ^4.0.0"
   },
   "peerDependencies": {
     "typescript": ">=5.0.0",

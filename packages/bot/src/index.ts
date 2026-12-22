@@ -43,7 +43,7 @@
  *
  *  // In a Next.js API route:
  *  export async function POST(req: Request) {
- *    return bot.handle('telegram', req)
+ *    return bot.handle('telegram')(req)
  *  }
  */
 

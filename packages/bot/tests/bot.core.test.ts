@@ -85,7 +85,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
 
       // Verify that mockHandle was called
       expect(mockAdapter.mockHandle).toHaveBeenCalled()
@@ -156,7 +156,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
 
       // Verify reply was called
       expect(sendSpy).toHaveBeenCalledWith(
@@ -231,7 +231,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
     })
   })
 
@@ -293,7 +293,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
     })
 
     it('should chain multiple middlewares correctly', async () => {
@@ -359,7 +359,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
     })
   })
 
@@ -416,7 +416,7 @@ describe('Bot Core Functionality', () => {
         body: JSON.stringify({}),
       })
 
-      await bot.handle('mock', request)
+      await bot.handle('mock')(request)
 
       // Verify session was saved
       const session = await store.get('user-123', 'channel-123')

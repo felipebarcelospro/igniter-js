@@ -77,9 +77,10 @@ export const ZaileysAdapterParams = z
      * Only used when authType is 'qr'.
      */
     onQr: z
-      .function()
-      .args(z.string(), z.number())
-      .returns(z.void())
+      .custom<(qrString: string, expiresAt: number) => void>(
+        (value) => typeof value === 'function',
+        'Expected a function',
+      )
       .optional()
       .describe('Callback receiving (qrString: string, expiresAt: number) when QR code is ready.'),
     /**
@@ -88,9 +89,10 @@ export const ZaileysAdapterParams = z
      * Only used when authType is 'pairing'.
      */
     onPairingCode: z
-      .function()
-      .args(z.string(), z.number())
-      .returns(z.void())
+      .custom<(code: string, expiresAt: number) => void>(
+        (value) => typeof value === 'function',
+        'Expected a function',
+      )
       .optional()
       .describe('Callback receiving (code: string, expiresAt: number) when pairing code is ready.'),
   })

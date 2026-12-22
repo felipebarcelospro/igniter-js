@@ -72,6 +72,8 @@ export interface AdapterVerifyParams<TConfig extends Record<string, any>> {
 export interface AdapterSendTypingParams<TConfig extends Record<string, any>> {
   client?: AdapterClient<TConfig>
   channel: string
+  /** Inbound message being answered. Required by platforms that bind typing to a message (WhatsApp Cloud API). */
+  messageId?: string
   config: TConfig
   logger?: BotLogger
 }

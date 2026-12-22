@@ -29,6 +29,8 @@ export default defineConfig({
     'adapters/telegram/index': 'src/adapters/telegram/index.ts',
     'adapters/whatsapp/index': 'src/adapters/whatsapp/index.ts',
     'adapters/discord/index': 'src/adapters/discord/index.ts',
+    'adapters/nextjs/index': 'src/adapters/nextjs/index.ts',
+    'adapters/tanstack-start/index': 'src/adapters/tanstack-start/index.ts',
     'adapters/zaileys/index': 'src/adapters/zaileys/index.ts',
 
     // Middlewares barrel (for @igniter-js/bot/middlewares)

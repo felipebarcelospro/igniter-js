@@ -26,6 +26,22 @@ import type {
   BotImageContent,
   BotTextContent,
 } from '../../types/bot.types'
+import { WHATSAPP_GRAPH_API_URL } from './whatsapp.constants'
+
+/** Business-scoped user IDs look like `US.1349...` (or `US.ENT.1349...` for parent portfolios). */
+const BSUID_PATTERN = /^[A-Z]{2}\.(ENT\.)?[A-Za-z0-9]+$/
+
+/**
+ * Builds the addressing field of an outbound message.
+ * Phone numbers go in `to`; business-scoped user IDs must go in `recipient`.
+ *
+ * @param channel Phone number, group ID or business-scoped user ID.
+ */
+export function buildRecipient(
+  channel: string,
+): { to: string } | { recipient: string } {
+  return BSUID_PATTERN.test(channel) ? { recipient: channel } : { to: channel }
+}
 
 /**
  * Collection of helper parser functions for WhatsApp message payloads.
@@ -121,7 +137,7 @@ export const parsers = {
       token: string,
     ): Promise<{ base64: string; mimeType: string; file: File }> {
       const mediaUrlRes = await fetch(
-        `https://graph.facebook.com/v17.0/${mediaId}`,
+        `${WHATSAPP_GRAPH_API_URL}/${mediaId}`,
         {
           headers: { Authorization: `Bearer ${token}` },
         },

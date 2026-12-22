@@ -7,6 +7,7 @@
 
 import type { BotLogger } from '../../types/bot.types'
 import type { AdapterClient } from '../../types/adapter'
+import { WHATSAPP_GRAPH_API_URL } from './whatsapp.constants'
 
 /**
  * Creates a pre-configured HTTP client for the WhatsApp Cloud API
@@ -39,7 +40,7 @@ export function createWhatsAppClient(
   token: string,
   logger?: BotLogger
 ): AdapterClient<any> {
-  const baseURL = `https://graph.facebook.com/v22.0/${phoneNumberId}`
+  const baseURL = `${WHATSAPP_GRAPH_API_URL}/${phoneNumberId}`
   
   async function request<T = any>(options: {
     method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH'

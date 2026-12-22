@@ -229,7 +229,8 @@ src/
     whatsapp/
       whatsapp.adapter.ts   # WhatsApp Cloud API adapter (implements IBotAdapter)
       whatsapp.client.ts    # HTTP client factory for WhatsApp Cloud API
-      whatsapp.helpers.ts   # Parsing utilities
+      whatsapp.constants.ts # Graph API base URL (single place to bump the version)
+      whatsapp.helpers.ts   # Parsing utilities & recipient addressing (phone vs BSUID)
       whatsapp.schemas.ts   # Zod schemas for WhatsApp config
       index.ts              # Exports adapter factory
     discord/
@@ -1119,27 +1120,28 @@ export const handler = handlers
 
 ```json
 {
+  "main": "dist/index.cjs",
   "exports": {
-    ".": "./dist/index.mjs",
-    "./adapters": "./dist/adapters/index.mjs",
-    "./adapters/telegram": "./dist/adapters/telegram/index.mjs",
-    "./adapters/whatsapp": "./dist/adapters/whatsapp/index.mjs",
-    "./adapters/discord": "./dist/adapters/discord/index.mjs",
-    "./adapters/nextjs": "./dist/adapters/nextjs/index.mjs",
-    "./adapters/tanstack-start": "./dist/adapters/tanstack-start/index.mjs",
-    "./middlewares": "./dist/middlewares/index.mjs",
-    "./plugins": "./dist/plugins/index.mjs",
-    "./stores": "./dist/stores/index.mjs",
-    "./types": "./dist/types/index.mjs"
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.mjs" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./adapters/*": {
+      "import": { "types": "./dist/adapters/*/index.d.ts", "default": "./dist/adapters/*/index.mjs" },
+      "require": { "types": "./dist/adapters/*/index.d.cts", "default": "./dist/adapters/*/index.cjs" }
+    }
   },
   "sideEffects": false
 }
 ```
 
+`./adapters`, `./middlewares`, `./plugins`, `./stores` and `./types` follow the same shape.
+A new adapter also needs its own entry in `tsup.config.ts`, otherwise `./adapters/<name>` will not resolve.
+
 **Key constraints:**
 - `sideEffects: false` — All imports are pure; tree-shaking works by default
 - No circular dependencies between modules
-- Only `zod` is a runtime dependency; everything else is bundled
+- Only `zod` is a runtime dependency (`^3.25.0 || ^4.0.0`); code must work on both majors (e.g. use `error.issues`, avoid `z.function().args()`)
 - TypeScript >= 5.0 required as peer dependency
 
 ---

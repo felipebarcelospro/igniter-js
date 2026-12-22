@@ -46,7 +46,7 @@ yarn add @igniter-js/bot zod
 bun add @igniter-js/bot zod
 ```
 
-**Requirements:** Node.js >= 18, TypeScript >= 5.0, Zod >= 3.0
+**Requirements:** Node.js >= 18, TypeScript >= 5.0, Zod 3.25+ or 4.x
 
 ### Import Paths
 
@@ -361,6 +361,13 @@ whatsapp({
 - ✅ Message reactions
 - ❌ No edit/delete via API
 - **Limits:** 4,096 chars, 100 MB files, 3 buttons per message
+
+**User identity:** people who adopt a WhatsApp username can hide their phone number. In that case
+`ctx.message.author.id` and `ctx.channel.id` contain Meta's business-scoped user ID (e.g. `US.1349...`)
+instead of the phone, and replies are addressed to it automatically. Don't assume these IDs are phone
+numbers; the same person may also get a new session if their phone stops being shared.
+
+**Typing indicator:** `ctx.sendTyping()` also marks the inbound message as read (Cloud API behavior).
 
 ### WhatsApp (Zaileys — Baileys-based)
 
