@@ -15,7 +15,16 @@
  */
 
 import type { BotContext, BotAttachmentContent, BotLogger } from '../../types/bot.types'
-import type { BotContent, BotOutboundContent } from '../../types/content'
+import type { BotContent } from '../../types/content'
+import { parseMessageText } from '../../utils/message-text'
+
+/** Clicks inside a group belong to the group chat, not to a private chat with whoever clicked. */
+function resolveClickChannel(ctx: any, authorId: string, authorName: string) {
+  const roomId: string | undefined = ctx.key?.remoteJid
+  return roomId?.endsWith('@g.us')
+    ? { id: roomId, name: `Group ${roomId}`, isGroup: true }
+    : { id: authorId, name: authorName, isGroup: false }
+}
 
 /**
  * Collection of helper functions for the zaileys adapter.
@@ -65,22 +74,7 @@ export const zaileysHelpers = {
 
     switch (ctx.chatType) {
       case 'text':
-        // Check if it's a command (starts with '/')
-        if (text.startsWith('/')) {
-          const [commandWithSlash, ...params] = text.trim().split(' ')
-          const command = commandWithSlash.slice(1)
-          return {
-            type: 'command',
-            command,
-            params,
-            raw: text,
-          }
-        }
-        return {
-          type: 'text',
-          content: text,
-          raw: text,
-        }
+        return parseMessageText(text) ?? { type: 'text', content: text, raw: text }
 
       case 'image':
         return {
@@ -135,12 +129,14 @@ export const zaileysHelpers = {
           raw: text,
         }
 
-      case 'contact':
+      case 'contact': {
+        const vcard: string = ctx.media?.vcard ?? ctx.media?.contacts?.[0]?.vcard ?? ''
         return {
           type: 'contact',
-          phoneNumber: ctx.senderId?.split('@')[0] || '',
-          firstName: ctx.senderName || '',
+          phoneNumber: vcard.match(/waid=(\d+)/i)?.[1] ?? vcard.match(/^(?:item\d+\.)?TEL[^:\r\n]*:(.+)$/im)?.[1]?.trim() ?? '',
+          firstName: ctx.media?.displayName ?? ctx.media?.contacts?.[0]?.displayName ?? '',
         }
+      }
 
       case 'location':
       case 'live-location':
@@ -226,7 +222,7 @@ export const zaileysHelpers = {
     zaileysCtx: any,
     logger?: BotLogger,
     botHandle?: string,
-  ): Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null> {
+  ): Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null> {
    // Skip own messages when ignoreMe is not explicitly overridden
    if (zaileysCtx.isFromMe) {
      logger?.debug?.('[zaileys] skipping own message')
@@ -275,6 +271,14 @@ export const zaileysHelpers = {
     const content = zaileysHelpers.parseContent(zaileysCtx)
     const attachments = await zaileysHelpers.downloadAttachments(zaileysCtx)
 
+    // Same shape as the other adapters: media content carries the downloaded file
+    const [media] = attachments
+    if (media && content && ['image', 'video', 'audio', 'document', 'sticker'].includes(content.type)) {
+      Object.assign(content, {
+        file: new File([Buffer.from(media.content, 'base64')], media.name, { type: media.type }),
+      })
+    }
+
     logger?.debug?.('[zaileys] inbound message', {
       chatType: zaileysCtx.chatType,
       isGroup,
@@ -311,7 +315,7 @@ export const zaileysHelpers = {
   buildButtonClickContext(
     zaileysCtx: any,
     logger?: BotLogger,
-  ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
+  ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
     const sender = zaileysCtx.sender
     if (!sender?.jid) {
       logger?.debug?.('[zaileys] button-click without sender')
@@ -329,11 +333,7 @@ export const zaileysHelpers = {
     return {
       event: 'message',
       provider: 'zaileys',
-      channel: {
-        id: authorId,
-        name: authorName,
-        isGroup: false,
-      },
+      channel: resolveClickChannel(zaileysCtx, authorId, authorName),
       message: {
         id: zaileysCtx.key?.id || undefined,
         content: {
@@ -359,7 +359,7 @@ export const zaileysHelpers = {
   buildListSelectContext(
     zaileysCtx: any,
     logger?: BotLogger,
-  ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
+  ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
     const sender = zaileysCtx.sender
     if (!sender?.jid) {
       logger?.debug?.('[zaileys] list-select without sender')
@@ -377,11 +377,7 @@ export const zaileysHelpers = {
     return {
       event: 'message',
       provider: 'zaileys',
-      channel: {
-        id: authorId,
-        name: authorName,
-        isGroup: false,
-      },
+      channel: resolveClickChannel(zaileysCtx, authorId, authorName),
       message: {
         id: zaileysCtx.key?.id || undefined,
         content: {

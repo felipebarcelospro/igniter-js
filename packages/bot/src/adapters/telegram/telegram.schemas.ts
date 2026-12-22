@@ -124,6 +124,38 @@ export const TelegramUpdateSchema = z
           })
           .optional()
           .describe('Voice message attachment'),
+        video: z
+          .object({
+            file_id: z.string(),
+            duration: z.number().optional(),
+            width: z.number().optional(),
+            height: z.number().optional(),
+            mime_type: z.string().optional(),
+            file_name: z.string().optional(),
+          })
+          .optional()
+          .describe('Video message attachment'),
+        sticker: z
+          .object({ file_id: z.string(), emoji: z.string().optional() })
+          .optional()
+          .describe('Sticker message'),
+        location: z
+          .object({ latitude: z.number(), longitude: z.number() })
+          .optional()
+          .describe('Shared location'),
+        venue: z
+          .object({ title: z.string(), address: z.string() })
+          .optional()
+          .describe('Place name and address of a shared location'),
+        contact: z
+          .object({
+            phone_number: z.string(),
+            first_name: z.string(),
+            last_name: z.string().optional(),
+            user_id: z.number().optional(),
+          })
+          .optional()
+          .describe('Shared contact'),
         caption: z.string().optional().describe('Media caption'),
       })
       .optional()

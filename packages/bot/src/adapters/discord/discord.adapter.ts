@@ -9,11 +9,12 @@ import type { BotSendOptions, BotVideoContent } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { DiscordAdapterParams, DiscordInteractionSchema } from './discord.schemas'
 import {
+  buildDiscordCommand,
+  buildDiscordComponents,
   verifyDiscordSignature,
   parseDiscordMessageContent,
   getDiscordInteractionType,
   parseDiscordCommandData,
-  isDiscordGuildChannel,
   getDiscordDisplayName,
   isBotMentioned,
 } from './discord.helpers'
@@ -66,7 +67,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     actions: {
       edit: true,
       delete: true,
-      react: true, // Discord supports reactions
+      react: false, // Not implemented by this adapter
       pin: false, // Discord doesn't support pinning via bot API
       thread: true, // Discord supports threads
       streaming: false,
@@ -83,10 +84,12 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     },
     limits: {
       maxMessageLength: 2000,
-      maxFileSize: 25 * 1024 * 1024, // 25MB for regular bots, 100MB for verified bots
+      maxFileSize: 20 * 1024 * 1024, // Default upload limit; boosted servers allow more
       maxButtonsPerMessage: 5, // Discord allows up to 5 buttons per row, 5 rows max
     },
   },
+  /** Expected by Discord once the interaction was answered through the callback endpoint. */
+  acknowledgeStatus: 202,
   /**
    * Returns a pre-configured HTTP client for the Discord API.
    */
@@ -106,50 +109,24 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       return
     }
 
-    // Register slash commands
-    try {
-      const discordCommands = commands.map(cmd => ({
-        name: cmd.name,
-        description: cmd.description || cmd.help,
-        type: 1, // CHAT_INPUT
-      }))
+    // A bot without commands must not erase commands registered by other tools
+    if (commands.length === 0) return
 
-      await tryCatch(() =>
-        client.post(`/applications/${config.applicationId}/commands`, discordCommands)
-      )
+    // Register slash commands. PUT replaces the whole list, removing commands that no longer exist.
+    const result = await tryCatch(() =>
+      client.request({
+        method: 'PUT',
+        endpoint: `/applications/${config.applicationId}/commands`,
+        body: commands.map(buildDiscordCommand),
+      })
+    )
 
-      logger?.info?.('[discord] commands registered', { count: commands.length })
-    } catch (error) {
-      logger?.error?.('[discord] failed to register commands', error)
+    if (isTryCatchError(result)) {
       // Don't throw - command registration failure shouldn't break initialization
+      logger?.error?.('[discord] failed to register commands', result.error)
+      return
     }
-  },
-  /**
-   * Verifies Discord interaction signature
-   */
-  verify: async ({ request, config, logger }) => {
-    if (!config.publicKey) {
-      logger?.warn?.('[discord] public key not configured, skipping verification')
-      return null
-    }
-
-    const signature = request.headers.get('X-Signature-Ed25519')
-    const timestamp = request.headers.get('X-Signature-Timestamp')
-
-    if (!signature || !timestamp) {
-      logger?.warn?.('[discord] missing signature headers')
-      return new Response('Unauthorized', { status: 401 })
-    }
-
-    const body = await request.text()
-    const isValid = verifyDiscordSignature(signature, timestamp, body, config.publicKey)
-
-    if (!isValid) {
-      logger?.warn?.('[discord] invalid signature')
-      return new Response('Unauthorized', { status: 401 })
-    }
-
-    return null
+    logger?.info?.('[discord] commands registered', { count: commands.length })
   },
   // Send text message
   sendText: async ({ client, channel, text, options, logger }) => {
@@ -300,60 +277,8 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, content: text }
 
-    // Convert BotButton[] to Discord components format
-    const components: any[] = []
-
-    if (inlineKeyboard && inlineKeyboard.length > 0) {
-      // Discord allows up to 5 buttons per row, 5 rows max
-      for (const row of inlineKeyboard.slice(0, 5)) {
-        const discordRow = {
-          type: 1, // ACTION_ROW
-          components: row.slice(0, 5).map(button => {
-            const discordButton: any = {
-              type: 2, // BUTTON
-              style: button.action === 'url' ? 5 : 1, // LINK vs PRIMARY
-              label: button.label,
-              custom_id: button.id,
-            }
-
-            switch (button.action) {
-              case 'url':
-                if (typeof button.data === 'string') {
-                  discordButton.url = button.data
-                } else if (button.data && typeof button.data === 'object' && 'url' in button.data) {
-                  discordButton.url = (button.data as any).url
-                }
-                discordButton.style = 5 // LINK
-                break
-              case 'callback':
-                discordButton.style = 1 // PRIMARY
-                break
-              case 'phone':
-              case 'location':
-              case 'share':
-                // Not directly supported by Discord
-                discordButton.style = 2 // SECONDARY
-                break
-            }
-
-            return discordButton
-          }),
-        }
-        components.push(discordRow)
-      }
-    } else if (buttons && buttons.length > 0) {
-      // Regular buttons as a single row
-      const discordRow = {
-        type: 1, // ACTION_ROW
-        components: buttons.slice(0, 5).map(button => ({
-          type: 2, // BUTTON
-          style: 1, // PRIMARY
-          label: button.label,
-          custom_id: button.id,
-        })),
-      }
-      components.push(discordRow)
-    }
+    const rows = inlineKeyboard?.length ? inlineKeyboard : buttons?.length ? [buttons] : []
+    const components = buildDiscordComponents(rows)
 
     if (components.length > 0) {
       payload.components = components
@@ -398,25 +323,10 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       logger?.debug?.('[discord] message edited', { channel, messageId })
     } else if (content.type === 'interactive') {
       // For interactive messages, we can edit the components
-      const components: any[] = []
+      const rows = content.inlineKeyboard?.length ? content.inlineKeyboard : content.buttons?.length ? [content.buttons] : []
+      const components = buildDiscordComponents(rows)
 
-      if (content.inlineKeyboard && content.inlineKeyboard.length > 0) {
-        for (const row of content.inlineKeyboard.slice(0, 5)) {
-          const discordRow = {
-            type: 1,
-            components: row.slice(0, 5).map(button => ({
-              type: 2,
-              style: button.action === 'url' ? 5 : 1,
-              label: button.label,
-              custom_id: button.id,
-              url: button.action === 'url' && typeof button.data === 'string' ? button.data : undefined,
-            })),
-          }
-          components.push(discordRow)
-        }
-      }
-
-      payload.components = components.length > 0 ? components : []
+      payload.components = components
       await client.request({
         method: 'PATCH',
         endpoint: `/channels/${channel}/messages/${messageId}`,
@@ -450,63 +360,34 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
   },
 
   // Handle Discord interaction: return bot context or null if unhandled
-  handle: async ({ request, config, logger, botHandle }) => {
-    // 1. Verify Signature (if configured)
+  handle: async ({ request, config, client, logger }) => {
+    // 1. Verify signature. Discord also probes the endpoint with invalid ones and expects a 401.
+    const body = await request.text()
     if (config.publicKey) {
       const signature = request.headers.get('X-Signature-Ed25519')
       const timestamp = request.headers.get('X-Signature-Timestamp')
+      const isValid =
+        signature && timestamp && (await verifyDiscordSignature(signature, timestamp, body, config.publicKey))
 
-      if (signature && timestamp) {
-        const body = await request.text()
-        const isValid = verifyDiscordSignature(signature, timestamp, body, config.publicKey)
-
-        if (!isValid) {
-          logger?.warn?.('[discord] invalid signature')
-          throw new Error('Unauthorized: Invalid signature.')
-        }
-
-        // Recreate request from body for parsing
-        request = new Request(request.url, {
-          method: request.method,
-          headers: request.headers,
-          body,
-        })
+      if (!isValid) {
+        logger?.warn?.('[discord] missing or invalid signature')
+        return new Response('Unauthorized', { status: 401 })
       }
+    } else {
+      logger?.warn?.('[discord] publicKey not configured: request signature was not verified')
     }
 
     // 2. Parse Request Body
-    const interactionDataResult = await tryCatch(request.json())
+    const interactionDataResult = await tryCatch<any>(() => JSON.parse(body))
     if (isTryCatchError(interactionDataResult)) {
       logger?.warn?.('[discord] failed to parse JSON body', { error: interactionDataResult.error })
       throw interactionDataResult.error
     }
     const interactionData = interactionDataResult.data
 
-    // 3. Handle PING (Discord requires this for health checks)
+    // 3. Answer the endpoint handshake (PING -> PONG)
     if (interactionData.type === 1) {
-      // Return PONG response
-      return {
-        event: 'message',
-        provider: 'discord',
-        channel: {
-          id: interactionData.channel_id || 'unknown',
-          name: 'ping',
-          isGroup: false,
-        },
-        message: {
-          content: {
-            type: 'text',
-            content: 'pong',
-            raw: 'pong',
-          },
-          author: {
-            id: 'system',
-            name: 'Discord',
-            username: 'discord',
-          },
-          isMentioned: false,
-        },
-      }
+      return Response.json({ type: 1 })
     }
 
     // 4. Validate Discord Interaction Structure
@@ -524,9 +405,26 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     const interaction = parsedInteraction.data
     const interactionType = getDiscordInteractionType(interaction.type)
 
-    // 5. Handle APPLICATION_COMMAND (slash commands)
+    // 5. Acknowledge right away: Discord reports a failure to the user after 3 seconds.
+    // Replies are sent as regular channel messages, so slash commands get a private
+    // "thinking" state that is removed immediately.
+    if (client && (interactionType === 'APPLICATION_COMMAND' || interactionType === 'MESSAGE_COMPONENT')) {
+      const isCommand = interactionType === 'APPLICATION_COMMAND'
+      const ack = await tryCatch(async () => {
+        await client.post(
+          `/interactions/${interaction.id}/${interaction.token}/callback`,
+          isCommand ? { type: 5, data: { flags: 64 } } : { type: 6 },
+        )
+        if (isCommand) {
+          await client.delete(`/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`)
+        }
+      })
+      if (isTryCatchError(ack)) logger?.warn?.('[discord] failed to acknowledge interaction', ack.error)
+    }
+
+    // 6. Handle APPLICATION_COMMAND (slash commands)
     if (interactionType === 'APPLICATION_COMMAND' && interaction.data) {
-      const { command, params } = parseDiscordCommandData(interaction.data)
+      const { command, params, namedParams } = parseDiscordCommandData(interaction.data)
       const user = interaction.member?.user || interaction.user
       const channelId = interaction.channel_id || 'unknown'
       const guildId = interaction.guild_id
@@ -550,6 +448,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
             type: 'command',
             command,
             params,
+            namedParams,
             raw: `/${command} ${params.join(' ')}`,
           },
           author: {
@@ -562,7 +461,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       }
     }
 
-    // 6. Handle MESSAGE_COMPONENT (button clicks)
+    // 7. Handle MESSAGE_COMPONENT (button clicks)
     if (interactionType === 'MESSAGE_COMPONENT' && interaction.data) {
       const user = interaction.member?.user || interaction.user
       const channelId = interaction.channel_id || 'unknown'
@@ -586,7 +485,8 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           content: {
             type: 'callback',
             callbackId: interaction.data.custom_id || '',
-            data: interaction.data.custom_id || '',
+            data: interaction.data.values?.[0] ?? interaction.data.custom_id ?? '',
+            messageId: interaction.message?.id,
             raw: interaction.data.custom_id || '',
           },
           author: {
@@ -599,7 +499,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       }
     }
 
-    // 7. Handle regular messages (if Discord sends message events)
+    // 8. Handle regular messages (if Discord sends message events)
     // Note: Discord bots typically receive interactions, not regular message events
     // This is a fallback for potential future message events
     if (interaction.message) {

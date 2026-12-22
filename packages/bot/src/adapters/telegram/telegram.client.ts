@@ -86,6 +86,9 @@ export function createTelegramClient(
         for (const [key, value] of Object.entries(body)) {
           if (value instanceof File || value instanceof Blob) {
             formData.append(key, value)
+          } else if (value !== null && typeof value === 'object') {
+            // Telegram expects nested objects as JSON strings in multipart requests
+            formData.append(key, JSON.stringify(value))
           } else if (value !== undefined && value !== null) {
             formData.append(key, String(value))
           }

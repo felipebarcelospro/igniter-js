@@ -1,56 +1,37 @@
-import type { BotCommandContent, BotTextContent } from '../../types/bot.types'
+import type { BotCommand, BotCommandContent, BotTextContent } from '../../types/bot.types'
+import type { BotButton } from '../../types/content'
+import { getSchemaFields } from '../../utils/command-input'
+import { parseMessageText } from '../../utils/message-text'
+
+const hexToBytes = (hex: string) =>
+  new Uint8Array((hex.match(/.{2}/g) ?? []).map((byte) => parseInt(byte, 16)))
 
 /**
- * Verifies Discord interaction signature using Ed25519
- * 
- * Note: Discord uses Ed25519 signature verification. This implementation
- * provides a basic structure. For production use, you may need to install
- * a library like `tweetnacl` or use Node.js 18+ with native Ed25519 support.
- * 
+ * Verifies a Discord interaction signature (Ed25519) using Web Crypto, available
+ * in Node.js 18+, Bun, Deno and edge runtimes. Any failure rejects the request.
+ *
  * @param signature - Signature from X-Signature-Ed25519 header
  * @param timestamp - Timestamp from X-Signature-Timestamp header
  * @param body - Raw request body
  * @param publicKey - Discord public key (hex string)
- * @returns true if signature is valid
+ * @returns true only if the signature is valid
  */
-export function verifyDiscordSignature(
+export async function verifyDiscordSignature(
   signature: string,
   timestamp: string,
   body: string,
   publicKey: string,
-): boolean {
+): Promise<boolean> {
   try {
-    // For Node.js 18+, we can use crypto.createVerify with 'ed25519'
-    // For older versions or browsers, you'd need tweetnacl or similar
-    if (typeof process !== 'undefined' && process.versions?.node) {
-      // Try to use Node.js crypto module
-      const crypto = require('crypto')
-      
-      // Check if Ed25519 is available (Node.js 18+)
-      if (crypto.getHashes().includes('ed25519') || crypto.getCurves().includes('ed25519')) {
-        try {
-          const verify = crypto.createVerify('ed25519')
-          verify.update(timestamp + body)
-          
-          // Convert hex signature to buffer
-          const signatureBuffer = Buffer.from(signature, 'hex')
-          
-          // Convert hex public key to buffer
-          const publicKeyBuffer = Buffer.from(publicKey, 'hex')
-          
-          return verify.verify(publicKeyBuffer, signatureBuffer)
-        } catch {
-          // Fall through to basic check
-        }
-      }
-    }
-    
-    // Fallback: In development, you might want to skip verification
-    // In production, ensure proper Ed25519 verification is available
-    // For now, we'll return true if public key is provided (not recommended for production)
-    return !!publicKey
-  } catch (error) {
-    // If verification fails, return false for security
+    const { subtle } = globalThis.crypto ?? (await import('node:crypto')).webcrypto
+    const key = await subtle.importKey('raw', hexToBytes(publicKey), { name: 'Ed25519' }, false, ['verify'])
+    return await subtle.verify(
+      { name: 'Ed25519' },
+      key,
+      hexToBytes(signature),
+      new TextEncoder().encode(timestamp + body),
+    )
+  } catch {
     return false
   }
 }
@@ -66,22 +47,7 @@ export function verifyDiscordSignature(
 export function parseDiscordMessageContent(
   text: string,
 ): BotTextContent | BotCommandContent | undefined {
-  if (!text) return undefined
-  if (text.startsWith('/')) {
-    const [commandWithSlash, ...args] = text.trim().split(' ')
-    const command = commandWithSlash.slice(1)
-    return {
-      type: 'command',
-      command,
-      params: args,
-      raw: text,
-    }
-  }
-  return {
-    type: 'text',
-    content: text,
-    raw: text,
-  }
+  return parseMessageText(text)
 }
 
 /**
@@ -105,25 +71,70 @@ export function getDiscordInteractionType(type: number): string {
 }
 
 /**
- * Extracts command name and params from Discord interaction data
+ * Extracts command name and params from Discord interaction data.
+ * Commands without an args schema receive a single free-text `input` option.
  */
-export function parseDiscordCommandData(data: any): { command: string; params: string[] } {
-  if (!data || !data.name) {
-    return { command: '', params: [] }
+export function parseDiscordCommandData(data: any): {
+  command: string
+  params: string[]
+  namedParams?: Record<string, string>
+} {
+  const command: string = data?.name ?? ''
+  const options: any[] = (data?.options ?? []).filter((option: any) => option.value !== undefined)
+  if (options.length === 0) return { command, params: [] }
+
+  if (options.length === 1 && options[0].name === FREE_TEXT_OPTION) {
+    return { command, params: String(options[0].value).trim().split(/\s+/) }
   }
-  
-  const command = data.name
-  const params: string[] = []
-  
-  if (data.options && Array.isArray(data.options)) {
-    for (const option of data.options) {
-      if (option.value !== undefined) {
-        params.push(String(option.value))
+
+  return {
+    command,
+    params: options.map((option) => String(option.value)),
+    namedParams: Object.fromEntries(options.map((option) => [option.name, String(option.value)])),
+  }
+}
+
+/** Option offered by commands whose arguments are not described by an object schema. */
+const FREE_TEXT_OPTION = 'input'
+
+/**
+ * Converts a bot command to a Discord slash command definition.
+ * Fields of the `args` schema become named options.
+ */
+export function buildDiscordCommand(command: BotCommand) {
+  const fields = command.subcommands ? undefined : getSchemaFields(command.args)
+  const options = fields
+    ? Object.entries(fields).map(([name, schema]) => ({
+        type: 3, // STRING, converted by the args schema
+        name: name.toLowerCase(),
+        description: (schema.description || name).slice(0, 100),
+        required: !schema.isOptional(),
+      }))
+    : [{ type: 3, name: FREE_TEXT_OPTION, description: 'Command arguments', required: false }]
+
+  return {
+    name: command.name.toLowerCase(),
+    description: (command.description || command.help || command.name).slice(0, 100),
+    type: 1, // CHAT_INPUT
+    // Discord requires mandatory options first
+    options: options.sort((a, b) => Number(b.required) - Number(a.required)).slice(0, 25),
+  }
+}
+
+/** Converts button rows to Discord action rows (up to 5 rows of 5 buttons). */
+export function buildDiscordComponents(rows: BotButton[][]) {
+  return rows.slice(0, 5).map((row) => ({
+    type: 1, // ACTION_ROW
+    components: row.slice(0, 5).map((button) => {
+      if (button.action === 'url') {
+        const url = typeof button.data === 'string' ? button.data : (button.data as { url?: string } | undefined)?.url
+        // Link buttons are rejected when they carry a custom_id
+        return { type: 2, style: 5, label: button.label, url }
       }
-    }
-  }
-  
-  return { command, params }
+      const isPrimary = !button.action || button.action === 'callback'
+      return { type: 2, style: isPrimary ? 1 : 2, label: button.label, custom_id: button.id }
+    }),
+  }))
 }
 
 /**

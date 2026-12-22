@@ -37,7 +37,7 @@ Set your webhook URL to:
 https://your-domain.com/api/bot/telegram/assistant_bot
 ```
 
-The `GET` handler handles webhook verification (Telegram setup, Discord signature checks). The `POST` handler processes incoming messages.
+The `GET` handler handles webhook verification (WhatsApp Cloud API, using `verifyToken`). The `POST` handler checks signatures and processes incoming messages.
 
 ### Multiple Bots
 

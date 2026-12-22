@@ -203,6 +203,8 @@ export interface BotCommandContent extends BotBaseContent {
   type: 'command'
   command: string
   params: string[]
+  /** Arguments by name, on platforms that send them named (Discord slash commands) */
+  namedParams?: Record<string, string>
   raw: string
 }
 

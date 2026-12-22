@@ -9,7 +9,7 @@ import {
   Middleware,
 } from './types/bot.types'
 import type { BotLogger } from './types/bot.types'
-import type { BotSessionStore, BotSessionHelper } from './types/session'
+import type { BotSession, BotSessionStore, BotSessionHelper } from './types/session'
 import type { BotOutboundContent, BotSendOptions } from './types/content'
 import type {
   AdapterInitParams,
@@ -17,6 +17,8 @@ import type {
   AdapterVerifyParams,
   AdapterSendTypingParams,
   AdapterSendTextParams,
+  AdapterSendDraftParams,
+  AdapterStopParams,
   AdapterSendImageParams,
   AdapterSendVideoParams,
   AdapterSendAudioParams,
@@ -34,6 +36,8 @@ import type {
   AdapterClient,
 } from './types/adapter'
 import { memoryStore } from './stores/memory'
+import { resolveCommandInput } from './utils/command-input'
+import { splitText } from './utils/message-text'
 
 // Regex patterns for rich content auto-detection (platform-agnostic)
 const RICH_HEADING = /^#{1,6}\s/m
@@ -57,6 +61,9 @@ function isRichContent(text: string): boolean {
   if (text.length > 4096) return true
   return false
 }
+
+/** Minimum time between streaming previews, to stay clear of platform rate limits. */
+const DRAFT_INTERVAL_MS = 1_000
 
 /**
  * Error code constants – centralized for consistency & future i18n / mapping.
@@ -190,7 +197,7 @@ export class Bot<
       const entry: CommandIndexEntry = {
         name: cmd.name.toLowerCase(),
         command: cmd,
-        aliases: cmd.aliases.map((a) => a.toLowerCase()),
+        aliases: (cmd.aliases ?? []).map((a) => a.toLowerCase()),
       }
       this.commandIndex.set(entry.name, entry)
       for (const alias of entry.aliases) {
@@ -267,11 +274,14 @@ export class Bot<
     capabilities: import('./types/capabilities').BotAdapterCapabilities
     verify?: (params: AdapterVerifyParams<TypeOf<TConfig>>) => Promise<Response | null>
     init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
-    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null>
+    handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>[] | Response | null>
     sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
     client?: (config: TypeOf<TConfig>, logger?: BotLogger) => AdapterClient<TypeOf<TConfig>>
     // Send methods (based on capabilities)
     sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
+    sendDraft?: (params: AdapterSendDraftParams<TypeOf<TConfig>>) => Promise<void>
+    stop?: (params: AdapterStopParams<TypeOf<TConfig>>) => Promise<void>
+    acknowledgeStatus?: number
     sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
     sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
     sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
@@ -344,6 +354,9 @@ export class Bot<
         // Send methods
         sendTyping: adapter.sendTyping ? wrapMethod(adapter.sendTyping) : undefined,
         sendText: adapter.sendText ? wrapMethod(adapter.sendText) : undefined,
+        sendDraft: wrapMethod(adapter.sendDraft),
+        stop: wrapMethod(adapter.stop),
+        acknowledgeStatus: adapter.acknowledgeStatus,
         sendImage: adapter.sendImage ? wrapMethod(adapter.sendImage) : undefined,
         sendVideo: adapter.sendVideo ? wrapMethod(adapter.sendVideo) : undefined,
         sendAudio: adapter.sendAudio ? wrapMethod(adapter.sendAudio) : undefined,
@@ -399,7 +412,7 @@ export class Bot<
     if (!command.name || typeof command.name !== 'string') {
       throw new Error('Command must have a valid name (string)')
     }
-    if (!Array.isArray(command.aliases)) {
+    if (command.aliases !== undefined && !Array.isArray(command.aliases)) {
       throw new Error('Command aliases must be an array')
     }
     if (!command.description || typeof command.description !== 'string') {
@@ -418,7 +431,7 @@ export class Bot<
     }
 
     // Validate aliases format
-    for (const alias of command.aliases) {
+    for (const alias of command.aliases ?? []) {
       if (typeof alias !== 'string') {
         throw new Error(`Command alias must be a string: ${alias}`)
       }
@@ -586,7 +599,14 @@ export class Bot<
             { provider: params.provider, contentType: 'text' }
           )
         }
-        await adapter.sendText({ ...commonParams, text: content.content })
+        // Explicit parse modes are left whole: cutting could break the user's markup
+        const chunks = params.options?.parseMode
+          ? [content.content]
+          : splitText(content.content, adapter.capabilities?.limits?.maxMessageLength)
+        for (const [index, text] of chunks.entries()) {
+          const options = index === 0 ? params.options : { ...params.options, replyToMessageId: undefined }
+          await adapter.sendText({ ...commonParams, options, text })
+        }
         break
       }
 
@@ -876,48 +896,37 @@ export class Bot<
       await hook(currentCtx)
     }
 
-    // Middleware chain
-    const runner = async (index: number, context: BotContext): Promise<BotContext> => {
-      if (index >= this.middlewares.length) {
-        return context
-      }
-
+    // Middleware chain. Resolves to null when a middleware stops the pipeline.
+    const runner = async (index: number, context: BotContext): Promise<BotContext | null> => {
       const current = this.middlewares[index]
+      if (!current) return context
 
-      let enrichedContext = context
-      let nextCalled = false
-      let nextResult: BotContext = context
-
-      const next = async () => {
-        if (!nextCalled) {
-          nextCalled = true
-          nextResult = await runner(index + 1, enrichedContext)
-        }
-      }
+      let result: BotContext | null = null
+      let pending: Promise<void> | undefined
+      const next = () =>
+        (pending ??= runner(index + 1, context).then((downstream) => {
+          result = downstream
+        }))
 
       const additions = await current(context, next)
+      const hasAdditions = Boolean(additions) && typeof additions === 'object'
 
-      if (additions && typeof additions === 'object') {
-        enrichedContext = { ...context, ...additions }
-        // If next wasn't called yet, call it with enriched context
-        if (!nextCalled) {
-          nextResult = await runner(index + 1, enrichedContext)
-        } else {
-          // Re-run with enriched context if next was already called
-          nextResult = await runner(index + 1, enrichedContext)
-        }
-        return nextResult
+      // Returning additions without calling next() continues with the enriched context
+      if (!pending && hasAdditions) {
+        return runner(index + 1, { ...context, ...additions })
       }
 
-      // If next wasn't called, ensure we call it
-      if (!nextCalled) {
-        await next()
-      }
-
-      return nextResult
+      // Covers middlewares that call next() without awaiting it
+      await Promise.allSettled([pending])
+      return result && hasAdditions ? { ...(result as BotContext), ...additions } : result
     }
-    currentCtx = await runner(0, currentCtx)
 
+    const processed = await runner(0, currentCtx)
+    if (!processed) {
+      this.logger?.debug?.('Pipeline stopped by middleware', `Bot:${this.name}#${this.id}`)
+      return
+    }
+    currentCtx = processed
 
     // Listeners
     const listeners = this.listeners[currentCtx.event]
@@ -940,8 +949,10 @@ export class Bot<
           error: new BotError(BotErrorCodes.COMMAND_NOT_FOUND, `Command '${cmdToken}' not registered`),
         })
       } else {
+        await this.emit('command', currentCtx)
         try {
-          await entry.command.handle(currentCtx, currentCtx.message.content.params)
+          const input = await resolveCommandInput(entry.command, currentCtx.message.content)
+          await input.handle(currentCtx, input.params)
           this.logger?.debug?.(
             `Command executed '${entry.name}' (alias used: ${cmdToken !== entry.name ? cmdToken : 'no'})`,
             `Bot:${this.name}#${this.id}`,
@@ -980,51 +991,43 @@ export class Bot<
    * Creates helper methods for the context (reply, session, etc.)
    * This function enriches the raw context from adapters with convenient methods.
    */
-  private createContextHelpers(
-    rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'replyRich'>,
+  private async createContextHelpers(
+    rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'replyRich'>,
     provider: string
-  ): BotContext {
+  ): Promise<BotContext> {
     const userId = rawCtx.message.author.id
     const channelId = rawCtx.channel.id
     const botAdapters = this.adapters // capture for use in ctx helpers
 
-    // Get or create session
+    // Loaded before the pipeline runs so handlers always see the stored data
     const sessionStore = this.sessionStore!
-    let sessionData: BotSessionHelper | null = null
+    let stored: BotSession | null = null
+    try {
+      stored = await sessionStore.get(userId, channelId)
+    } catch (error) {
+      this.logger?.error?.('Failed to load session', `Bot:${this.name}#${this.id}`, error)
+    }
 
-    // Helper to get/create session
-    const getSession = async (): Promise<BotSessionHelper> => {
-      if (sessionData) return sessionData
-
-      let session = await sessionStore.get(userId, channelId)
-
-      if (!session) {
-        const now = new Date()
-        session = {
-          userId,
-          channelId,
-          data: {},
-          createdAt: now,
-          updatedAt: now,
-        }
-        await sessionStore.set(userId, channelId, session)
-      }
-
-      sessionData = {
-        ...session,
-        async save() {
-          await sessionStore.set(userId, channelId, sessionData!)
-        },
-        async delete() {
-          await sessionStore.delete(userId, channelId)
-        },
-        async update(data: Partial<Record<string, any>>) {
-          sessionData!.data = { ...sessionData!.data, ...data }
-          await sessionData!.save()
-        },
-      }
-
-      return sessionData
+    const session: BotSessionHelper = {
+      userId,
+      channelId,
+      data: { ...stored?.data },
+      createdAt: stored?.createdAt ?? new Date(),
+      updatedAt: stored?.updatedAt ?? new Date(),
+      expiresAt: stored?.expiresAt,
+      async save() {
+        session.updatedAt = new Date()
+        const { data, createdAt, updatedAt, expiresAt } = session
+        await sessionStore.set(userId, channelId, { userId, channelId, data, createdAt, updatedAt, expiresAt })
+      },
+      async delete() {
+        await sessionStore.delete(userId, channelId)
+        session.data = {}
+      },
+      async update(data) {
+        session.data = { ...session.data, ...data }
+        await session.save()
+      },
     }
 
     // Create full context with helpers
@@ -1038,24 +1041,7 @@ export class Bot<
         getAdapter: (p: string) => this.adapters[p as keyof TAdapters] as IBotAdapter<any> | undefined,
         getAdapters: () => this.adapters as Record<string, IBotAdapter<any>>,
       },
-      session: {
-        userId,
-        channelId,
-        data: {},
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        async save() {
-          const s = await getSession()
-          await s.save()
-        },
-        async delete() {
-          await sessionStore.delete(userId, channelId)
-        },
-        async update(data: Partial<Record<string, any>>) {
-          const s = await getSession()
-          await s.update(data)
-        },
-      },
+      session,
       async reply(content: BotOutboundContent | string, options?: BotSendOptions) {
         let contentObj: BotOutboundContent = typeof content === 'string'
           ? { type: 'text', content, raw: content }
@@ -1080,6 +1066,38 @@ export class Bot<
           content: contentObj,
           options,
         })
+      },
+      replyStream: async (chunks: AsyncIterable<string>, options?: BotSendOptions) => {
+        const target = this.adapters[provider as keyof TAdapters]
+        const draftId = Math.floor(Math.random() * 2_147_483_646) + 1
+        let canDraft = Boolean(target?.sendDraft) && !rawCtx.channel.isGroup
+        let lastDraftAt = 0
+        let text = ''
+
+        if (!canDraft) await ctx.sendTyping?.()
+
+        for await (const chunk of chunks) {
+          text += chunk
+          if (!canDraft || !text.trim() || Date.now() - lastDraftAt < DRAFT_INTERVAL_MS) continue
+          lastDraftAt = Date.now()
+          try {
+            await target!.sendDraft!({
+              channel: channelId,
+              draftId,
+              text,
+              options,
+              config: (target as any)._config,
+              logger: this.logger,
+            })
+          } catch (error) {
+            // Previews are optional: the final message is still sent below
+            canDraft = false
+            this.logger?.warn?.('Draft preview failed', `Bot:${this.name}#${this.id}`, error)
+          }
+        }
+
+        if (text.trim()) await ctx.reply(text, options)
+        return text
       },
       async replyRich(markdown: string, options?: BotSendOptions) {
         await ctx.bot.send({
@@ -1143,20 +1161,6 @@ export class Bot<
         })
       },
     }
-
-    // Load session data asynchronously (non-blocking)
-    getSession().then(s => {
-      if (sessionData) {
-        Object.assign(ctx.session, {
-          data: s.data,
-          createdAt: s.createdAt,
-          updatedAt: s.updatedAt,
-          expiresAt: s.expiresAt,
-        })
-      }
-    }).catch(() => {
-      // Ignore errors - session will be created on next access
-    })
 
     // Add optional adapter-specific methods if adapter supports them
     const adapter = this.adapters[provider as keyof TAdapters]
@@ -1225,7 +1229,8 @@ export class Bot<
    *
    * Contract:
    *  - If adapter returns `null`, we respond 204 (ignored update).
-   *  - If adapter returns a context object, we process it and return 200.
+   *  - If adapter returns a context object (or a list), we process it and return 200.
+   *  - If adapter returns a `Response` (handshake, rejected signature), it is sent as is.
    *  - Any error thrown bubbles up unless caught externally.
    */
   handle(adapter: keyof TAdapters): (request: Request) => Promise<Response> {
@@ -1257,10 +1262,22 @@ export class Bot<
           return new Response(null, { status: 204 });
         }
 
-        // Create full context with helper methods
-        const ctx = this.createContextHelpers(rawContext, String(adapter));
+        if (rawContext instanceof Response) return rawContext;
 
-        await this.process(ctx);
+        // Platforms may batch several messages in one webhook: one failure must not drop the others
+        const errors: unknown[] = [];
+        for (const raw of Array.isArray(rawContext) ? rawContext : [rawContext]) {
+          try {
+            await this.process(await this.createContextHelpers(raw, String(adapter)));
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        if (errors.length > 0) throw errors[0];
+
+        if (adapterInstance.acknowledgeStatus) {
+          return new Response(null, { status: adapterInstance.acknowledgeStatus });
+        }
 
         return new Response("OK", {
           status: 200,
@@ -1291,7 +1308,7 @@ export class Bot<
         // Connection-based adapters (e.g. zaileys) use this callback to push
         // inbound messages into the bot pipeline without going through HTTP webhooks.
         processContext: async (rawCtx: any) => {
-          const ctx = this.createContextHelpers(rawCtx, adapterKey)
+          const ctx = await this.createContextHelpers(rawCtx, adapterKey)
           await this.process(ctx)
         },
       })
@@ -1299,6 +1316,21 @@ export class Bot<
         `Adapter '${adapter.name}' initialized`,
         `Bot:${this.name}#${this.id}`,
       )
+    }
+  }
+
+  /**
+   * Releases adapter resources such as persistent connections.
+   * Webhook-based adapters hold none and are skipped.
+   */
+  async stop(): Promise<void> {
+    for (const adapter of Object.values(this.adapters)) {
+      if (!adapter.stop) continue
+      try {
+        await adapter.stop({ config: adapter._config as any, logger: this.logger })
+      } catch (error) {
+        this.logger?.error?.(`Failed to stop adapter '${adapter.name}'`, `Bot:${this.name}#${this.id}`, error)
+      }
     }
   }
 }

@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'tsup'
+
+const { version } = JSON.parse(readFileSync('./package.json', 'utf8')) as { version: string }
 
 /**
  * tsup build configuration for @igniter-js/bot
@@ -69,6 +72,7 @@ export default defineConfig({
     }
   },
   define: {
+    __IGNITER_BOT_VERSION__: JSON.stringify(version),
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'production'),
   },
   banner: {

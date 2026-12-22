@@ -214,6 +214,7 @@ const bot = IgniterBot
 // Command with Zod validation — fully typed args
 .addCommand('ban', {
   name: 'ban',
+  aliases: [],
   description: 'Ban a user',
   help: 'Use /ban <userId> [reason]',
   args: z.object({
@@ -231,8 +232,14 @@ const bot = IgniterBot
 .addCommand('config', {
   name: 'config',
   description: 'Bot configuration',
+  help: 'Use /config set <key> <value> or /config get <key>',
+  async handle(ctx) {
+    await ctx.reply('Use /config set <key> <value> or /config get <key>')
+  },
   subcommands: {
     set: {
+      description: 'Change a setting',
+      help: 'Use /config set <key> <value>',
       args: z.object({ key: z.string(), value: z.string() }),
       async handle(ctx, args) {
         await setConfig(args.key, args.value)
@@ -240,6 +247,8 @@ const bot = IgniterBot
       }
     },
     get: {
+      description: 'Read a setting',
+      help: 'Use /config get <key>',
       args: z.object({ key: z.string() }),
       async handle(ctx, args) {
         const value = await getConfig(args.key)
@@ -263,6 +272,11 @@ const bot = IgniterBot
 })
 ```
 
+**How `args` are filled:** words are assigned to the schema fields in order, and the last field receives the
+rest of the message (`/ban 42 being rude` → `{ userId: '42', reason: 'being rude' }`). Numbers and booleans are
+converted. If validation fails, the user receives the command's `help` text and `onError` runs. Commands without
+`args` receive the words as `string[]`. On Discord, each field becomes a named slash command option.
+
 ### Event Handlers
 
 ```typescript
@@ -278,8 +292,7 @@ const bot = IgniterBot
   console.log('Bot is online!')
 })
 
-// Note: onCommand is stored but not auto-emitted by process() yet.
-// Use bot.emit('command', ctx) to trigger manually.
+// Runs before every registered command
 .onCommand(async (ctx) => {
   console.log('Command executed')
 })
@@ -333,7 +346,8 @@ telegram({
 - ✅ Interactive buttons and inline keyboards
 - ✅ Edit and delete messages
 - ✅ Webhooks and long polling
-- ✅ Slash commands
+- ✅ Slash commands (including `/command@your_bot` in groups)
+- ✅ Live streaming previews with `ctx.replyStream()` (private chats)
 - **Limits:** 4,096 chars, 50 MB files, 8 buttons per message
 
 ### WhatsApp (Cloud API)
@@ -352,15 +366,25 @@ whatsapp({
   phone: 'phone_number_id',
   handle: 'custom_keyword'
 })
+
+// Production: answer Meta's webhook verification and reject forged webhooks
+whatsapp({
+  token: 'your_token',
+  phone: 'phone_number_id',
+  verifyToken: 'the_token_typed_in_the_meta_dashboard', // or WHATSAPP_VERIFY_TOKEN
+  appSecret: 'your_meta_app_secret',                    // or WHATSAPP_APP_SECRET
+})
 ```
 
+Expose the same route for `GET` (verification) and `POST` (messages).
+
 **Capabilities:**
-- ✅ Text, images, videos, audio, documents
+- ✅ Text, images, videos, audio, voice, documents, stickers (files are uploaded automatically)
 - ✅ Locations, contacts
-- ✅ Interactive buttons and lists
+- ✅ Interactive buttons, lists (4 to 10 options) and a link button; replies arrive as `callback` content
 - ✅ Message reactions
 - ❌ No edit/delete via API
-- **Limits:** 4,096 chars, 100 MB files, 3 buttons per message
+- **Limits:** 4,096 chars, 100 MB files, 10 options per message
 
 **User identity:** people who adopt a WhatsApp username can hide their phone number. In that case
 `ctx.message.author.id` and `ctx.channel.id` contain Meta's business-scoped user ID (e.g. `US.1349...`)
@@ -426,6 +450,8 @@ zaileys({
 (up to 2 minutes), so call it once before slow work such as an AI response. The bot stays offline to keep
 push notifications working on the phone; call `bot.adapter.<name>.presence.online()` if you want it online.
 
+**Shutdown:** `await bot.stop()` closes the connection and keeps the saved login.
+
 **Multi-bot support:** Create multiple adapter instances with different `sessionId` values.
 Each instance connects to a different WhatsApp number.
 
@@ -450,7 +476,7 @@ import { discord } from '@igniter-js/bot/adapters'
 discord({
   token: 'your_token',
   applicationId: 'your_app_id',
-  publicKey: 'your_public_key'  // Recommended for Ed25519 signature verification
+  publicKey: 'your_public_key'  // Required by Discord: unsigned or forged requests get a 401
 })
 ```
 
@@ -458,12 +484,14 @@ discord({
 - ✅ Text, images, videos, audio, documents
 - ✅ Interactive buttons and message components
 - ✅ Edit and delete messages
-- ✅ Message reactions
 - ✅ Slash commands (APPLICATION_COMMAND)
 - ✅ Message components (MESSAGE_COMPONENT — button clicks)
 - ✅ Ed25519 signature verification
-- ❌ No stickers, location, contact, or polls via API
-- **Limits:** 2,000 chars, 25 MB files (100 MB for verified bots), 5 buttons per row
+- ❌ No stickers, location, contact, polls or reactions in this adapter
+- **Limits:** 2,000 chars (longer texts are split), 20 MB files, 5 buttons per row
+
+`bot.start()` replaces the application's global slash commands with the bot's commands. If the bot has none,
+the existing ones are kept.
 
 ### Raw Client Access
 
@@ -614,6 +642,10 @@ import { loggingMiddleware, loggingPresets, commandLoggingMiddleware } from '@ig
 
 ### Custom Middleware
 
+- Return **without** calling `next()` to stop: no other middleware, listener or command runs.
+- Return an object to add its fields to `ctx`, with or without calling `next()`.
+- Listeners and commands run after the whole chain, so `await next()` does not wait for them.
+
 ```typescript
 import type { Middleware } from '@igniter-js/bot'
 
@@ -711,6 +743,10 @@ await ctx.replyRich(`# Sales Report Q2
 // Rich Message with options
 await ctx.replyRich('# Report', { isRtl: false, skipEntityDetection: true })
 
+// Reply while the text is being generated (e.g. an LLM). Telegram private chats show it live;
+// other chats show "typing". Returns the full text.
+const answer = await ctx.replyStream(textStream) // any AsyncIterable<string>
+
 // Reply with interactive buttons
 await ctx.replyWithButtons('Choose an option:', [
   { id: '1', label: 'Option A', action: 'callback', data: 'opt_a' },
@@ -724,7 +760,7 @@ await ctx.replyWithImage('https://example.com/photo.jpg', 'Check this out!')
 // Reply with document
 await ctx.replyWithDocument(fileObject, 'Important document')
 
-// React to a message with emoji (Telegram, WhatsApp, Discord)
+// React to a message with emoji (Telegram, WhatsApp)
 await ctx.react('👍')               // reacts to current message
 await ctx.react('❤️', 'msg-456')    // reacts to specific message
 
@@ -1191,6 +1227,7 @@ const notifyBot = IgniterBot
 |--------|-----------|-------------|
 | `start()` | `(): Promise<void>` | Initialize all adapters |
 | `adapter` | `get adapter(): Record<string, Client>` | Access raw platform clients (typed) |
+| `stop()` | `(): Promise<void>` | Run plugin `onStop` hooks and close connections |
 | `handle(provider)` | `(provider: string): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
 | `send(params)` | `(params: BotSendParams): Promise<void>` | Send a message through an adapter |
 | `registerAdapter(key, adapter)` | `(key: string, adapter: IBotAdapter): this` | Add adapter at runtime |
@@ -1311,6 +1348,7 @@ ctx.session.data.cart = newCart  // Won't persist without save()
 | Session data not persisting | `ctx.session.save()` not called | Always call `await ctx.session.save()` after modifying `ctx.session.data`. |
 | Rate limit not working across restarts | Using default in-memory store | Switch to a persistent store (Redis, database). The `MemoryRateLimitStore` is ephemeral. |
 | Type inference breaks | Middleware chain type mismatch | Ensure `addMiddleware` types are consistent. Use `addMiddlewares([...])` for batch additions. |
+| Webhook verification fails (WhatsApp) | Missing or wrong `verifyToken` | Use the same token in the Meta dashboard and in the adapter config. |
 | Webhook verification fails (Discord) | Missing or wrong `publicKey` | Pass `publicKey` in Discord adapter config. Discord requires Ed25519 signature verification. |
 | Build fails with missing exports | Wrong import path | Use exact subpath exports: `@igniter-js/bot/adapters`, `@igniter-js/bot/middlewares`, etc. |
 

@@ -405,6 +405,9 @@ export class IgniterBotBuilder<
       if (plugin.hooks.onStart) {
         this.config.listeners.start.push(plugin.hooks.onStart)
       }
+      if (plugin.hooks.onStop) {
+        ;(this.config.listeners.stop ??= []).push(plugin.hooks.onStop)
+      }
     }
 
     return this
@@ -549,6 +552,11 @@ export class IgniterBotBuilder<
             await handler(ctx)
           }
         },
+        command: async (ctx) => {
+          for (const handler of this.config.listeners.command) {
+            await handler(ctx)
+          }
+        },
         error: async (ctx) => {
           for (const handler of this.config.listeners.error) {
             // @ts-expect-error - error field added dynamically
@@ -565,6 +573,15 @@ export class IgniterBotBuilder<
         await handler()
       }
       await originalStart()
+    }
+
+    // Execute stop hooks
+    const originalStop = bot.stop.bind(bot)
+    bot.stop = async () => {
+      for (const handler of this.config.listeners.stop ?? []) {
+        await handler()
+      }
+      await originalStop()
     }
 
     return bot

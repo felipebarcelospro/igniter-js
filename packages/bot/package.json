@@ -145,31 +145,6 @@
     "vitest": "^2.1.4",
     "zaileys": "^4.24.0"
   },
-  "tsup": {
-    "entry": {
-      "index": "src/index.ts",
-      "adapters/index": "src/adapters/index.ts",
-      "adapters/telegram/index": "src/adapters/telegram/index.ts",
-      "adapters/whatsapp/index": "src/adapters/whatsapp/index.ts",
-      "adapters/discord/index": "src/adapters/discord/index.ts",
-      "adapters/zaileys/index": "src/adapters/zaileys/index.ts",
-      "middlewares/index": "src/middlewares/index.ts",
-      "plugins/index": "src/plugins/index.ts",
-      "stores/index": "src/stores/index.ts",
-      "types/index": "src/types/index.ts"
-    },
-    "format": [
-      "esm",
-      "cjs"
-    ],
-    "splitting": false,
-    "dts": true,
-    "clean": true,
-    "outDir": "dist",
-    "target": "es2022",
-    "shims": false,
-    "minify": false
-  },
   "publishConfig": {
     "access": "public",
     "tag": "alpha"

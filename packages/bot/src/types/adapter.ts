@@ -34,7 +34,7 @@ export interface AdapterInitParams<TConfig extends Record<string, any>> {
    * their persistent socket (WebSocket, long-poll, etc).
    */
   processContext?: (
-    ctx: Omit<import('./bot.types').BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>
+    ctx: Omit<import('./bot.types').BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>
   ) => Promise<void>
 
   /**
@@ -62,6 +62,29 @@ export interface AdapterHandleParams<TConfig extends Record<string, any>> {
 export interface AdapterVerifyParams<TConfig extends Record<string, any>> {
   client?: AdapterClient<TConfig>
   request: Request
+  config: TConfig
+  logger?: BotLogger
+}
+
+/**
+ * Parameters for releasing adapter resources
+ */
+export interface AdapterStopParams<TConfig extends Record<string, any>> {
+  config: TConfig
+  logger?: BotLogger
+}
+
+/**
+ * Parameters for a streaming preview
+ */
+export interface AdapterSendDraftParams<TConfig extends Record<string, any>> {
+  client?: AdapterClient<TConfig>
+  channel: string
+  /** Same id for every preview of one message */
+  draftId: number
+  /** Everything generated so far, not only the latest chunk */
+  text: string
+  options?: BotSendOptions
   config: TConfig
   logger?: BotLogger
 }
@@ -365,10 +388,11 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
   init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
 
   /**
-   * Processes an inbound request and returns context or null
+   * Processes an inbound request and returns its context(s), null to ignore it,
+   * or a Response to answer the platform directly
    */
   handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<
-    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'> | null
+    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'> | Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'sendTyping'>[] | Response | null
   >
 
   // ===== OPTIONAL METHODS =====
@@ -397,6 +421,19 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
    * Required if capabilities.content.text === true
    */
   sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
+
+  /**
+   * Shows a partial preview of a message still being generated (see `ctx.replyStream`)
+   */
+  sendDraft?: (params: AdapterSendDraftParams<TypeOf<TConfig>>) => Promise<void>
+
+  /**
+   * Releases resources held by the adapter. Called by `bot.stop()`
+   */
+  stop?: (params: AdapterStopParams<TypeOf<TConfig>>) => Promise<void>
+
+  /** HTTP status sent, without a body, after processing a webhook. Defaults to 200 "OK". */
+  acknowledgeStatus?: number
 
   /**
    * Sends an image

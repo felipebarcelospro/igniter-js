@@ -27,6 +27,8 @@ export class MemorySessionStore implements BotSessionStore {
     this.cleanupInterval = setInterval(() => {
       this.cleanupExpired()
     }, intervalMs)
+    // Never keep the process alive just for cleanup
+    this.cleanupInterval.unref?.()
   }
 
   /**

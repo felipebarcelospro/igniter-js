@@ -261,6 +261,8 @@ src/
 
   utils/
     try-catch.ts         # Error handling utilities (tryCatch, isTryCatchError)
+    command-input.ts     # Subcommand resolution and `args` validation
+    message-text.ts      # Command/text parsing and long text splitting (shared by all adapters)
 
   bot.provider.ts        # Bot class + adapter factory + errors + context helpers
   index.ts               # Main barrel export
@@ -357,7 +359,9 @@ const bot = IgniterBot
 | `onStart(handler)` | Start lifecycle hook | No |
 | `build()` | Create Bot instance | Yes |
 
-**Note on `onCommand`:** The builder stores `onCommand` handlers in `config.listeners.command`, but the current `Bot.process()` implementation does not emit a `command` event. This handler is preserved for future use and can be manually emitted via `bot.emit('command', ctx)`.
+**Note on `onCommand`:** Runs right before a registered command is executed (`command` event).
+
+**Pipeline contract:** a middleware that returns without calling `next()` and without additions stops everything (auth and rate limiting depend on it). Listeners and commands run after the whole chain. The session is loaded before the pipeline and only written on `save()`/`update()`.
 
 **Note on `withHandle`:** Calling `withHandle('@mybot')` sets `config.handle = '@mybot'`, auto-generates `config.id = 'mybot'` (strips `@`), and auto-generates `config.name = 'Mybot'` (capitalizes handle parts). Each adapter can override the global handle via its own config.
 
@@ -422,6 +426,10 @@ If an adapter doesn't implement the required method, a `BotError` with code `CON
 - `init`: Initialization handler (webhook setup, command registration, connection-based setup)
 - `handle`: Inbound request handler (POST requests; returns null for connection-based adapters)
 - `client?`: HTTP client factory `(config, logger?) => AdapterClient`
+- `stop?`: Releases connections on `bot.stop()`
+- `sendDraft?`: Streaming preview used by `ctx.replyStream()`
+- `acknowledgeStatus?`: HTTP status after processing (Discord needs 202)
+- `handle` may return one context, a list (batched webhooks), `null`, or a `Response` (handshake, invalid signature)
 - `sendText?`, `sendImage?`, etc.: Type-specific send methods
 - `editMessage?`, `deleteMessage?`, `reactMessage?`: Action methods
 
@@ -657,7 +665,7 @@ export const myAdapter = Bot.adapter({
 | Interactive (buttons) | ✅ | ✅ | ✅ | ✅ (buttons, lists, carousels) |
 | Edit messages | ✅ | ❌ | ✅ | ✅ (text only) |
 | Delete messages | ✅ | ❌ | ✅ | ✅ |
-| Reactions | ✅ | ✅ | ✅ | ✅ |
+| Reactions | ✅ | ✅ | ❌ | ✅ |
 | Pin messages | ✅ | ❌ | ❌ | ❌ |
 | Streaming drafts | ✅ | ❌ | ❌ | ❌ |
 | Webhooks | ✅ | ✅ | ✅ | ❌ (WebSocket) |
@@ -667,8 +675,8 @@ export const myAdapter = Bot.adapter({
 | Channels | ✅ | ❌ | ❌ | ✅ (WhatsApp newsletters) |
 | QR / Pairing auth | ❌ | ❌ | ❌ | ✅ |
 | Max message length | 4,096 / 32,768* | 4,096 | 2,000 | 65,536 |
-| Max file size | 50 MB | 100 MB | 25 MB | 100 MB |
-| Max buttons/message | 8 | 3 | 5 per row | 10 |
+| Max file size | 50 MB | 100 MB | 20 MB | 100 MB |
+| Max buttons/message | 8 | 3 (list up to 10) | 5 per row | 10 |
 
 \* 32,768 for Rich Messages via `sendRichMessage`
 
@@ -746,6 +754,7 @@ interface BotContext {
 
   // Helper methods (injected by createContextHelpers)
   reply(content, options?): Promise<void>
+  replyStream(chunks, options?): Promise<string>       // AsyncIterable<string>, live preview on Telegram
   replyRich(markdown, options?): Promise<void>         // Rich Messages (headings, tables, 32K chars)
   replyWithButtons(text, buttons, options?): Promise<void>
   replyWithImage(image, caption?, options?): Promise<void>
@@ -762,7 +771,7 @@ interface BotContext {
 ```typescript
 interface BotCommand<TContext = BotContext, TArgs = any> {
   name: string                    // Command name (no slash)
-  aliases: string[]               // Alternative names
+  aliases?: string[]              // Alternative names
   description: string             // Short description
   help: string                    // Help text
   args?: ZodType<TArgs>           // Zod schema for validation

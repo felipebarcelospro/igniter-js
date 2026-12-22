@@ -62,6 +62,7 @@ export interface BotBuilderConfig {
     error: BotErrorHandler[]
     command: BotEventHandler[]
     start: BotStartHandler[]
+    stop?: BotStartHandler[]
   }
 }
 

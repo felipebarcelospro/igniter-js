@@ -1,22 +1,36 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
-import type { BotAttachmentContent, BotContent } from '../../types/bot.types'
-import { z } from 'zod'
+import type { AdapterClient, BotAttachmentContent, BotContent, BotLogger } from '../../types/bot.types'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
-import { buildRecipient, parsers } from './whatsapp.helpers'
+import { buildInteractive, buildRecipient, parsers, verifyWhatsAppSignature } from './whatsapp.helpers'
 import {
   WhatsAppAdapterParams,
-  type WhatsAppWebhookSchema,
+  type WhatsAppAdapterParamsType,
+  type WhatsAppMessage,
+  type WhatsAppWebhook,
+  type WhatsAppWebhookValue,
 } from './whatsapp.schemas'
 import { createWhatsAppClient } from './whatsapp.client'
 
 /**
- * Helper to convert File to data URL format.
- * Note: WhatsApp Cloud API prefers public URLs, but data URLs can work for small files.
+ * Resolves outbound media to what the Cloud API accepts: public URLs are sent as links,
+ * files and data URLs are uploaded first, and numeric strings are existing media IDs.
  */
-async function fileToDataUrl(file: File): Promise<string> {
-  const arrayBuffer = await file.arrayBuffer()
-  const base64 = Buffer.from(arrayBuffer).toString('base64')
-  return `data:${file.type || 'application/octet-stream'};base64,${base64}`
+async function resolveMedia(
+  client: AdapterClient<any>,
+  media: string | File,
+): Promise<{ id: string } | { link: string }> {
+  let file: Blob
+  if (typeof media !== 'string') file = media
+  else if (/^\d+$/.test(media)) return { id: media }
+  else if (media.startsWith('data:')) file = await (await fetch(media)).blob()
+  else return { link: media }
+
+  const form = new FormData()
+  form.append('messaging_product', 'whatsapp')
+  form.append('type', file.type)
+  form.append('file', file, (file as File).name || 'file')
+  const { id } = await client.post<{ id: string }>('/media', form)
+  return { id }
 }
 
 /**
@@ -33,7 +47,7 @@ async function fileToDataUrl(file: File): Promise<string> {
  *  - Debug for flow traces, info for lifecycle, warn for recoverable anomalies, error for failures
  *
  * Notes:
- *  - Webhook verification (challenge) handling is expected to be done outside (route layer), this adapter only parses payload
+ *  - Set `verifyToken` to answer Meta's webhook verification and `appSecret` to reject forged webhooks
  *  - `init` is a noop because WhatsApp Cloud API may use manual / external webhook setup
  */
 export const whatsapp = Bot.adapter({
@@ -47,7 +61,7 @@ export const whatsapp = Bot.adapter({
       video: true,
       audio: true,
       document: true,
-      voice: false,
+      voice: true,
       sticker: true,
       location: true,
       contact: true,
@@ -75,7 +89,7 @@ export const whatsapp = Bot.adapter({
     limits: {
       maxMessageLength: 4096,
       maxFileSize: 100 * 1024 * 1024, // 100MB
-      maxButtonsPerMessage: 3, // WhatsApp limits to 3 buttons
+      maxButtonsPerMessage: 10, // Up to 3 as buttons, 4 to 10 as a list
     },
   },
 
@@ -121,13 +135,7 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    // WhatsApp expects URLs for media - if it's a File, assume it's already been uploaded
-    // or convert to base64 data URL format
-    const imageUrl = typeof image === 'string' 
-      ? image 
-      : image instanceof File
-        ? await fileToDataUrl(image)
-        : String(image)
+    const media = await resolveMedia(client, image)
 
     const baseBody: any = {
       messaging_product: 'whatsapp',
@@ -135,7 +143,7 @@ export const whatsapp = Bot.adapter({
       ...buildRecipient(channel),
       type: 'image',
       image: {
-        link: imageUrl,
+        ...media,
         ...(caption && { caption }),
       },
     }
@@ -154,13 +162,7 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    // WhatsApp expects URLs for media - if it's a File, assume it's already been uploaded
-    // or convert to base64 data URL format
-    const videoUrl = typeof video === 'string' 
-      ? video 
-      : video instanceof File
-        ? await fileToDataUrl(video)
-        : String(video)
+    const media = await resolveMedia(client, video)
 
     const baseBody: any = {
       messaging_product: 'whatsapp',
@@ -168,7 +170,7 @@ export const whatsapp = Bot.adapter({
       ...buildRecipient(channel),
       type: 'video',
       video: {
-        link: videoUrl,
+        ...media,
         ...(caption && { caption }),
       },
     }
@@ -187,13 +189,7 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    // WhatsApp expects URLs for media - if it's a File, assume it's already been uploaded
-    // or convert to base64 data URL format
-    const audioUrl = typeof audio === 'string' 
-      ? audio 
-      : audio instanceof File
-        ? await fileToDataUrl(audio)
-        : String(audio)
+    const media = await resolveMedia(client, audio)
 
     const baseBody: any = {
       messaging_product: 'whatsapp',
@@ -201,7 +197,7 @@ export const whatsapp = Bot.adapter({
       ...buildRecipient(channel),
       type: 'audio',
       audio: {
-        link: audioUrl,
+        ...media,
       },
     }
 
@@ -219,10 +215,7 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    // WhatsApp expects URLs for media - convert File to data URL if needed
-    const fileUrl = file instanceof File
-      ? await fileToDataUrl(file)
-      : String(file)
+    const media = await resolveMedia(client, file)
 
     const baseBody: any = {
       messaging_product: 'whatsapp',
@@ -230,7 +223,7 @@ export const whatsapp = Bot.adapter({
       ...buildRecipient(channel),
       type: 'document',
       document: {
-        link: fileUrl,
+        ...media,
         ...(filename && { filename }),
         ...(caption && { caption }),
       },
@@ -250,12 +243,7 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    // WhatsApp expects URLs for media - if it's a File, convert to data URL
-    const stickerUrl = typeof sticker === 'string' 
-      ? sticker 
-      : sticker instanceof File
-        ? await fileToDataUrl(sticker)
-        : String(sticker)
+    const media = await resolveMedia(client, sticker)
 
     const baseBody: any = {
       messaging_product: 'whatsapp',
@@ -263,7 +251,7 @@ export const whatsapp = Bot.adapter({
       ...buildRecipient(channel),
       type: 'sticker',
       sticker: {
-        link: stickerUrl,
+        ...media,
       },
     }
 
@@ -341,62 +329,15 @@ export const whatsapp = Bot.adapter({
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
+    const all = inlineKeyboard?.length ? inlineKeyboard.flat() : buttons ?? []
+    const payload = buildInteractive(text, all)
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
       ...buildRecipient(channel),
-      type: 'interactive',
-      interactive: {
-        type: inlineKeyboard && inlineKeyboard.length > 0 ? 'button' : 'list',
-        body: { text },
-      },
-    }
-
-    // Convert BotButton[] or BotInlineKeyboardRow[] to WhatsApp format
-    if (inlineKeyboard && inlineKeyboard.length > 0) {
-      // Convert to WhatsApp button format (max 3 buttons)
-      const whatsappButtons = inlineKeyboard[0].slice(0, 3).map((btn, idx) => {
-        const button: any = {
-          type: 'reply',
-          reply: {
-            id: btn.id || `btn_${idx}`,
-            title: btn.label,
-          },
-        }
-
-        if (btn.action === 'url') {
-          button.type = 'url'
-          button.url = typeof btn.data === 'string' ? btn.data : (btn.data as any)?.url
-        }
-
-        return button
-      })
-
-      baseBody.interactive.action = {
-        buttons: whatsappButtons,
-      }
-    } else if (buttons && buttons.length > 0) {
-      // Convert regular buttons to WhatsApp format (max 3 buttons)
-      const whatsappButtons = buttons.slice(0, 3).map((btn, idx) => {
-        const button: any = {
-          type: 'reply',
-          reply: {
-            id: btn.id || `btn_${idx}`,
-            title: btn.label,
-          },
-        }
-
-        if (btn.action === 'url') {
-          button.type = 'url'
-          button.url = typeof btn.data === 'string' ? btn.data : (btn.data as any)?.url
-        }
-
-        return button
-      })
-
-      baseBody.interactive.action = {
-        buttons: whatsappButtons,
-      }
+      ...('interactive' in payload
+        ? { type: 'interactive', interactive: payload.interactive }
+        : { type: 'text', text: { body: payload.text } }),
     }
 
     if (options?.replyToMessageId) {
@@ -405,6 +346,40 @@ export const whatsapp = Bot.adapter({
 
     await client.post('/messages', baseBody)
     logger?.debug?.('[whatsapp] interactive message sent', { channel })
+  },
+
+  // Send voice message (OGG/Opus files are shown as voice notes by WhatsApp)
+  sendVoice: async ({ client, channel, voice, caption, options, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
+    }
+    if (caption) logger?.warn?.('[whatsapp] voice messages do not support captions')
+
+    await client.post('/messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      ...buildRecipient(channel),
+      type: 'audio',
+      audio: await resolveMedia(client, voice),
+      ...(options?.replyToMessageId && { context: { message_id: options.replyToMessageId } }),
+    })
+    logger?.debug?.('[whatsapp] voice message sent', { channel })
+  },
+
+  // React to a message with an emoji (an empty string removes the reaction)
+  reactMessage: async ({ client, channel, messageId, emoji, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
+    }
+
+    await client.post('/messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      ...buildRecipient(channel),
+      type: 'reaction',
+      reaction: { message_id: messageId, emoji },
+    })
+    logger?.debug?.('[whatsapp] reaction sent', { channel, messageId, emoji })
   },
 
   // Send typing indicator to show the bot is processing
@@ -434,103 +409,171 @@ export const whatsapp = Bot.adapter({
     }
   },
   /**
-   * Parses an inbound WhatsApp webhook update and returns a normalized BotContext
-   * or null when the update does not contain a supported message event.
+   * Answers the verification request Meta sends when the webhook is configured.
+   */
+  verify: async ({ request, config, logger }) => {
+    const query = new URL(request.url).searchParams
+    if (query.get('hub.mode') !== 'subscribe') return null
+
+    if (!config.verifyToken) {
+      logger?.warn?.('[whatsapp] webhook verification received but verifyToken is not configured')
+      return new Response('Forbidden', { status: 403 })
+    }
+    if (query.get('hub.verify_token') !== config.verifyToken) {
+      logger?.warn?.('[whatsapp] invalid webhook verify token')
+      return new Response('Forbidden', { status: 403 })
+    }
+    return new Response(query.get('hub.challenge') ?? '', { status: 200 })
+  },
+
+  /**
+   * Parses an inbound WhatsApp webhook. Meta may batch several messages in one request.
    *
-   * @returns BotContext without the bot field, or null to ignore update
+   * @returns One context per message, or null when there is none (e.g. delivery statuses)
    */
   handle: async ({ request, config, logger, botHandle }) => {
-    const updateDataResult = await tryCatch(request.json())
+    const rawBody = await request.text()
+
+    if (config.appSecret) {
+      const signature = request.headers.get('X-Hub-Signature-256')
+      if (!(await verifyWhatsAppSignature(signature, rawBody, config.appSecret))) {
+        logger?.warn?.('[whatsapp] missing or invalid signature')
+        return new Response('Unauthorized', { status: 401 })
+      }
+    }
+
+    const updateDataResult = await tryCatch<any>(() => JSON.parse(rawBody))
     if (isTryCatchError(updateDataResult)) {
       logger?.warn?.('[whatsapp] failed to parse JSON body', { error: updateDataResult.error })
       throw updateDataResult.error
     }
-    const updateData = updateDataResult.data
 
-    const parsed = updateData.entry[0].changes[0] as z.infer<
-      typeof WhatsAppWebhookSchema
-    >
-    const value = parsed.value
-    const message = value.messages?.[0]
-    const attachments: BotAttachmentContent[] = []
+    const entries: { changes?: Partial<WhatsAppWebhook>[] }[] = updateDataResult.data?.entry ?? []
+    const contexts = []
+    for (const change of entries.flatMap((entry) => entry.changes ?? [])) {
+      for (const message of change.value?.messages ?? []) {
+        const context = await parseMessage({ message, value: change.value!, config, logger, botHandle })
+        if (context) contexts.push(context)
+      }
+    }
 
-    if (!message) {
+    if (contexts.length === 0) {
       logger?.debug?.('[whatsapp] ignoring update without message')
-      return null as any
+      return null
     }
-
-    // Users with a username may hide their phone number: fall back to the business-scoped user ID
-    const contact = value.contacts?.[0]
-    const authorId = message.from || message.from_user_id || contact?.user_id
-    if (!authorId) {
-      logger?.warn?.('[whatsapp] ignoring message without sender id', { messageId: message.id })
-      return null as any
-    }
-    const authorName = contact?.profile?.name || authorId
-    // For WhatsApp, the channel is the sender (from field)
-    // In groups, message.from is the sender, but we need the group ID from metadata
-    const channelId = authorId
-
-    // Determine if this is a group chat
-    const isGroup = channelId.includes('@g.us')
-
-    // Determine if bot was mentioned
-    let isMentioned = false
-    let messageText = ''
-
-    if (message.type === 'text' && message.text?.body) {
-      messageText = message.text.body
-    }
-
-    if (isGroup) {
-      // Use adapter handle or fallback to bot handle
-      const handle = config.handle || botHandle || ''
-      const cleanHandle = handle.replace('@', '')
-      isMentioned = messageText.toLowerCase().includes(cleanHandle.toLowerCase())
-    } else {
-      isMentioned = true
-    }
-
-    let content: BotContent | undefined
-    switch (message.type) {
-      case 'text':
-        content = parsers.text(message)
-        break
-      case 'image':
-      case 'document':
-      case 'audio':
-        content = await parsers.media(message, config.token, attachments)
-        break
-      default:
-        content = undefined
-    }
-
-    logger?.debug?.('[whatsapp] inbound message parsed', {
-      type: message.type,
-      hasContent: Boolean(content),
-      isGroup,
-      isMentioned,
-    })
-
-    return {
-      event: 'message',
-      provider: 'whatsapp',
-      channel: {
-        id: channelId,
-        name: value.metadata?.display_phone_number || channelId,
-        isGroup,
-      },
-      message: {
-        id: message.id,
-        content,
-        attachments,
-        author: {
-          id: authorId,
-          name: authorName,
-          username: contact?.profile?.username || authorId,
-        },
-        isMentioned,
-      },
-    }
+    return contexts
   },
 })
+
+/** Normalizes one inbound message, or returns null when its sender is unknown. */
+async function parseMessage(params: {
+  message: WhatsAppMessage
+  value: WhatsAppWebhookValue
+  config: WhatsAppAdapterParamsType
+  logger?: BotLogger
+  botHandle?: string
+}) {
+  const { message, value, logger } = params
+  const attachments: BotAttachmentContent[] = []
+
+  // Users with a username may hide their phone number: fall back to the business-scoped user ID
+  const contact =
+    value.contacts?.length === 1
+      ? value.contacts[0]
+      : value.contacts?.find(
+          (c) =>
+            (message.from && c.wa_id === message.from) ||
+            (message.from_user_id && c.user_id === message.from_user_id),
+        )
+  const authorId = message.from || message.from_user_id || contact?.user_id
+  if (!authorId) {
+    logger?.warn?.('[whatsapp] ignoring message without sender id', { messageId: message.id })
+    return null
+  }
+  const authorName = contact?.profile?.name || authorId
+  // For WhatsApp, the channel is the sender (from field)
+  // In groups, message.from is the sender, but we need the group ID from metadata
+  const channelId = authorId
+
+  // Determine if this is a group chat
+  const isGroup = channelId.includes('@g.us')
+
+  // Determine if bot was mentioned
+  let isMentioned = false
+  let messageText = ''
+
+  if (message.type === 'text' && message.text?.body) {
+    messageText = message.text.body
+  }
+
+  if (isGroup) {
+    // Use adapter handle or fallback to bot handle
+    const handle = params.config.handle || params.botHandle || ''
+    const cleanHandle = handle.replace('@', '')
+    isMentioned = messageText.toLowerCase().includes(cleanHandle.toLowerCase())
+  } else {
+    isMentioned = true
+  }
+
+  let content: BotContent | undefined
+  switch (message.type) {
+    case 'text':
+      content = parsers.text(message)
+      break
+    case 'interactive':
+    case 'button':
+      content = parsers.callback(message)
+      break
+    case 'location':
+      content = parsers.location(message)
+      break
+    case 'contacts':
+      content = parsers.contact(message)
+      break
+    case 'image':
+    case 'video':
+    case 'document':
+    case 'audio':
+    case 'sticker': {
+      const media = await tryCatch(() => parsers.media(message, params.config.token, attachments))
+      if (isTryCatchError(media)) {
+        // Failing here would make Meta resend the webhook over and over
+        logger?.warn?.('[whatsapp] media download failed', media.error)
+        content = { type: message.type, content: '', caption: (message as any)[message.type]?.caption }
+      } else {
+        content = media.data
+      }
+      break
+    }
+    default:
+      content = undefined
+  }
+
+  logger?.debug?.('[whatsapp] inbound message parsed', {
+    type: message.type,
+    hasContent: Boolean(content),
+    isGroup,
+    isMentioned,
+  })
+
+  return {
+    event: 'message' as const,
+    provider: 'whatsapp',
+    channel: {
+      id: channelId,
+      name: value.metadata?.display_phone_number || channelId,
+      isGroup,
+    },
+    message: {
+      id: message.id,
+      content,
+      attachments,
+      author: {
+        id: authorId,
+        name: authorName,
+        username: contact?.profile?.username || authorId,
+      },
+      isMentioned,
+    },
+  }
+}

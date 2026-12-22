@@ -53,7 +53,7 @@ export interface BotLogger {
  * - 'message': Triggered when a message is received.
  * - 'error': Triggered when an error occurs.
  */
-export type BotEvent = 'start' | 'message' | 'error'
+export type BotEvent = 'start' | 'message' | 'command' | 'error'
 
 /**
  * Represents an attachment content in a bot message, such as files or images.
@@ -172,6 +172,14 @@ export interface BotContext {
   replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<void>
 
   /**
+   * Replies with text that is still being generated (e.g. an LLM response).
+   * Telegram private chats show it live; other chats show "typing" until it is complete.
+   *
+   * @returns The full text that was sent.
+   */
+  replyStream(chunks: AsyncIterable<string>, options?: BotSendOptions): Promise<string>
+
+  /**
    * Reply with a Rich Message (headings, tables, media blocks, etc).
    * Uses Telegram's native Rich Messages API (Bot API 10.1+).
    * Supports GitHub Flavored Markdown-like syntax.
@@ -233,7 +241,7 @@ export interface BotCommand<TContext extends BotContext = BotContext, TArgs = an
   /** The command name (without the slash). */
   name: string
   /** Alternative names for the command. */
-  aliases: string[]
+  aliases?: string[]
   /** Description of what the command does. */
   description: string
   /** Help text to be shown if the command fails or is used incorrectly. */

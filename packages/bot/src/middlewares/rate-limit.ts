@@ -44,6 +44,8 @@ export class MemoryRateLimitStore implements RateLimitStore {
         }
       }
     }, 60000)
+    // Never keep the process alive just for cleanup
+    this.cleanupInterval.unref?.()
   }
 
   async get(key: string): Promise<number> {

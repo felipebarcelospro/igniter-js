@@ -97,7 +97,10 @@ export function createDiscordClient(
         
         // Add JSON payload if provided
         if (body.payload_json) {
-          formData.append('payload_json', JSON.stringify(body.payload_json))
+          formData.append(
+            'payload_json',
+            typeof body.payload_json === 'string' ? body.payload_json : JSON.stringify(body.payload_json),
+          )
         } else {
           // Add other fields as JSON
           const jsonPayload: Record<string, any> = { ...body }

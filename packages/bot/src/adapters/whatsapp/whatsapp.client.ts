@@ -76,7 +76,12 @@ export function createWhatsAppClient(
     
     // Add body if not GET
     if (method !== 'GET' && body) {
-      fetchOptions.body = JSON.stringify(body)
+      if (body instanceof FormData) {
+        fetchOptions.body = body
+        delete requestHeaders['Content-Type'] // fetch sets it with the multipart boundary
+      } else {
+        fetchOptions.body = JSON.stringify(body)
+      }
     }
     
     try {

@@ -1,11 +1,10 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
 import type {
     AdapterClient,
-  BotAudioContent,
-  BotDocumentContent,
+  BotAttachmentContent,
   BotImageContent,
 } from '../../types/bot.types'
-import type { BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
+import type { BotInboundContent, BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { TelegramAdapterParams, TelegramUpdateSchema } from './telegram.schemas'
 import {
@@ -23,9 +22,9 @@ export { isRichContent } from './telegram.helpers'
 // Helper to build base payload with common options
 function buildBasePayload(channel: string, options?: BotSendOptions) {
   const payload: any = { chat_id: channel }
-  if (options?.replyToMessageId) payload.reply_to_message_id = parseInt(options.replyToMessageId)
+  if (options?.replyToMessageId) payload.reply_parameters = { message_id: parseInt(options.replyToMessageId) }
   if (options?.disableNotification) payload.disable_notification = true
-  if (options?.disableWebPagePreview) payload.disable_web_page_preview = true
+  if (options?.disableWebPagePreview) payload.link_preview_options = { is_disabled: true }
   if (options?.protectContent) payload.protect_content = true
   return payload
 }
@@ -112,15 +111,18 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     // Delete existing webhook (ignore errors silently)
     await tryCatch(client.post('/deleteWebhook', {}))
 
-    // Set bot commands
-    await tryCatch(client.post('/deleteMyCommands', {}))
-    await tryCatch(client.post('/setMyCommands', {
+    // Set bot commands for every chat. Older versions registered them only for groups,
+    // and that scope would take precedence, so it is cleared first.
+    await tryCatch(client.post('/deleteMyCommands', { scope: { type: 'all_group_chats' } }))
+    const commandsResult = await tryCatch(() => client.post('/setMyCommands', {
       commands: commands.map(cmd => ({
-        command: cmd.name,
+        command: cmd.name.toLowerCase(),
         description: cmd.description,
       })),
-      scope: { type: 'all_group_chats' },
     }))
+    if (isTryCatchError(commandsResult)) {
+      logger?.warn?.('[telegram] failed to register commands', commandsResult.error)
+    }
 
     // Set webhook
     const setWebhookResult = await tryCatch(() => client.post('/setWebhook', body))
@@ -147,6 +149,22 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
     await client.post('/sendMessage', payload)
     logger?.debug?.('[telegram] text message sent', { channel })
+  },
+
+  // Show a live preview of a message still being generated (private chats only)
+  sendDraft: async ({ client, channel, draftId, text, options }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
+    }
+
+    // Markup chosen by the user may still be incomplete at this point, so it is shown as plain text
+    const formatted = options?.parseMode ? { text } : formatTelegramText(text, options)
+    await client.post('/sendMessageDraft', {
+      chat_id: parseInt(channel),
+      draft_id: draftId,
+      text: truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode),
+      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
+    })
   },
 
   // Send image
@@ -398,7 +416,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       const formatted = formatTelegramText(content.content, options)
       payload.text = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
       if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
-      if (options?.disableWebPagePreview) payload.disable_web_page_preview = true
+      if (options?.disableWebPagePreview) payload.link_preview_options = { is_disabled: true }
 
       await client.post('/editMessageText', payload)
       logger?.debug?.('[telegram] message edited', { channel, messageId })
@@ -538,8 +556,8 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
 
     const update = parsedUpdate.data
-    const attachments = []
-    let content
+    const attachments: BotAttachmentContent[] = []
+    let content: BotInboundContent | undefined
 
     if (update.message) {
       const msg = update.message
@@ -563,76 +581,63 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
         isMentioned = true
       }
 
-      // TEXT
+      // Files above Telegram's 20MB download limit still reach the handler, without the binary
+      const download = async (fileId: string, name?: string, mime?: string, forceJpeg = false) => {
+        try {
+          const media = await fetchTelegramFileAsFile(fileId, config.token, name, mime, forceJpeg)
+          attachments.push({ name: media.fileName, type: media.mimeType, content: media.base64 })
+          return { content: media.base64, file: media.file }
+        } catch (error) {
+          logger?.warn?.('[telegram] media download failed', error)
+          return { content: '' }
+        }
+      }
+
+      const { caption } = msg
       if (msg.text) {
         content = parseTelegramMessageContent(msg.text)
-      }
-      // PHOTO
-      else if (msg.photo && msg.photo.length > 0) {
-        const photo = msg.photo[msg.photo.length - 1]
-        const { file, base64, mimeType, fileName } =
-          await fetchTelegramFileAsFile(
-            photo.file_id,
-            config.token,
-            undefined,
-            undefined,
-            true,
-          )
-        attachments.push({ name: fileName, type: mimeType, content: base64 })
-        content = {
-          type: 'image',
-          content: base64,
-          file,
-          caption: msg.caption,
-        } as BotImageContent
-      }
-      // DOCUMENT
-      else if (msg.document) {
-        const { file, base64, mimeType, fileName } =
-          await fetchTelegramFileAsFile(
-            msg.document.file_id,
-            config.token,
-            msg.document.file_name,
-            msg.document.mime_type,
-          )
-        attachments.push({ name: fileName, type: mimeType, content: base64 })
+        if (content?.type === 'command' && content.command.includes('@')) {
+          // Groups append the target bot to the command: /start@my_bot
+          const [command, target] = content.command.split('@') as [string, string]
+          const username = (config.handle || botHandle || '').replace('@', '').toLowerCase()
+          if (username && target.toLowerCase() !== username) {
+            logger?.debug?.('[telegram] ignoring command addressed to another bot', { target })
+            return null
+          }
+          content = { ...content, command }
+        }
+      } else if (msg.photo && msg.photo.length > 0) {
+        const photo = msg.photo[msg.photo.length - 1]!
+        content = { type: 'image', caption, ...(await download(photo.file_id, undefined, undefined, true)) }
+      } else if (msg.video) {
+        const { file_id, file_name, mime_type, duration, width, height } = msg.video
+        content = { type: 'video', caption, duration, width, height, ...(await download(file_id, file_name, mime_type)) }
+      } else if (msg.document) {
+        const { file_id, file_name, mime_type } = msg.document
         content = {
           type: 'document',
-          content: base64,
-          file,
-        } as BotDocumentContent
-      }
-      // AUDIO
-      else if (msg.audio) {
-        const { file, base64, mimeType, fileName } =
-          await fetchTelegramFileAsFile(
-            msg.audio.file_id,
-            config.token,
-            msg.audio.file_name,
-            msg.audio.mime_type,
-          )
-        attachments.push({ name: fileName, type: mimeType, content: base64 })
+          caption,
+          filename: file_name,
+          mimeType: mime_type,
+          ...(await download(file_id, file_name, mime_type)),
+        }
+      } else if (msg.audio) {
+        const { file_id, file_name, mime_type } = msg.audio
+        content = { type: 'audio', ...(await download(file_id, file_name, mime_type)) }
+      } else if (msg.voice) {
+        content = { type: 'audio', ...(await download(msg.voice.file_id, undefined, msg.voice.mime_type)) }
+      } else if (msg.sticker) {
+        content = { type: 'sticker', emoji: msg.sticker.emoji, ...(await download(msg.sticker.file_id)) }
+      } else if (msg.location) {
+        content = { type: 'location', ...msg.location, name: msg.venue?.title, address: msg.venue?.address }
+      } else if (msg.contact) {
         content = {
-          type: 'audio',
-          content: base64,
-          file,
-        } as BotAudioContent
-      }
-      // VOICE
-      else if (msg.voice) {
-        const { file, base64, mimeType, fileName } =
-          await fetchTelegramFileAsFile(
-            msg.voice.file_id,
-            config.token,
-            undefined,
-            msg.voice.mime_type,
-          )
-        attachments.push({ name: fileName, type: mimeType, content: base64 })
-        content = {
-          type: 'audio',
-          content: base64,
-          file,
-        } as BotAudioContent
+          type: 'contact',
+          phoneNumber: msg.contact.phone_number,
+          firstName: msg.contact.first_name,
+          lastName: msg.contact.last_name,
+          userId: msg.contact.user_id ? String(msg.contact.user_id) : undefined,
+        }
       }
 
       if (content) {

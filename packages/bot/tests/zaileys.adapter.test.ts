@@ -9,7 +9,9 @@ vi.mock('zaileys', () => ({
     handlers: Record<string, (payload: any) => Promise<void>> = {}
     presence = { typing: vi.fn(async (_jid: string, _ms?: number) => {}) }
     text = vi.fn(async () => ({ id: 'sent-1' }))
-    send = vi.fn(() => ({ text: this.text }))
+    reply = vi.fn((_key: any) => ({ text: this.text }))
+    send = vi.fn((_jid: string) => ({ text: this.text, reply: this.reply }))
+    disconnect = vi.fn(async () => {})
     react = vi.fn(async () => {})
     constructor() { clients.push(this) }
     on(event: string, handler: any) { this.handlers[event] = handler }
@@ -24,8 +26,9 @@ const inbound = (roomId = JID) => ({
 })
 
 let session = 0
+let bot: any
 const startBot = async (handle: (ctx: any) => Promise<void>) => {
-  const bot = IgniterBot.create()
+  bot = IgniterBot.create()
     .withHandle('@bot')
     .addAdapter('wa', zaileys({ authType: 'qr', sessionId: `s${session++}` }))
     .addCommand('run', { name: 'run', aliases: [], description: 'run', help: 'run', handle })
@@ -79,5 +82,38 @@ describe('Zaileys adapter', () => {
     const client = await startBot(async (ctx) => { await ctx.react('👍') })
     await client.handlers.message(inbound())
     expect(client.react).toHaveBeenCalledWith(inboundKey, '👍')
+  })
+
+  it('quotes the received message when asked to', async () => {
+    const client = await startBot(async (ctx) => { await ctx.reply('ok', { replyToMessageId: ctx.message.id }) })
+    await client.handlers.message(inbound())
+    expect(client.reply).toHaveBeenCalledWith(inboundKey)
+  })
+
+  it('answers button clicks in the group where they happened', async () => {
+    const client = await startBot(async (ctx) => { await ctx.reply('ok') })
+    await client.handlers['button-click']({ buttonId: 'run', sender: { jid: JID }, key: { id: 'k', remoteJid: '1@g.us' } })
+    expect(client.send).toHaveBeenCalledWith('1@g.us')
+  })
+
+  it('delivers downloaded media as a file and reads the shared contact', async () => {
+    const client = await startBot(async () => {})
+    const seen: any[] = []
+    bot.on('message', async (ctx: any) => { seen.push(ctx.message.content) })
+    const media = { buffer: async () => Buffer.from('abc'), mimetype: 'image/png', fileName: 'a.png' }
+    await client.handlers.message({ ...inbound(), chatType: 'image', text: '', media })
+    await client.handlers.message({
+      ...inbound(), chatType: 'contact', text: '',
+      media: { displayName: 'Bia', vcard: 'BEGIN:VCARD\nTEL;type=CELL;waid=5588:+55 88\nEND:VCARD' },
+    })
+    expect(await seen[0].file.text()).toBe('abc')
+    expect(seen[1]).toMatchObject({ phoneNumber: '5588', firstName: 'Bia' })
+  })
+
+  it('disconnects on stop, once', async () => {
+    const client = await startBot(async () => {})
+    await bot.stop()
+    await bot.stop()
+    expect(client.disconnect).toHaveBeenCalledOnce()
   })
 })

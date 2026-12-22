@@ -40,8 +40,18 @@ export const WhatsAppAdapterParams = z
       .optional()
       .default(process.env.WHATSAPP_PHONE_NUMBER_ID || '')
       .describe('WhatsApp phone number ID (phone_number_id) (defaults to WHATSAPP_PHONE_NUMBER_ID env var if not provided)'),
+    verifyToken: z
+      .string()
+      .optional()
+      .default(process.env.WHATSAPP_VERIFY_TOKEN || '')
+      .describe('Token typed in the Meta webhook settings, used to answer the verification request (defaults to WHATSAPP_VERIFY_TOKEN env var)'),
+    appSecret: z
+      .string()
+      .optional()
+      .default(process.env.WHATSAPP_APP_SECRET || '')
+      .describe('Meta app secret. When set, webhooks without a valid signature are rejected (defaults to WHATSAPP_APP_SECRET env var)'),
   })
-  .describe('Adapter configuration for WhatsApp integration. Supports environment variables: WHATSAPP_BOT_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_BOT_HANDLE')
+  .describe('Adapter configuration for WhatsApp integration. Supports environment variables: WHATSAPP_BOT_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_BOT_HANDLE')
 
 /**
  * Schema for WhatsApp contact information.
@@ -80,7 +90,7 @@ export const WhatsAppMessageSchema = z
     id: z.string().describe('Unique message ID'),
     from: z.string().optional().describe('Sender WhatsApp ID (phone). Omitted when the user hides it behind a username'),
     from_user_id: z.string().optional().describe('Sender business-scoped user ID (BSUID)'),
-    type: z.enum(['text', 'image', 'document', 'audio']).describe('Message kind'),
+    type: z.string().describe('Message kind (text, image, video, interactive, location...)'),
     text: z
       .object({ body: z.string().describe('Text body content') })
       .optional()

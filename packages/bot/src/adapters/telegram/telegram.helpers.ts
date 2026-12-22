@@ -1,5 +1,6 @@
 import type { BotCommandContent, BotTextContent } from '../../types/bot.types'
 import type { BotSendOptions } from '../../types/content'
+import { parseMessageText } from '../../utils/message-text'
 
 export const getServiceURL = (token: string, url?: string) =>
   `https://api.telegram.org/bot${token}${url}`
@@ -603,22 +604,7 @@ export function stripMarkdown(text: string): string {
 export function parseTelegramMessageContent(
   text: string,
 ): BotTextContent | BotCommandContent | undefined {
-  if (!text) return undefined
-  if (text.startsWith('/')) {
-    const [commandWithSlash, ...args] = text.trim().split(' ')
-    const command = commandWithSlash.slice(1)
-    return {
-      type: 'command',
-      command,
-      params: args,
-      raw: text,
-    }
-  }
-  return {
-    type: 'text',
-    content: text,
-    raw: text,
-  }
+  return parseMessageText(text)
 }
 
 /**

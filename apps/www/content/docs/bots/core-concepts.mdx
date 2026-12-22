@@ -28,7 +28,7 @@ IgniterBot.create()
   → .onMessage()         // Event listeners
   → .onError()           // Error handling
   → .onStart()           // Startup hooks
-  → .onCommand()         // Registered hook (currently not emitted by command dispatch)
+  → .onCommand()         // Runs before every registered command
   → .build()             // Materialize into immutable Bot instance
 ```
 
