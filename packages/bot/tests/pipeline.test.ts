@@ -139,6 +139,18 @@ describe('lifecycle and sending', () => {
     expect(splitText('😀'.repeat(6), 5).every((c) => c.length <= 5 && !/[\ud800-\udbff]$/.test(c))).toBe(true)
   })
 
+  it('keeps code blocks closed when splitting', () => {
+    const code = Array.from({ length: 30 }, (_, i) => `  line ${i}`).join('\n')
+    const chunks = splitText(`intro\n\`\`\`ts\n${code}\n\`\`\`\nend`, 150)
+    expect(chunks.length).toBeGreaterThan(2)
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(150)
+      expect(chunk.split('```')).toHaveLength(3)
+    }
+    expect(chunks[1]).toMatch(/^```ts\n  line/)
+    expect(chunks.join('\n').match(/ {2}line \d+/g)).toHaveLength(30)
+  })
+
   it('streams previews and sends the final text once', async () => {
     const sendDraft = vi.fn(async () => {})
     const { adapter, sent } = fakeAdapter('/run', { sendDraft })
@@ -149,5 +161,54 @@ describe('lifecycle and sending', () => {
     expect(full).toBe('hello')
     expect(sendDraft).toHaveBeenCalledOnce() // throttled
     expect(sent.map((s) => s.text)).toEqual(['hello'])
+  })
+})
+
+describe('failures and deliveries', () => {
+  const boom = async () => { throw new Error('boom') }
+  const silent = { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} }
+  const withDelivery = () => {
+    const { adapter, sent } = fakeAdapter()
+    const { handle } = adapter
+    return { sent, adapter: { ...adapter, handle: async (p: any) => ({ ...(await handle(p)), deliveryId: 'd1' }) } }
+  }
+
+  it('reports failures to onError, or fails the request when nobody listens', async () => {
+    const errors: any[] = []
+    const heard = createBuilder(fakeAdapter().adapter).withLogger(silent).addCommand('run', command(boom))
+      .onError(async (ctx: any) => { errors.push(ctx.error) }).build()
+    expect((await heard.handle('fake')(post())).ok).toBe(true)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({ code: 'HANDLER_FAILED', message: 'boom' })
+
+    const unheard = createBuilder(fakeAdapter().adapter).withLogger(silent).addCommand('run', command(boom)).build()
+    const outcome = await unheard.handle('fake')(post()).then((r: Response) => r.status, () => 500)
+    expect(outcome).toBe(500)
+  })
+
+  it('ignores repeated deliveries, unless the first one failed', async () => {
+    let runs = 0
+    const bot = createBuilder(withDelivery().adapter).withLogger(silent)
+      .addCommand('run', command(async () => { if (++runs === 1) throw new Error('boom') })).build()
+    for (let i = 0; i < 3; i++) await bot.handle('fake')(post()).catch(() => {})
+    expect(runs).toBe(2)
+  })
+
+  it('runs onFinish after the command, with its error', async () => {
+    const order: unknown[] = []
+    const bot = createBuilder(fakeAdapter().adapter).withLogger(silent)
+      .addMiddleware(async (ctx: any, next: any) => { ctx.onFinish((e: any) => order.push(e?.message)); await next() })
+      .addCommand('run', command(async () => { order.push('run'); throw new Error('boom') }))
+      .onError(async () => {}).build()
+    await bot.handle('fake')(post())
+    expect(order).toEqual(['run', 'boom'])
+  })
+
+  it('honors autoRegisterCommands', async () => {
+    const seen: any[] = []
+    const { adapter } = fakeAdapter('/run', { init: async (p: any) => { seen.push(p.registerCommands) } })
+    await createBuilder(adapter).withOptions({ autoRegisterCommands: false }).build().start()
+    await createBuilder(adapter).build().start()
+    expect(seen).toEqual([false, true])
   })
 })

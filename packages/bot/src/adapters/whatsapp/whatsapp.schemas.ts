@@ -98,6 +98,10 @@ export const WhatsAppMessageSchema = z
     image: z.custom<File>().optional().describe('Image media file reference'),
     document: z.custom<File>().optional().describe('Document media file reference'),
     audio: z.custom<File>().optional().describe('Audio / voice media file reference'),
+    context: z
+      .object({ id: z.string().optional(), from: z.string().optional() })
+      .optional()
+      .describe('Quoted message, or the one whose button was pressed'),
     timestamp: z.string().describe('Message creation timestamp (epoch seconds as string)'),
   })
   .describe('Normalized WhatsApp message entity')

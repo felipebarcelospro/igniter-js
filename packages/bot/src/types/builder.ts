@@ -13,11 +13,11 @@ import type { BotError } from '../bot.provider'
  * Bot configuration options (for advanced settings)
  */
 export interface BotOptions {
-  /** Request timeout in milliseconds */
+  /** Timeout of each platform request in milliseconds. Default: 60000 */
   timeout?: number
-  /** Number of retry attempts for failed operations */
+  /** Retries when the platform answers "too many requests". Default: 2 */
   retries?: number
-  /** Whether to automatically register commands with platforms */
+  /** Whether `bot.start()` registers commands on the platforms. Default: true */
   autoRegisterCommands?: boolean
   /** Custom error handler */
   errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
@@ -28,19 +28,19 @@ export interface BotOptions {
  */
 export type BotEventHandler<TContext extends BotContext = BotContext> = (
   ctx: TContext,
-) => Promise<void> | void
+) => unknown
 
 /**
  * Error event handler type
  */
 export type BotErrorHandler<TContext extends BotContext = BotContext> = (
   ctx: TContext & { error: BotError },
-) => Promise<void> | void
+) => unknown
 
 /**
  * Start hook handler type
  */
-export type BotStartHandler = () => Promise<void> | void
+export type BotStartHandler = () => unknown
 
 /**
  * Builder configuration accumulator

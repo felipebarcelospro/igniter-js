@@ -116,4 +116,15 @@ describe('Zaileys adapter', () => {
     await bot.stop()
     expect(client.disconnect).toHaveBeenCalledOnce()
   })
+
+  it('returns the sent id and refuses to send while disconnected', async () => {
+    let id: unknown
+    const client = await startBot(async (ctx) => { id = await ctx.reply('**hi**') })
+    await client.handlers.message(inbound())
+    expect(id).toBe('sent-1')
+    expect(client.text.mock.calls[0][0]).toBe('*hi*')
+    await bot.stop()
+    await expect(bot.send({ provider: 'wa', channel: JID, content: { type: 'text', content: 'x', raw: 'x' } }))
+      .rejects.toMatchObject({ code: 'CLIENT_NOT_PROVIDED' })
+  })
 })

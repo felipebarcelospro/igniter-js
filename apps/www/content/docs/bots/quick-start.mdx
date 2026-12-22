@@ -149,7 +149,7 @@ export const bot = IgniterBot
         `📋 **Available Commands**\n\n` +
         `/start — Start the bot\n` +
         `/help — Show this message\n` +
-        `/echo &lt;text&gt; — Repeat your message\n` +
+        `/echo <text> — Repeat your message\n` +
         `/ping — Check bot responsiveness\n` +
         `/image — Send a sample image\n` +
         `/buttons — Show interactive buttons\n` +
@@ -161,7 +161,7 @@ export const bot = IgniterBot
     name: 'echo',
     aliases: ['say', 'repeat'],
     description: 'Echo back your message',
-    help: 'Use /echo &lt;text&gt; to repeat your message',
+    help: 'Use /echo <text> to repeat your message',
     async handle(ctx) {
       const message = ctx.message.content;
       const text = message?.type === 'command'

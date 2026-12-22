@@ -4,7 +4,7 @@ import type {
   BotAttachmentContent,
   BotImageContent,
 } from '../../types/bot.types'
-import type { BotInboundContent, BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
+import type { BotButton, BotInboundContent, BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { TelegramAdapterParams, TelegramUpdateSchema } from './telegram.schemas'
 import {
@@ -16,17 +16,102 @@ import {
   TELEGRAM_CAPTION_LIMIT,
 } from './telegram.helpers'
 import { createTelegramClient } from './telegram.client'
+import { BotApiError } from '../../utils/http-client'
+import { getButtonValue, getCallbackData, joinLines, quickReplyToButton, toButtonRows } from '../../utils/interactive'
 
 export { isRichContent } from './telegram.helpers'
 
 // Helper to build base payload with common options
 function buildBasePayload(channel: string, options?: BotSendOptions) {
   const payload: any = { chat_id: channel }
-  if (options?.replyToMessageId) payload.reply_parameters = { message_id: parseInt(options.replyToMessageId) }
+  if (options?.replyToMessageId) {
+    // A deleted message must not prevent the answer from being sent
+    payload.reply_parameters = {
+      message_id: parseInt(options.replyToMessageId),
+      allow_sending_without_reply: true,
+    }
+  }
+  if (options?.threadId) payload.message_thread_id = parseInt(options.threadId)
   if (options?.disableNotification) payload.disable_notification = true
   if (options?.disableWebPagePreview) payload.link_preview_options = { is_disabled: true }
   if (options?.protectContent) payload.protect_content = true
   return payload
+}
+
+/**
+ * Sends a request whose `field` holds formatted text and returns the message ID.
+ * If Telegram rejects the markup generated from the original Markdown, the text
+ * is sent without formatting instead of being lost.
+ */
+async function postFormatted(
+  client: AdapterClient<any>,
+  endpoint: string,
+  payload: Record<string, any>,
+  field: 'text' | 'caption',
+  original: string | undefined,
+  options?: BotSendOptions,
+): Promise<string | undefined> {
+  if (!original) return getMessageId(await client.post(endpoint, payload))
+
+  const limit = field === 'text' ? TELEGRAM_MESSAGE_LIMIT : TELEGRAM_CAPTION_LIMIT
+  const formatted = { ...payload, ...formatWithin(original, limit, field, options) }
+  try {
+    return getMessageId(await client.post(endpoint, formatted))
+  } catch (error) {
+    if (!(error instanceof BotApiError)) throw error
+    // Editing a message to what it already shows is not a failure
+    if (/message is not modified/i.test(error.message)) return undefined
+    if (!/can't parse entities/i.test(error.message) || options?.parseMode) throw error
+    return getMessageId(await client.post(endpoint, { ...payload, [field]: original.slice(0, limit) }))
+  }
+}
+
+/** Formats text within a limit, which Telegram applies to the visible text, without the markup. */
+function formatWithin(original: string, limit: number, field: 'text' | 'caption', options?: BotSendOptions) {
+  // Cutting the generated HTML could break a tag, so the original is cut instead
+  const isGenerated = !options?.parseMode
+  const source = isGenerated ? truncateForTelegram(original, limit) : original
+  const { text, parse_mode } = formatTelegramText(source, options)
+  return {
+    [field]: isGenerated ? text : truncateForTelegram(text, limit, parse_mode),
+    ...(parse_mode && { parse_mode }),
+  }
+}
+
+const getMessageId = (sent: any): string | undefined =>
+  sent?.message_id === undefined ? undefined : String(sent.message_id)
+
+/** Topic of a message. Regular replies also carry a thread ID, which must be ignored. */
+const getThreadId = (message: { message_thread_id?: number; is_topic_message?: boolean }) =>
+  message.is_topic_message && message.message_thread_id ? String(message.message_thread_id) : undefined
+
+/** Converts button rows to an inline keyboard. */
+function buildInlineKeyboard(rows: BotButton[][]) {
+  return rows.map((row) =>
+    row.map((button) => ({
+      text: button.label,
+      ...(button.style && { style: button.style }),
+      ...getButtonAction(button),
+    })),
+  )
+}
+
+function getButtonAction(button: BotButton) {
+  const value = getButtonValue(button)
+  switch (button.action) {
+    case 'url':
+      return { url: value }
+    case 'copy':
+      return { copy_text: { text: value } }
+    case 'share':
+      return { switch_inline_query: value }
+    case 'phone':
+      return { callback_data: `phone:${value}` }
+    case 'location':
+      return { callback_data: 'location' }
+    default:
+      return { callback_data: getCallbackData(button) }
+  }
 }
 
 /**
@@ -64,7 +149,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       delete: true,
       react: true, // Telegram supports setMessageReaction (API 10.1+)
       pin: true,
-      thread: false, // Telegram doesn't support threads in the same way
+      thread: true, // Forum topics
       streaming: true, // Telegram supports sendRichMessageDraft
     },
     features: {
@@ -86,13 +171,13 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
   /**
    * Returns a pre-configured HTTP client for the Telegram API.
    */
-  client: (config, logger) => {
-    return createTelegramClient(config.token, logger)
+  client: (config, logger, http) => {
+    return createTelegramClient(config.token, logger, http)
   },
   /**
    * Initializes the adapter: cleans previous webhook, registers commands, sets new webhook.
    */
-  init: async ({ config, commands, logger, client }) => {
+  init: async ({ config, commands, registerCommands = true, logger, client }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
     }
@@ -111,17 +196,19 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     // Delete existing webhook (ignore errors silently)
     await tryCatch(client.post('/deleteWebhook', {}))
 
-    // Set bot commands for every chat. Older versions registered them only for groups,
-    // and that scope would take precedence, so it is cleared first.
-    await tryCatch(client.post('/deleteMyCommands', { scope: { type: 'all_group_chats' } }))
-    const commandsResult = await tryCatch(() => client.post('/setMyCommands', {
-      commands: commands.map(cmd => ({
-        command: cmd.name.toLowerCase(),
-        description: cmd.description,
-      })),
-    }))
-    if (isTryCatchError(commandsResult)) {
-      logger?.warn?.('[telegram] failed to register commands', commandsResult.error)
+    if (registerCommands) {
+      // Set bot commands for every chat. Older versions registered them only for groups,
+      // and that scope would take precedence, so it is cleared first.
+      await tryCatch(client.post('/deleteMyCommands', { scope: { type: 'all_group_chats' } }))
+      const commandsResult = await tryCatch(() => client.post('/setMyCommands', {
+        commands: commands.map(cmd => ({
+          command: cmd.name.toLowerCase(),
+          description: cmd.description,
+        })),
+      }))
+      if (isTryCatchError(commandsResult)) {
+        logger?.warn?.('[telegram] failed to register commands', commandsResult.error)
+      }
     }
 
     // Set webhook
@@ -139,16 +226,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
     }
 
-    const basePayload = buildBasePayload(channel, options)
-    const formatted = formatTelegramText(text, options)
-    const truncated = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
-    const payload = {
-      ...basePayload,
-      text: truncated,
-      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
-    }
-    await client.post('/sendMessage', payload)
+    const id = await postFormatted(client, '/sendMessage', buildBasePayload(channel, options), 'text', text, options)
     logger?.debug?.('[telegram] text message sent', { channel })
+    return id
   },
 
   // Show a live preview of a message still being generated (private chats only)
@@ -158,12 +238,12 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
 
     // Markup chosen by the user may still be incomplete at this point, so it is shown as plain text
-    const formatted = options?.parseMode ? { text } : formatTelegramText(text, options)
+    const draftOptions = options?.parseMode ? { autoFormat: false } : options
     await client.post('/sendMessageDraft', {
       chat_id: parseInt(channel),
       draft_id: draftId,
-      text: truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode),
-      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
+      ...(options?.threadId && { message_thread_id: parseInt(options.threadId) }),
+      ...formatWithin(text, TELEGRAM_MESSAGE_LIMIT, 'text', draftOptions),
     })
   },
 
@@ -175,13 +255,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, photo: image }
-    if (caption) {
-      const formatted = formatTelegramText(caption, options)
-      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
-      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
-    }
-    await client.post('/sendPhoto', payload)
+    const id = await postFormatted(client, '/sendPhoto', payload, 'caption', caption, options)
     logger?.debug?.('[telegram] image sent', { channel })
+    return id
   },
 
   // Send video
@@ -192,13 +268,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, video }
-    if (caption) {
-      const formatted = formatTelegramText(caption, options)
-      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
-      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
-    }
-    await client.post('/sendVideo', payload)
+    const id = await postFormatted(client, '/sendVideo', payload, 'caption', caption, options)
     logger?.debug?.('[telegram] video sent', { channel })
+    return id
   },
 
   // Send audio
@@ -209,9 +281,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, audio }
-    // Note: Telegram doesn't support captions for audio, only for voice messages
-    await client.post('/sendAudio', payload)
+    const sent = await client.post('/sendAudio', payload)
     logger?.debug?.('[telegram] audio sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send voice message
@@ -222,13 +294,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     const basePayload = buildBasePayload(channel, options)
     const payload: any = { ...basePayload, voice }
-    if (caption) {
-      const formatted = formatTelegramText(caption, options)
-      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
-      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
-    }
-    await client.post('/sendVoice', payload)
+    const id = await postFormatted(client, '/sendVoice', payload, 'caption', caption, options)
     logger?.debug?.('[telegram] voice message sent', { channel })
+    return id
   },
 
   // Send document
@@ -238,15 +306,10 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
 
     const basePayload = buildBasePayload(channel, options)
-    const payload: any = { ...basePayload, document: file }
-    if (filename) payload.filename = filename
-    if (caption) {
-      const formatted = formatTelegramText(caption, options)
-      payload.caption = truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode)
-      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
-    }
-    await client.post('/sendDocument', payload)
+    const payload: any = { ...basePayload, document: filename ? new File([file], filename, { type: file.type }) : file }
+    const id = await postFormatted(client, '/sendDocument', payload, 'caption', caption, options)
     logger?.debug?.('[telegram] document sent', { channel })
+    return id
   },
 
   // Send sticker
@@ -257,8 +320,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     const basePayload = buildBasePayload(channel, options)
     const payload = { ...basePayload, sticker }
-    await client.post('/sendSticker', payload)
+    const sent = await client.post('/sendSticker', payload)
     logger?.debug?.('[telegram] sticker sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send location
@@ -268,11 +332,16 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
 
     const basePayload = buildBasePayload(channel, options)
-    const payload: any = { ...basePayload, latitude, longitude }
-    if (name) payload.name = name
-    if (address) payload.address = address
-    await client.post('/sendLocation', payload)
+    // Named places are sent as venues, which require both fields
+    const isVenue = Boolean(name || address)
+    const sent = await client.post(isVenue ? '/sendVenue' : '/sendLocation', {
+      ...basePayload,
+      latitude,
+      longitude,
+      ...(isVenue && { title: name || address, address: address || name }),
+    })
     logger?.debug?.('[telegram] location sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send contact
@@ -285,8 +354,9 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     const payload: any = { ...basePayload, phone_number: phoneNumber, first_name: firstName }
     if (lastName) payload.last_name = lastName
     if (userId) payload.user_id = parseInt(userId)
-    await client.post('/sendContact', payload)
+    const sent = await client.post('/sendContact', payload)
     logger?.debug?.('[telegram] contact sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send poll
@@ -296,70 +366,41 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     }
 
     const basePayload = buildBasePayload(channel, sendOptions)
-    const payload: any = { ...basePayload, question, options: pollOptions }
+    const payload: any = { ...basePayload, question, options: pollOptions.map((text) => ({ text })) }
     if (allowsMultipleAnswers) payload.allows_multiple_answers = true
     if (isAnonymous !== undefined) payload.is_anonymous = isAnonymous
-    if (correctOptionId !== undefined) payload.correct_option_id = correctOptionId
-    await client.post('/sendPoll', payload)
+    if (correctOptionId !== undefined) {
+      payload.type = 'quiz'
+      payload.correct_option_ids = [correctOptionId]
+    }
+    const sent = await client.post('/sendPoll', payload)
     logger?.debug?.('[telegram] poll sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send interactive message (with buttons/keyboard)
-  sendInteractive: async ({ client, channel, text, buttons, inlineKeyboard, options, logger }) => {
+  sendInteractive: async ({ client, channel, options, logger, ...input }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
     }
 
-    const basePayload = buildBasePayload(channel, options)
-    const formatted = formatTelegramText(text, options)
-    const truncated = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
-    const payload: any = {
-      ...basePayload,
-      text: truncated,
-      ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
-    }
-
-    // Convert BotButton[] to Telegram inline_keyboard format
-    if (inlineKeyboard && inlineKeyboard.length > 0) {
+    const payload = buildBasePayload(channel, options)
+    const rows = toButtonRows({ ...input, quickReplies: undefined })
+    if (rows.length > 0) {
+      const quickReplies = (input.quickReplies ?? []).map((reply) => [quickReplyToButton(reply)])
+      payload.reply_markup = { inline_keyboard: buildInlineKeyboard([...rows, ...quickReplies]) }
+    } else if (input.quickReplies?.length) {
+      // Tapping a quick reply sends its label as a regular message
       payload.reply_markup = {
-        inline_keyboard: inlineKeyboard.map(row =>
-          row.map(button => {
-            const telegramButton: any = { text: button.label }
-
-            switch (button.action) {
-              case 'url':
-                telegramButton.url = typeof button.data === 'string' ? button.data : (button.data as any)?.url
-                break
-              case 'callback':
-                telegramButton.callback_data = typeof button.data === 'string' ? button.data : button.id
-                break
-              case 'phone':
-                telegramButton.callback_data = `phone:${typeof button.data === 'string' ? button.data : (button.data as any)?.phone}`
-                break
-              case 'location':
-                telegramButton.callback_data = 'location'
-                break
-              case 'share':
-                telegramButton.switch_inline_query = typeof button.data === 'string' ? button.data : ''
-                break
-            }
-
-            return telegramButton
-          })
-        ),
-      }
-    }
-    // Regular buttons as reply keyboard
-    else if (buttons && buttons.length > 0) {
-      payload.reply_markup = {
-        keyboard: buttons.map(button => [{ text: button.label }]),
+        keyboard: input.quickReplies.map((reply) => [{ text: reply.label }]),
         resize_keyboard: true,
         one_time_keyboard: true,
       }
     }
 
-    await client.post('/sendMessage', payload)
+    const id = await postFormatted(client, '/sendMessage', payload, 'text', joinLines(input.text, input.footer), options)
     logger?.debug?.('[telegram] interactive message sent', { channel })
+    return id
   },
 
   // Send rich structured message (headings, tables, media blocks, etc)
@@ -377,12 +418,13 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     if (skipEntityDetection) rich_message.skip_entity_detection = true
 
     const payload: any = { ...basePayload, rich_message }
-    await client.post('/sendRichMessage', payload)
+    const sent = await client.post('/sendRichMessage', payload)
     logger?.debug?.('[telegram] rich message sent', { channel })
+    return getMessageId(sent)
   },
 
   // Send typing indicator to show the bot is processing
-  sendTyping: async ({ client, channel, logger }) => {
+  sendTyping: async ({ client, channel, threadId, logger }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
     }
@@ -390,6 +432,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     const result = await tryCatch(() => client.post('/sendChatAction', {
       chat_id: channel,
       action: 'typing',
+      ...(threadId && { message_thread_id: parseInt(threadId) }),
     }))
 
     if (isTryCatchError(result)) {
@@ -413,23 +456,14 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
     // Handle different content types
     if (content.type === 'text') {
-      const formatted = formatTelegramText(content.content, options)
-      payload.text = truncateForTelegram(formatted.text, TELEGRAM_MESSAGE_LIMIT, formatted.parse_mode)
-      if (formatted.parse_mode) payload.parse_mode = formatted.parse_mode
       if (options?.disableWebPagePreview) payload.link_preview_options = { is_disabled: true }
-
-      await client.post('/editMessageText', payload)
+      await postFormatted(client, '/editMessageText', payload, 'text', content.content, options)
       logger?.debug?.('[telegram] message edited', { channel, messageId })
     } else if (content.type === 'image' || content.type === 'video') {
       // For media messages, we can only edit the caption
       const mediaContent = content as BotImageContent | BotVideoContent
       if (mediaContent.caption !== undefined) {
-        const formatted = formatTelegramText(mediaContent.caption, options)
-        await client.post('/editMessageCaption', {
-          ...payload,
-          caption: truncateForTelegram(formatted.text, TELEGRAM_CAPTION_LIMIT, formatted.parse_mode),
-          ...(formatted.parse_mode ? { parse_mode: formatted.parse_mode } : {}),
-        })
+        await postFormatted(client, '/editMessageCaption', payload, 'caption', mediaContent.caption, options)
         logger?.debug?.('[telegram] message caption edited', { channel, messageId })
       } else {
         logger?.warn?.('[telegram] cannot edit media message without caption', { channel, messageId })
@@ -440,42 +474,11 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
         )
       }
     } else if (content.type === 'interactive') {
-      // For interactive messages, we can edit the reply markup
-      const replyMarkup: any = {}
-
-      if (content.inlineKeyboard && content.inlineKeyboard.length > 0) {
-        replyMarkup.inline_keyboard = content.inlineKeyboard.map(row =>
-          row.map(button => {
-            const telegramButton: any = { text: button.label }
-
-            switch (button.action) {
-              case 'url':
-                telegramButton.url = typeof button.data === 'string' ? button.data : (button.data as any)?.url
-                break
-              case 'callback':
-                telegramButton.callback_data = typeof button.data === 'string' ? button.data : button.id
-                break
-              case 'phone':
-                telegramButton.callback_data = `phone:${typeof button.data === 'string' ? button.data : (button.data as any)?.phone}`
-                break
-              case 'location':
-                telegramButton.callback_data = 'location'
-                break
-              case 'share':
-                telegramButton.switch_inline_query = typeof button.data === 'string' ? button.data : ''
-                break
-            }
-
-            return telegramButton
-          })
-        )
-      }
-
-      await client.post('/editMessageReplyMarkup', {
-        ...payload,
-        reply_markup: replyMarkup,
-      })
-      logger?.debug?.('[telegram] message reply markup edited', { channel, messageId })
+      payload.reply_markup = { inline_keyboard: buildInlineKeyboard(toButtonRows(content)) }
+      const text = joinLines(content.text, content.footer)
+      if (text) await postFormatted(client, '/editMessageText', payload, 'text', text, options)
+      else await client.post('/editMessageReplyMarkup', payload)
+      logger?.debug?.('[telegram] interactive message edited', { channel, messageId })
     } else {
       logger?.warn?.('[telegram] content type not supported for editing', { contentType: content.type })
       throw new BotError(
@@ -531,7 +534,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       )
       if (secretTokenHeader !== config.webhook.secret) {
         logger?.warn?.('[telegram] invalid secret token received')
-        throw new Error('Unauthorized: Invalid secret token.')
+        return new Response('Unauthorized', { status: 401 })
       }
     }
 
@@ -539,7 +542,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     const updateDataResult = await tryCatch(request.json())
     if (isTryCatchError(updateDataResult)) {
       logger?.warn?.('[telegram] failed to parse JSON body', { error: updateDataResult.error })
-      throw updateDataResult.error
+      return new Response('Bad Request', { status: 400 })
     }
     const updateData = updateDataResult.data
 
@@ -547,21 +550,21 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
     const parsedUpdate = TelegramUpdateSchema.safeParse(updateData)
 
     if (!parsedUpdate.success) {
-      logger?.warn?.('[telegram] invalid update structure', {
+      // An error would make Telegram resend the same update over and over
+      logger?.warn?.('[telegram] ignoring update with unexpected structure', {
         errors: parsedUpdate.error.issues,
       })
-      throw new Error(
-        `Invalid Telegram update structure: ${parsedUpdate.error.message}`,
-      )
+      return null
     }
 
     const update = parsedUpdate.data
+    const deliveryId = String(update.update_id)
     const attachments: BotAttachmentContent[] = []
     let content: BotInboundContent | undefined
 
-    if (update.message) {
+    if (update.message?.from) {
       const msg = update.message
-      const author = msg.from
+      const author = update.message.from
       const chat = msg.chat
 
       // Determine if this is a group chat
@@ -572,14 +575,28 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       const messageText = msg.text || msg.caption || ''
 
       if (isGroup) {
-        // Use adapter handle or fallback to bot handle
-        const handle = config.handle || botHandle || ''
-        const botUsername = handle.replace('@', '')
+        // Commands and answers to the bot's own messages are also addressed to it
+        const username = (config.handle || botHandle || '').replace('@', '').toLowerCase()
         isMentioned =
-          messageText.includes(`@${botUsername}`) || messageText.startsWith('/')
+          messageText.startsWith('/') ||
+          (username !== '' &&
+            (new RegExp(`@${username}(?!\\w)`, 'i').test(messageText) ||
+              msg.reply_to_message?.from?.username?.toLowerCase() === username))
       } else {
         isMentioned = true
       }
+
+      const threadId = getThreadId(msg)
+      const quoted = msg.reply_to_message
+      // In topics, every message "replies" to the one that created the topic
+      const replyTo =
+        quoted && String(quoted.message_id) !== threadId
+          ? {
+              id: String(quoted.message_id),
+              authorId: quoted.from && String(quoted.from.id),
+              text: quoted.text ?? quoted.caption,
+            }
+          : undefined
 
       // Files above Telegram's 20MB download limit still reach the handler, without the binary
       const download = async (fileId: string, name?: string, mime?: string, forceJpeg = false) => {
@@ -642,14 +659,16 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
 
       if (content) {
         return {
+          deliveryId,
           event: 'message',
           provider: 'telegram',
           channel: {
             id: String(chat.id),
             name: chat.title || chat.first_name || String(chat.id),
             isGroup,
+            threadId,
           },
-            message: {
+          message: {
             id: String(msg.message_id),
             content,
             attachments,
@@ -659,6 +678,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
               username: author.username || 'unknown',
             },
             isMentioned,
+            replyTo,
           },
         }
       }
@@ -682,12 +702,14 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       const chat = cb.message.chat
 
       return {
+        deliveryId,
         event: 'message',
         provider: 'telegram',
         channel: {
           id: String(chat.id),
           name: chat.title || chat.first_name || String(chat.id),
           isGroup: ['group', 'supergroup'].includes(chat.type),
+          threadId: getThreadId(cb.message),
         },
         message: {
           id: String(cb.message.message_id),
@@ -720,6 +742,7 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       const user = pa.user
 
       return {
+        deliveryId,
         event: 'message',
         provider: 'telegram',
         channel: {

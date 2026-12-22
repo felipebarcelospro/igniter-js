@@ -7,6 +7,7 @@
 
 import type { BotLogger } from '../../types/bot.types'
 import type { AdapterClient } from '../../types/adapter'
+import { createHttpClient, type BotHttpOptions } from '../../utils/http-client'
 import { WHATSAPP_GRAPH_API_URL } from './whatsapp.constants'
 
 /**
@@ -38,97 +39,16 @@ import { WHATSAPP_GRAPH_API_URL } from './whatsapp.constants'
 export function createWhatsAppClient(
   phoneNumberId: string,
   token: string,
-  logger?: BotLogger
+  logger?: BotLogger,
+  http?: BotHttpOptions,
 ): AdapterClient<any> {
-  const baseURL = `${WHATSAPP_GRAPH_API_URL}/${phoneNumberId}`
-  
-  async function request<T = any>(options: {
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH'
-    endpoint: string
-    body?: Record<string, any>
-    params?: Record<string, any>
-    headers?: Record<string, string>
-  }): Promise<T> {
-    const { method, endpoint, body, params, headers = {} } = options
-    
-    // Build URL with query params if GET
-    let url = `${baseURL}${endpoint}`
-    if (method === 'GET' && params) {
-      const searchParams = new URLSearchParams()
-      for (const [key, value] of Object.entries(params)) {
-        searchParams.append(key, String(value))
-      }
-      url += `?${searchParams.toString()}`
-    }
-    
-    // Prepare headers
-    const requestHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-      ...headers,
-    }
-    
-    // Prepare request options
-    const fetchOptions: RequestInit = {
-      method,
-      headers: requestHeaders,
-    }
-    
-    // Add body if not GET
-    if (method !== 'GET' && body) {
-      if (body instanceof FormData) {
-        fetchOptions.body = body
-        delete requestHeaders['Content-Type'] // fetch sets it with the multipart boundary
-      } else {
-        fetchOptions.body = JSON.stringify(body)
-      }
-    }
-    
-    try {
-      logger?.debug?.('[whatsapp-client] request', { method, endpoint })
-      
-      const response = await fetch(url, fetchOptions)
-      const result = await response.json()
-      
-      if (!response.ok || result.error) {
-        logger?.error?.('[whatsapp-client] request failed', { 
-          endpoint, 
-          status: response.status,
-          error: result.error 
-        })
-        throw new Error(`WhatsApp API error: ${result.error?.message || response.statusText}`)
-      }
-      
-      logger?.debug?.('[whatsapp-client] request success', { endpoint })
-      return result as T
-    } catch (error) {
-      logger?.error?.('[whatsapp-client] request error', { endpoint, error })
-      throw error
-    }
-  }
-  
-  return {
-    async get<T = any>(endpoint: string, params?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'GET', endpoint, params })
-    },
-    
-    async post<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'POST', endpoint, body })
-    },
-    
-    async put<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'PUT', endpoint, body })
-    },
-    
-    async patch<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'PATCH', endpoint, body })
-    },
-    
-    async delete<T = any>(endpoint: string, params?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'DELETE', endpoint, params })
-    },
-    
-    request,
-  }
+  return createHttpClient({
+    name: 'WhatsApp',
+    baseURL: `${WHATSAPP_GRAPH_API_URL}/${phoneNumberId}`,
+    headers: { Authorization: `Bearer ${token}` },
+    logger,
+    http,
+    getError: ({ error }) =>
+      error ? [error.message, error.error_data?.details].filter(Boolean).join(' - ') || 'unknown error' : undefined,
+  })
 }
-

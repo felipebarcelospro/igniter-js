@@ -17,11 +17,31 @@ export function parseMessageText(
 
 /**
  * Splits text into chunks no longer than `limit`, preferring paragraph,
- * line and word boundaries over cutting in the middle of a word.
+ * line and word boundaries over cutting in the middle of a word. Code blocks
+ * cut in half are closed in one chunk and reopened in the next.
  */
 export function splitText(text: string, limit?: number): string[] {
   if (!limit || limit < 1 || text.length <= limit) return [text]
 
+  // Room for the fences, only when the text has code and the limit is not tiny
+  if (text.includes(FENCE) && limit > 100) return balanceFences(cutText(text, limit - 40))
+  return cutText(text, limit)
+}
+
+const FENCE = '```'
+
+function balanceFences(chunks: string[]): string[] {
+  let opening = ''
+  return chunks.map((chunk) => {
+    const prefix = opening ? `${opening}\n` : ''
+    for (const [, language] of chunk.matchAll(/```([\w+#-]{0,20})/g)) {
+      opening = opening ? '' : `${FENCE}${language}`
+    }
+    return `${prefix}${chunk}${opening ? `\n${FENCE}` : ''}`
+  })
+}
+
+function cutText(text: string, limit: number): string[] {
   const chunks: string[] = []
   let rest = text
   while (rest.length > limit) {
@@ -41,7 +61,8 @@ export function splitText(text: string, limit?: number): string[] {
 
     const chunk = rest.slice(0, cut).trimEnd()
     if (chunk) chunks.push(chunk)
-    rest = rest.slice(cut).replace(/^\s+/, '')
+    // Indentation after a line break is kept, since it matters in code
+    rest = rest.slice(cut).replace(/^(?:[^\S\n]*\n)+|^[^\S\n]+/, '')
   }
   if (rest) chunks.push(rest)
   return chunks

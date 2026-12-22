@@ -7,6 +7,7 @@
 
 import type { BotLogger } from '../../types/bot.types'
 import type { AdapterClient } from '../../types/adapter'
+import { createHttpClient, type BotHttpOptions } from '../../utils/http-client'
 import { getServiceURL } from './telegram.helpers'
 
 /**
@@ -41,110 +42,31 @@ import { getServiceURL } from './telegram.helpers'
  */
 export function createTelegramClient(
   token: string,
-  logger?: BotLogger
+  logger?: BotLogger,
+  http?: BotHttpOptions,
 ): AdapterClient<any> {
-  const baseURL = getServiceURL(token, '')
-  
-  async function request<T = any>(options: {
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH'
-    endpoint: string
-    body?: Record<string, any>
-    params?: Record<string, any>
-    headers?: Record<string, string>
-  }): Promise<T> {
-    const { method, endpoint, body, params, headers = {} } = options
-    
-    // Build URL with query params if GET
-    let url = `${baseURL}${endpoint}`
-    if (method === 'GET' && params) {
-      const searchParams = new URLSearchParams()
-      for (const [key, value] of Object.entries(params)) {
-        searchParams.append(key, String(value))
-      }
-      url += `?${searchParams.toString()}`
-    }
-    
-    // Prepare headers
-    const requestHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...headers,
-    }
-    
-    // Prepare request options
-    const fetchOptions: RequestInit = {
-      method,
-      headers: requestHeaders,
-    }
-    
-    // Add body if not GET
-    if (method !== 'GET' && body) {
-      // Check if FormData is needed (for uploads)
-      const needsFormData = body.photo || body.video || body.audio || body.document || body.sticker || body.voice
-      
-      if (needsFormData) {
-        const formData = new FormData()
-        for (const [key, value] of Object.entries(body)) {
-          if (value instanceof File || value instanceof Blob) {
-            formData.append(key, value)
-          } else if (value !== null && typeof value === 'object') {
-            // Telegram expects nested objects as JSON strings in multipart requests
-            formData.append(key, JSON.stringify(value))
-          } else if (value !== undefined && value !== null) {
-            formData.append(key, String(value))
-          }
-        }
-        fetchOptions.body = formData
-        delete requestHeaders['Content-Type'] // Browser will set with boundary
-      } else {
-        fetchOptions.body = JSON.stringify(body)
-      }
-    }
-    
-    try {
-      logger?.debug?.('[telegram-client] request', { method, endpoint })
-      
-      const response = await fetch(url, fetchOptions)
-      const result = await response.json()
-      
-      if (!response.ok || !result.ok) {
-        logger?.error?.('[telegram-client] request failed', { 
-          endpoint, 
-          status: response.status,
-          error: result.description 
-        })
-        throw new Error(`Telegram API error: ${result.description || response.statusText}`)
-      }
-      
-      logger?.debug?.('[telegram-client] request success', { endpoint })
-      return result.result as T
-    } catch (error) {
-      logger?.error?.('[telegram-client] request error', { endpoint, error })
-      throw error
-    }
-  }
-  
-  return {
-    async get<T = any>(endpoint: string, params?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'GET', endpoint, params })
-    },
-    
-    async post<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'POST', endpoint, body })
-    },
-    
-    async put<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'PUT', endpoint, body })
-    },
-    
-    async patch<T = any>(endpoint: string, body?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'PATCH', endpoint, body })
-    },
-    
-    async delete<T = any>(endpoint: string, params?: Record<string, any>): Promise<T> {
-      return request<T>({ method: 'DELETE', endpoint, params })
-    },
-    
-    request,
-  }
+  return createHttpClient({
+    name: 'Telegram',
+    baseURL: getServiceURL(token, ''),
+    logger,
+    http,
+    toFormData,
+    getError: (result) => (result?.ok ? undefined : result?.description || 'unexpected response'),
+    getResult: (result) => result.result,
+  })
 }
 
+const UPLOAD_FIELDS = ['photo', 'video', 'audio', 'document', 'sticker', 'voice']
+
+/** Media is sent as multipart, where nested objects must be JSON strings. */
+function toFormData(body: Record<string, any>): FormData | undefined {
+  if (!UPLOAD_FIELDS.some((field) => body[field])) return undefined
+
+  const form = new FormData()
+  for (const [key, value] of Object.entries(body)) {
+    if (value === undefined || value === null) continue
+    if (value instanceof Blob) form.append(key, value)
+    else form.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value))
+  }
+  return form
+}

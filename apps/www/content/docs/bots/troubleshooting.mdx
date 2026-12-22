@@ -118,23 +118,21 @@ IgniterBot.create().addAdapter('telegram', telegram({
 
 ### INVALID_COMMAND_PARAMETERS
 
-**Symptom:** A command receives missing or unexpected values.
+**Symptom:** The handler does not run, and the user receives the command's `help` text.
 
-**Cause:** Command handlers receive raw string tokens in `params`; the optional `args` schema is not applied by the runtime.
+**Cause:** The message does not match the command's `args` schema. Words fill the fields in order, and the last field receives the rest of the message.
 
-**Fix:** Validate the parameters in the handler and send a useful usage message when they do not match:
+**Fix:** Make optional fields `.optional()` or give them a `.default()`, and explain the format in `help`:
 ```typescript
 import { z } from 'zod';
 
-async handle(ctx, params) {
-  const parsed = z.object({ query: z.string().min(2) })
-    .safeParse({ query: params[0] });
-  if (!parsed.success) {
-    await ctx.reply('Use /search <query>.');
-    return;
-  }
-  await search(parsed.data.query);
-}
+builder.addCommand('ban', {
+  name: 'ban',
+  description: 'Ban a user',
+  help: 'Use /ban <user> [days]',
+  args: z.object({ user: z.string(), days: z.number().default(1) }),
+  handle: (ctx, { user, days }) => ctx.reply(`${user} banned for ${days} day(s)`),
+});
 ```
 
 ---
@@ -271,6 +269,8 @@ const bot = IgniterBot.create()
     return { user: { id: '123' } }; // returned
   })
   .addCommand('profile', {
+    name: 'profile',
+    description: 'Show your profile',
     async handle(ctx) {
       ctx.user.id; // ✅ TypeScript knows about this
     },

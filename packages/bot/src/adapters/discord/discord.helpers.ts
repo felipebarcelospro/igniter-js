@@ -1,6 +1,7 @@
 import type { BotCommand, BotCommandContent, BotTextContent } from '../../types/bot.types'
 import type { BotButton } from '../../types/content'
 import { getSchemaFields } from '../../utils/command-input'
+import { getButtonValue, getCallbackData, joinLines, toButtonRows, type InteractiveInput } from '../../utils/interactive'
 import { parseMessageText } from '../../utils/message-text'
 
 const hexToBytes = (hex: string) =>
@@ -121,20 +122,49 @@ export function buildDiscordCommand(command: BotCommand) {
   }
 }
 
-/** Converts button rows to Discord action rows (up to 5 rows of 5 buttons). */
-export function buildDiscordComponents(rows: BotButton[][]) {
-  return rows.slice(0, 5).map((row) => ({
-    type: 1, // ACTION_ROW
-    components: row.slice(0, 5).map((button) => {
-      if (button.action === 'url') {
-        const url = typeof button.data === 'string' ? button.data : (button.data as { url?: string } | undefined)?.url
+const BUTTON_STYLES = { primary: 1, success: 3, danger: 4 } as const
+
+/** Discord limits: 5 rows of 5 buttons, each with a label and an ID of limited size. */
+const MAX_ROWS = 5
+const MAX_BUTTONS_PER_ROW = 5
+
+/**
+ * Builds the text and buttons of an interactive message. Values to copy, which
+ * Discord buttons do not support, are written in the text.
+ */
+export function buildDiscordInteractive(input: InteractiveInput) {
+  const isCopy = (button: BotButton) => button.action === 'copy'
+  // The layout of inlineKeyboard is kept; the other options share rows
+  const loose = toButtonRows({ ...input, inlineKeyboard: undefined }).flat()
+  const buttons = [...(input.inlineKeyboard ?? []), loose]
+  const rows = buttons
+    .map((row) => row.filter((button) => !isCopy(button)))
+    .flatMap((row) =>
+      Array.from({ length: Math.ceil(row.length / MAX_BUTTONS_PER_ROW) }, (_, index) =>
+        row.slice(index * MAX_BUTTONS_PER_ROW, (index + 1) * MAX_BUTTONS_PER_ROW),
+      ),
+    )
+    .slice(0, MAX_ROWS)
+
+  return {
+    content: joinLines(
+      input.text,
+      ...buttons.flat().filter(isCopy).map((button) => `${button.label}: ${getButtonValue(button)}`),
+      input.footer && `-# ${input.footer}`,
+    ),
+    components: rows.map((row) => ({
+      type: 1, // ACTION_ROW
+      components: row.map((button) => {
+        const label = button.label.slice(0, 80)
         // Link buttons are rejected when they carry a custom_id
-        return { type: 2, style: 5, label: button.label, url }
-      }
-      const isPrimary = !button.action || button.action === 'callback'
-      return { type: 2, style: isPrimary ? 1 : 2, label: button.label, custom_id: button.id }
-    }),
-  }))
+        if (button.action === 'url') return { type: 2, style: 5, label, url: getButtonValue(button) }
+
+        const isPrimary = !button.action || button.action === 'callback'
+        const style = button.style ? BUTTON_STYLES[button.style] : isPrimary ? 1 : 2
+        return { type: 2, style, label, custom_id: getCallbackData(button) }
+      }),
+    })),
+  }
 }
 
 /**

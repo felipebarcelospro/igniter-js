@@ -206,7 +206,7 @@ Get a cross-platform bot running in under three minutes.
       name: 'search',
       aliases: ['find', 's'],
       description: 'Search for items',
-      help: 'Use /search &lt;query&gt; to find items',
+      help: 'Use /search <query> to find items',
       async handle(ctx, params) {
         const parsed = z.string().min(2).safeParse(params[0]);
         if (!parsed.success) {

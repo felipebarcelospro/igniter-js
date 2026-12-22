@@ -32,6 +32,8 @@ import {
 } from './zaileys.schemas'
 import type { BotLogger } from '../../types/bot.types'
 import type { BotSendOptions } from '../../types/content'
+import { getButtonValue, getCallbackData, joinLines, toButtonRows } from '../../utils/interactive'
+import { formatWhatsAppText } from '../whatsapp/whatsapp.format'
 
 // =========================================================================
 // MODULE-LEVEL STATE
@@ -89,6 +91,15 @@ function resolveJid(channel: string): string {
 function getClient(config: ZaileysAdapterParamsType): any {
   const sessionId = config.sessionId || 'igniter-bot'
   return clientInstances.get(sessionId) || null
+}
+
+/** Gets the client or fails: silently dropping a message would look like it was sent. */
+function requireClient(config: ZaileysAdapterParamsType): any {
+  const client = getClient(config)
+  if (!client) {
+    throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Zaileys is not connected: call bot.start() before sending')
+  }
+  return client
 }
 
 /** Stores a sent message key for later edit/delete/react. */
@@ -307,7 +318,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
   // INIT
   // =======================================================================
 
-  init: async ({ config, logger, botHandle, processContext, _adapterRef }) => {
+  init: async ({ config, commands, logger, botHandle, processContext, _adapterRef }) => {
     const cfg = config as ZaileysAdapterParamsType
     const sessionId = cfg.sessionId || 'igniter-bot'
 
@@ -332,6 +343,14 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       clientOptions.phoneNumber = cfg.phoneNumber
     }
 
+    // Starting again must not leave two connections fighting for the same session
+    const previous = clientInstances.get(sessionId)
+    if (previous) {
+      logger?.warn?.('[zaileys] session already started, replacing its connection', { sessionId })
+      const closed = await tryCatch(() => previous.disconnect())
+      if (isTryCatchError(closed)) logger?.warn?.('[zaileys] failed to close previous connection', closed.error)
+    }
+
     // Create and store the zaileys client
     const client = new Client(clientOptions)
     clientInstances.set(sessionId, client)
@@ -346,6 +365,10 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
 
     const handle = botHandle || cfg.handle || ''
 
+    // Buttons named after a command run it; the others arrive as callbacks, like on every platform
+    const commandNames = new Set(commands.flatMap((c) => [c.name, ...(c.aliases ?? [])]).map((n) => n.toLowerCase()))
+    const isCommand = (id: string) => commandNames.has(id.toLowerCase())
+
     // Subscribe to the umbrella 'message' event (catches ALL types)
     if (processContext) {
       client.on('message', async (msg: any) => {
@@ -355,6 +378,8 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
             // Remember inbound keys so ctx.react() can target the received message
             const key = msg.message?.()?.key
             if (rawCtx.message.id && key) storeMessageKey(rawCtx.message.id, key)
+            // Quotes refer to messages by their WhatsApp ID
+            if (key?.id) storeMessageKey(key.id, key)
             await processContext(rawCtx)
           }
         } catch (err) {
@@ -365,7 +390,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       // Button clicks from interactive messages
       client.on('button-click', async (btnCtx: any) => {
         try {
-          const rawCtx = zaileysHelpers.buildButtonClickContext(btnCtx, logger)
+          const rawCtx = zaileysHelpers.buildButtonClickContext(btnCtx, isCommand, logger)
           if (rawCtx) {
             if (rawCtx.message.id) storeMessageKey(rawCtx.message.id, btnCtx.key)
             await processContext(rawCtx)
@@ -378,7 +403,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       // List selections
       client.on('list-select', async (listCtx: any) => {
         try {
-          const rawCtx = zaileysHelpers.buildListSelectContext(listCtx, logger)
+          const rawCtx = zaileysHelpers.buildListSelectContext(listCtx, isCommand, logger)
           if (rawCtx) {
             if (rawCtx.message.id) storeMessageKey(rawCtx.message.id, listCtx.key)
             await processContext(rawCtx)
@@ -418,44 +443,43 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
   // =======================================================================
 
   sendText: async ({ channel, text, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendText: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 
     // Auto-detect rich content markers
-    const hasRich = /^#{1,6}\s|[|].*[|]|```[\s\S]*?```|~~.+~~|^- \[[ x]\]/m.test(text)
-    const useRich = options?.parseMode === 'Rich' || (!options?.parseMode && hasRich)
+    const hasRich = /^#{1,6}\s|^\|.*\||```[\s\S]*?```|~~.+~~|^- \[[ x]\]/m.test(text)
+    const useRich = options?.parseMode === 'Rich' || (!options?.parseMode && options?.autoFormat !== false && hasRich)
 
-    const key = await sendTo(client, jid, options).text(text, useRich ? { rich: true } : undefined)
+    const key = await sendTo(client, jid, options).text(useRich ? text : formatWhatsAppText(text, options), useRich ? { rich: true } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] text sent', { jid, rich: useRich })
+    return key?.id
   },
 
   sendImage: async ({ channel, image, caption, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendImage: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof image === 'string' ? image : await fileToBuffer(image as File)
 
-    const key = await sendTo(client, jid, options).image(src, caption ? { caption } : undefined)
+    const key = await sendTo(client, jid, options).image(src, caption ? { caption: formatWhatsAppText(caption, options) } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] image sent', { jid })
+    return key?.id
   },
 
   sendVideo: async ({ channel, video, caption, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendVideo: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof video === 'string' ? video : await fileToBuffer(video as File)
 
-    const key = await sendTo(client, jid, options).video(src, caption ? { caption } : undefined)
+    const key = await sendTo(client, jid, options).video(src, caption ? { caption: formatWhatsAppText(caption, options) } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] video sent', { jid })
+    return key?.id
   },
 
   sendAudio: async ({ channel, audio, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendAudio: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof audio === 'string' ? audio : await fileToBuffer(audio as File)
 
@@ -463,55 +487,55 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const key = await sendTo(client, jid, options).audio(src, { ptt: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] audio sent', { jid })
+    return key?.id
   },
 
   sendVoice: async ({ channel, voice, caption, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendVoice: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof voice === 'string' ? voice : await fileToBuffer(voice as File)
 
     const key = await sendTo(client, jid, options).audio(src, { ptt: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] voice sent', { jid })
+    return key?.id
   },
 
   sendDocument: async ({ channel, file, filename, caption, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendDocument: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const buf = await fileToBuffer(file as File)
     const name = filename || (file as File).name || 'file'
 
-    const key = await sendTo(client, jid, options).document(buf, { fileName: name, caption })
+    const key = await sendTo(client, jid, options).document(buf, { fileName: name, caption: caption && formatWhatsAppText(caption, options) })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] document sent', { jid, name })
+    return key?.id
   },
 
   sendSticker: async ({ channel, sticker, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendSticker: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof sticker === 'string' ? sticker : await fileToBuffer(sticker as File)
 
     const key = await sendTo(client, jid, options).sticker(src)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] sticker sent', { jid })
+    return key?.id
   },
 
   sendLocation: async ({ channel, latitude, longitude, name, address, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendLocation: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 
     const key = await sendTo(client, jid, options).location(latitude, longitude, { name, address })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] location sent', { jid })
+    return key?.id
   },
 
   sendContact: async ({ channel, phoneNumber, firstName, lastName, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendContact: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const fullName = lastName ? `${firstName} ${lastName}` : firstName
     const digits = phoneNumber.replace(/\D/g, '')
@@ -527,11 +551,11 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const key = await sendTo(client, jid, options).contact(vcard)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] contact sent', { jid })
+    return key?.id
   },
 
   sendPoll: async ({ channel, question, options, allowsMultipleAnswers, sendOptions, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendPoll: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 
     const key = await sendTo(client, jid, sendOptions).poll(question, options, {
@@ -539,44 +563,65 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] poll sent', { jid })
+    return key?.id
   },
 
-  sendInteractive: async ({ channel, text, buttons, inlineKeyboard, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendInteractive: no client'); return }
+  sendInteractive: async ({ channel, options, config, logger, client: _client, ...input }) => {
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 
-    const allButtons = buttons || (inlineKeyboard?.[0]) || []
+    const footer = input.footer
+    const text = formatWhatsAppText(input.text, options)
+    const allButtons = toButtonRows({ ...input, menu: undefined }).flat()
 
-    if (allButtons.length === 0) {
-      const key = await sendTo(client, jid, options).text(text)
+    if (input.menu) {
+      const { title, sections } = input.menu
+      const rows = allButtons.map((button) => ({ id: getCallbackData(button), title: button.label }))
+      const key = await sendTo(client, jid, options).list({
+        title,
+        description: text,
+        buttonText: title,
+        footerText: footer,
+        sections: [
+          ...sections.map((section) => ({ ...section, title: section.title || title })),
+          ...(rows.length > 0 ? [{ title, rows }] : []),
+        ],
+      })
       if (key?.id) storeMessageKey(key.id, key)
-      return
+      return key?.id
+    }
+
+    const body = joinLines(text, footer)
+    if (allButtons.length === 0) {
+      const key = await sendTo(client, jid, options).text(body)
+      if (key?.id) storeMessageKey(key.id, key)
+      return key?.id
     }
 
     // Convert BotButton[] → zaileys button format
-    const zaileysButtons = allButtons.slice(0, 10).map((btn: any) => {
-      switch (btn.action) {
+    const zaileysButtons = allButtons.slice(0, 10).map((button) => {
+      const value = getButtonValue(button)
+      switch (button.action) {
         case 'url':
-          return { type: 'url', text: btn.label, url: typeof btn.data === 'string' ? btn.data : btn.data?.url || '' }
-        case 'call':
-          return { type: 'call', text: btn.label, phone: typeof btn.data === 'string' ? btn.data : btn.data?.phone || '' }
+          return { type: 'url', text: button.label, url: value }
+        case 'phone':
+          return { type: 'call', text: button.label, phone: value }
         case 'copy':
         case 'share':
-          return { type: 'copy', text: btn.label, code: typeof btn.data === 'string' ? btn.data : JSON.stringify(btn.data) }
+          return { type: 'copy', text: button.label, code: value }
         default:
-          return { id: btn.id || `btn_${Math.random().toString(36).slice(2, 8)}`, text: btn.label }
+          return { id: getCallbackData(button), text: button.label }
       }
     })
 
-    const key = await sendTo(client, jid, options).buttons(zaileysButtons, { text })
+    const key = await sendTo(client, jid, options).buttons(zaileysButtons, { text: body })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] interactive sent', { jid, buttonCount: zaileysButtons.length })
+    return key?.id
   },
 
   sendRichMessage: async ({ channel, markdown, html, isRtl, skipEntityDetection, options, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) { logger?.error?.('[zaileys] sendRichMessage: no client'); return }
+    const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 
     const content = markdown || html || ''
@@ -586,6 +631,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const key = await sendTo(client, jid, options).text(content, { rich: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] rich message sent', { jid, contentLength: content.length })
+    return key?.id
   },
 
   // =======================================================================
@@ -604,9 +650,8 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     }
   },
 
-  editMessage: async ({ channel, messageId, content, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) return
+  editMessage: async ({ messageId, content, options, config, logger }) => {
+    const client = requireClient(config as ZaileysAdapterParamsType)
 
     let editText = ''
     if (content.type === 'text') editText = content.content
@@ -616,41 +661,27 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const key = getMessageKey(messageId)
     if (!key) { logger?.warn?.('[zaileys] editMessage: no key for', { messageId }); return }
 
-    try {
-      await client.edit(key).text(editText)
-      logger?.debug?.('[zaileys] message edited', { messageId })
-    } catch (err) {
-      logger?.error?.('[zaileys] editMessage failed', err)
-    }
+    await client.edit(key).text(formatWhatsAppText(editText, options))
+    logger?.debug?.('[zaileys] message edited', { messageId })
   },
 
-  deleteMessage: async ({ channel, messageId, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) return
+  deleteMessage: async ({ messageId, config, logger }) => {
+    const client = requireClient(config as ZaileysAdapterParamsType)
 
     const key = getMessageKey(messageId)
     if (!key) { logger?.warn?.('[zaileys] deleteMessage: no key for', { messageId }); return }
 
-    try {
-      await client.delete(key, { forEveryone: true })
-      logger?.debug?.('[zaileys] message deleted', { messageId })
-    } catch (err) {
-      logger?.error?.('[zaileys] deleteMessage failed', err)
-    }
+    await client.delete(key, { forEveryone: true })
+    logger?.debug?.('[zaileys] message deleted', { messageId })
   },
 
-  reactMessage: async ({ channel, messageId, emoji, config, logger }) => {
-    const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) return
+  reactMessage: async ({ messageId, emoji, config, logger }) => {
+    const client = requireClient(config as ZaileysAdapterParamsType)
 
     const key = getMessageKey(messageId)
     if (!key) { logger?.warn?.('[zaileys] reactMessage: no key for', { messageId }); return }
 
-    try {
-      await client.react(key, emoji)
-      logger?.debug?.('[zaileys] reaction sent', { messageId, emoji })
-    } catch (err) {
-      logger?.error?.('[zaileys] reactMessage failed', err)
-    }
+    await client.react(key, emoji)
+    logger?.debug?.('[zaileys] reaction sent', { messageId, emoji })
   },
 })

@@ -7,6 +7,27 @@
 import type { Middleware, BotContext, BotLogger } from '../types/bot.types'
 
 /**
+ * Calls `finish` after the command itself runs, not only the next middlewares.
+ */
+async function runUntilFinished(
+  ctx: BotContext,
+  next: () => Promise<void>,
+  finish: (error?: unknown) => void,
+): Promise<void> {
+  if (ctx.onFinish) {
+    ctx.onFinish(finish)
+    return next()
+  }
+  try {
+    await next()
+  } catch (error) {
+    finish(error)
+    throw error
+  }
+  finish()
+}
+
+/**
  * Logging configuration options
  */
 export interface LoggingOptions {
@@ -162,35 +183,19 @@ export function loggingMiddleware<TContext extends BotContext>(
       logger.info?.(message)
     }
 
-    try {
-      await next()
-
-      // Log metrics if enabled
-      if (logMetrics) {
-        const duration = Date.now() - startTime
-        const metricsMessage = formatter
-          ? formatter(ctx, 'metrics', { ...logData, duration })
-          : formatLog('metrics', { ...logData, duration })
-        logger.debug?.(metricsMessage)
+    const finish = (error?: unknown) => {
+      if (error && logErrors) {
+        const { message, name, stack } = error instanceof Error ? error : new Error(String(error))
+        const errorData = { ...logData, error: { message, name, stack } }
+        logger.error?.(formatter ? formatter(ctx, 'error', errorData) : formatLog('error', errorData))
       }
-    } catch (error) {
-      // Log errors if enabled
-      if (logErrors) {
-        const errorData = {
-          ...logData,
-          error: {
-            message: (error as Error).message,
-            name: (error as Error).name,
-            stack: (error as Error).stack,
-          },
-        }
-        const errorMessage = formatter
-          ? formatter(ctx, 'error', errorData)
-          : formatLog('error', errorData)
-        logger.error?.(errorMessage)
+      if (!error && logMetrics) {
+        const metrics = { ...logData, duration: Date.now() - startTime }
+        logger.debug?.(formatter ? formatter(ctx, 'metrics', metrics) : formatLog('metrics', metrics))
       }
-      throw error
     }
+
+    await runUntilFinished(ctx, next, finish)
   }
 }
 
@@ -327,15 +332,11 @@ export function commandLoggingMiddleware<TContext extends BotContext>(options: {
       logger.debug?.(`[PARAMS] ${JSON.stringify(params)}`)
     }
 
-    try {
-      await next()
+    await runUntilFinished(ctx, next, (error) => {
       const duration = Date.now() - startTime
-      logger.info?.(`[SUCCESS] /${command} completed in ${duration}ms`)
-    } catch (error) {
-      const duration = Date.now() - startTime
-      logger.error?.(`[FAILED] /${command} failed after ${duration}ms: ${(error as Error).message}`)
-      throw error
-    }
+      if (!error) logger.info?.(`[SUCCESS] /${command} completed in ${duration}ms`)
+      else logger.error?.(`[FAILED] /${command} failed after ${duration}ms: ${error instanceof Error ? error.message : error}`)
+    })
   }
 }
 

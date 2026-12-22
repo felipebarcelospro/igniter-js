@@ -52,6 +52,7 @@
 // -----------------------------
 export { Bot, BotError, BotErrorCodes } from './bot.provider'
 export type { BotErrorCode } from './bot.provider'
+export { BotApiError } from './utils/http-client'
 
 // -----------------------------
 // Builder Pattern API (Recommended)

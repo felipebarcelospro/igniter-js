@@ -141,45 +141,36 @@ export function convertMarkdownToTelegramV2(text: string): string {
 export function convertMarkdownToTelegramHTML(text: string): string {
   if (!text) return ''
   
-  // First, escape HTML special characters
-  let result = text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-  
-  // Store code blocks to prevent processing
-  const codeBlocks: string[] = []
-  const inlineCodes: string[] = []
-  
-  // Temporarily replace code blocks
+  const escapeHTML = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+  // Finished fragments are kept aside so later rules never touch code or URLs
+  const fragments: string[] = []
+  const keep = (html: string) => `\x00${fragments.push(html) - 1}\x00`
+
+  let result = escapeHTML(text.replace(/\x00/g, ''))
+    .replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang: string, code: string) =>
+      keep(lang ? `<pre><code class="language-${lang}">${code.trim()}</code></pre>` : `<pre>${code.trim()}</pre>`),
+    )
+    .replace(/`([^`\n]+)`/g, (_, code: string) => keep(`<code>${code}</code>`))
+    .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_, label: string, url: string) =>
+      // Only the tags are set aside, so the label can still be formatted
+      `${keep(`<a href="${url.replace(/"/g, '&quot;')}">`)}${label}${keep('</a>')}`,
+    )
+    .replace(/https?:\/\/[^\s<\x00]+/g, (url) => keep(url))
+
   result = result
-    .replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-      // Unescape HTML entities inside code blocks (they were already escaped)
-      codeBlocks.push(`<pre>${code.trim()}</pre>`)
-      return `\x00CODEBLOCK${codeBlocks.length - 1}\x00`
-    })
-    .replace(/`([^`]+)`/g, (_, code) => {
-      inlineCodes.push(`<code>${code}</code>`)
-      return `\x00INLINECODE${inlineCodes.length - 1}\x00`
-    })
-  
-  // Convert **bold** to <b>bold</b>
-  result = result.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-  
-  // Convert *italic* to <i>italic</i> (single asterisk, not part of **)
-  result = result.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<i>$1</i>')
-  
-  // Convert _italic_ to <i>italic</i>
-  result = result.replace(/(?<!\\)_([^_]+)_/g, '<i>$1</i>')
-  
-  // Convert [text](url) to <a href="url">text</a>
-  result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
-  
-  // Restore code blocks and inline code
-  result = result
-    .replace(/\x00INLINECODE(\d+)\x00/g, (_, idx) => inlineCodes[parseInt(idx)])
-    .replace(/\x00CODEBLOCK(\d+)\x00/g, (_, idx) => codeBlocks[parseInt(idx)])
-  
+    .replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, '<b>$1</b>')
+    .replace(/~~(?=\S)([^\n]*?\S)~~/g, '<s>$1</s>')
+    .replace(/(?<![\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])/g, '<i>$1</i>')
+    // Word boundaries keep names like snake_case_name intact
+    .replace(/(?<![\w\\])_(?=\S)([^_\n]*?\S)_(?!\w)/g, '<i>$1</i>')
+
+  // A fragment may contain others (e.g. code inside a link label)
+  while (/\x00\d+\x00/.test(result)) {
+    result = result.replace(/\x00(\d+)\x00/g, (_, index) => fragments[Number(index)]!)
+  }
+
   return result
 }
 

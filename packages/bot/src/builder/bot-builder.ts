@@ -38,7 +38,7 @@ import type {
   BotStartHandler,
   BotBuilderConfig,
 } from '../types/builder'
-import { Bot } from '../bot.provider'
+import { Bot, type BotError } from '../bot.provider'
 
 /**
  * Main Builder class for creating Igniter Bot instances.
@@ -264,19 +264,27 @@ export class IgniterBotBuilder<
    *     await ctx.reply('Welcome!')
    *   }
    * })
+   *
+   * // `args` validates and types the parameters
+   * builder.addCommand('ban', {
+   *   name: 'ban',
+   *   description: 'Ban a user',
+   *   args: z.object({ user: z.string(), days: z.number().default(1) }),
+   *   handle: (ctx, { user, days }) => ctx.reply(`${user} banned for ${days} day(s)`),
+   * })
    * ```
    */
-  addCommand<K extends string, C extends BotCommand<TContext>>(
+  addCommand<K extends string, TArgs = string[]>(
     name: K,
-    command: C
-  ): IgniterBotBuilder<TAdapters, TCommands & Record<K, C>, TContext> {
+    command: BotCommand<TContext, TArgs>
+  ): IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<TContext, TArgs>>, TContext> {
     const newConfig = { ...this.config }
     newConfig.commands = { ...newConfig.commands, [name]: command as any }
-    return new IgniterBotBuilder<TAdapters, TCommands & Record<K, C>, TContext>(newConfig)
+    return new IgniterBotBuilder<TAdapters, TCommands & Record<K, BotCommand<TContext, TArgs>>, TContext>(newConfig)
   }
 
   /**
-   * Registers multiple commands at once.
+   * Registers multiple commands at once. Wrap each one in `Bot.command()` to infer its params from `args`.
    *
    * @param commands - Record of commands
    * @example
@@ -406,7 +414,7 @@ export class IgniterBotBuilder<
         this.config.listeners.start.push(plugin.hooks.onStart)
       }
       if (plugin.hooks.onStop) {
-        ;(this.config.listeners.stop ??= []).push(plugin.hooks.onStop)
+        this.config.listeners.stop = [...(this.config.listeners.stop ?? []), plugin.hooks.onStop]
       }
     }
 
@@ -536,6 +544,8 @@ export class IgniterBotBuilder<
       }
     }
 
+    const hasErrorHandler = this.config.listeners.error.length > 0 || Boolean(this.config.options?.errorHandler)
+
     // Create bot using old API (for now, will be refactored)
     const bot = Bot.create({
       id: this.config.id,
@@ -546,6 +556,7 @@ export class IgniterBotBuilder<
       middlewares: this.config.middlewares as Middleware<TContext, any>[],
       logger: this.config.logger,
       sessionStore: this.config.sessionStore,
+      options: this.config.options,
       on: {
         message: async (ctx) => {
           for (const handler of this.config.listeners.message) {
@@ -557,12 +568,16 @@ export class IgniterBotBuilder<
             await handler(ctx)
           }
         },
-        error: async (ctx) => {
-          for (const handler of this.config.listeners.error) {
-            // @ts-expect-error - error field added dynamically
-            await handler(ctx)
-          }
-        },
+        // Registered only when someone listens: otherwise failures are thrown by bot.handle()
+        ...(hasErrorHandler && {
+          error: async (ctx: BotContext) => {
+            const errorCtx = ctx as BotContext & { error: BotError }
+            for (const handler of this.config.listeners.error) {
+              await handler(errorCtx)
+            }
+            await this.config.options?.errorHandler?.(errorCtx.error, ctx)
+          },
+        }),
       },
     })
 

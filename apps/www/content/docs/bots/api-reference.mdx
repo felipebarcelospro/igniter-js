@@ -86,9 +86,9 @@ Sets advanced bot options.
 withOptions(options: BotOptions): this
 
 interface BotOptions {
-  timeout?: number                      // Request timeout in ms
-  retries?: number                      // Retry attempts for failed operations
-  autoRegisterCommands?: boolean        // Auto-register with platforms
+  timeout?: number                      // Timeout of each platform request in ms (default: 60000)
+  retries?: number                      // Retries when rate limited (default: 2)
+  autoRegisterCommands?: boolean        // Register commands on bot.start() (default: true)
   errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
 }
 ```
@@ -206,7 +206,7 @@ type BotErrorHandler<TContext> = (
 
 #### `onCommand(handler: BotEventHandler): this`
 
-Registers a command listener. The builder stores this callback, but the current runtime does not emit the `command` event when dispatching commands, so this callback is not currently invoked.
+Registers a listener that runs before every registered command.
 
 ```typescript
 onCommand(handler: BotEventHandler<TContext>): this
@@ -378,8 +378,8 @@ static adapter<TConfig extends ZodObject<any>>(config: {
   handle: (params: AdapterHandleParams) => Promise<Omit<BotContext, 'bot' | 'session' | ...> | null>
   sendTyping?: (params: AdapterSendTypingParams) => Promise<void>
   client?: (config, logger?) => AdapterClient
-  sendText?: (params: AdapterSendTextParams) => Promise<void>
-  sendImage?: (params: AdapterSendImageParams) => Promise<void>
+  sendText?: (params: AdapterSendTextParams) => Promise<string | void>
+  sendImage?: (params: AdapterSendImageParams) => Promise<string | void>
   // ... all send methods, editMessage, deleteMessage
 }): (config?: Partial<TypeOf<TConfig>>) => IBotAdapter<TConfig>
 ```
@@ -389,9 +389,9 @@ static adapter<TConfig extends ZodObject<any>>(config: {
 Validates and returns a command definition.
 
 ```typescript
-static command<TContext, TContextAdditions>(
-  command: BotCommand<TContext, TContextAdditions>
-): BotCommand<TContext, TContextAdditions>
+static command<TContext, TArgs = string[]>(
+  command: BotCommand<TContext, TArgs>
+): BotCommand<TContext, TArgs>
 ```
 
 #### `Bot.middleware(middleware): Middleware`
@@ -429,19 +429,20 @@ static create<TAdapters, TMiddlewares, TCommands>(config: {
 ```typescript
 interface BotCommand<TContext = BotContext, TArgs = any> {
   name: string
-  aliases: string[]
+  aliases?: string[]
   description: string
-  help: string
-  /** Declared in the type but not applied by the runtime. */
+  /** Sent to the user when the arguments are invalid. */
+  help?: string
+  /** Validates and types the arguments. */
   args?: ZodType<TArgs>
-  /** Receives raw command params from `message.content.params`. */
-  handle: (ctx: TContext, params: string[]) => Promise<void>
-  /** Declared in the type but not dispatched by the runtime. */
+  /** Receives the validated arguments, or `string[]` without `args`. */
+  handle: (ctx: TContext, params: TArgs) => unknown
+  /** Chosen by the first word after the command. */
   subcommands?: Record<string, Omit<BotCommand<TContext>, 'name' | 'aliases'>>
 }
 ```
 
-The runtime currently calls `handle(ctx, params)` with the message's raw `string[]` parameters. It does not parse `args` or dispatch the declared `subcommands` property. Validate parameters inside the handler and register flat commands with `addCommandGroup()`.
+See [Commands](/docs/bots/commands) for how words are assigned to `args` and how subcommands are chosen.
 
 ---
 
@@ -455,7 +456,7 @@ interface BotContext {
   bot: {
     id: string
     name: string
-    send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<void>
+    send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<string | undefined>
     getAdapter?: (provider: string) => IBotAdapter | undefined
     getAdapters?: () => Record<string, IBotAdapter>
   }
@@ -464,6 +465,7 @@ interface BotContext {
     id: string
     name: string
     isGroup: boolean
+    threadId?: string
   }
 
   message: {
@@ -476,18 +478,20 @@ interface BotContext {
       username: string
     }
     isMentioned: boolean
+    replyTo?: { id: string; authorId?: string; text?: string }
   }
 
   session: BotSessionHelper
 
-  reply(content: BotOutboundContent | string, options?: BotSendOptions): Promise<void>
-  replyWithButtons(text: string, buttons: BotButton[], options?: BotSendOptions): Promise<void>
-  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<void>
-  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<void>
+  reply(content: BotOutboundContent | string, options?: BotSendOptions): Promise<string | undefined>
+  replyWithButtons(text: string, buttons: BotButton[], options?: BotSendOptions): Promise<string | undefined>
+  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
+  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
   editMessage?(messageId: string, content: BotOutboundContent): Promise<void>
   deleteMessage?(messageId: string): Promise<void>
   react?(emoji: string, messageId?: string): Promise<void>
   sendTyping?(): Promise<void>
+  onFinish?(callback: (error?: unknown) => unknown): void
 }
 ```
 
@@ -517,6 +521,7 @@ type BotOutboundContent =
 ```typescript
 interface BotSendOptions {
   replyToMessageId?: string
+  threadId?: string
   disableWebPagePreview?: boolean
   disableNotification?: boolean
   parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2'

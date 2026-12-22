@@ -147,11 +147,13 @@ export interface BotButton {
   /** Button label text */
   label: string
   /** Button action type */
-  action: 'url' | 'callback' | 'phone' | 'location' | 'share'
+  action: 'url' | 'callback' | 'phone' | 'location' | 'share' | 'copy'
   /** Action data (URL, callback data, phone number, etc) */
   data?: string | { url: string } | { phone: string }
   /** Optional emoji */
   emoji?: string
+  /** Color of the button, on platforms that support it (Telegram, Discord) */
+  style?: 'primary' | 'success' | 'danger'
 }
 
 /**
@@ -269,7 +271,7 @@ export type BotInboundContent =
  * All outbound content types (sent by bot)
  */
 export type BotOutboundContent =
-  | BotTextContent
+  | (Omit<BotTextContent, 'raw'> & { raw?: string })
   | BotImageContent
   | BotVideoContent
   | BotAudioContent
@@ -294,6 +296,8 @@ export type BotContent = BotInboundContent | BotOutboundContent
 export interface BotSendOptions {
   /** Reply to a specific message */
   replyToMessageId?: string
+  /** Topic to send to (Telegram forums). Filled automatically when replying. */
+  threadId?: string
   /** Disable link previews */
   disableWebPagePreview?: boolean
   /** Disable notifications */

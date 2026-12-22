@@ -260,15 +260,15 @@ const bot = IgniterBot
 
 // Bulk registration
 .addCommands({
-  start: { name: 'start', /* ... */ },
-  help: { name: 'help', /* ... */ },
-  about: { name: 'about', /* ... */ }
+  start: startCommand,
+  help: helpCommand,
+  about: aboutCommand
 })
 
 // Prefixed command groups
 .addCommandGroup('admin', {
-  ban: { name: 'ban', /* ... */ },   // Registered as 'admin_ban'
-  kick: { name: 'kick', /* ... */ }  // Registered as 'admin_kick'
+  ban: banCommand,   // Registered as 'admin_ban'
+  kick: kickCommand  // Registered as 'admin_kick'
 })
 ```
 
@@ -276,6 +276,7 @@ const bot = IgniterBot
 rest of the message (`/ban 42 being rude` → `{ userId: '42', reason: 'being rude' }`). Numbers and booleans are
 converted. If validation fails, the user receives the command's `help` text and `onError` runs. Commands without
 `args` receive the words as `string[]`. On Discord, each field becomes a named slash command option.
+`help` and `aliases` are optional.
 
 ### Event Handlers
 
@@ -297,6 +298,10 @@ converted. If validation fails, the user receives the command's `help` text and 
   console.log('Command executed')
 })
 ```
+
+**Failures:** an exception in a middleware, listener or command reaches `onError` (or `errorHandler`) as a
+`BotError`, with the original in `error.cause`. Without either of them, `bot.handle()` rejects, so the platform
+sends the message again. Repeated deliveries of a message already handled are ignored (per process).
 
 ### Building
 
@@ -342,8 +347,9 @@ telegram({
 
 **Capabilities:**
 - ✅ Text, images, videos, audio, documents, stickers
-- ✅ Locations, contacts, polls
-- ✅ Interactive buttons and inline keyboards
+- ✅ Locations, named places, contacts, polls and quizzes (`correctOptionId`)
+- ✅ Inline buttons (`url`, `callback`, `copy`, `share`), menus and quick replies
+- ✅ Forum topics: replies stay in the topic of the message
 - ✅ Edit and delete messages
 - ✅ Webhooks and long polling
 - ✅ Slash commands (including `/command@your_bot` in groups)
@@ -487,7 +493,8 @@ discord({
 - ✅ Slash commands (APPLICATION_COMMAND)
 - ✅ Message components (MESSAGE_COMPONENT — button clicks)
 - ✅ Ed25519 signature verification
-- ❌ No stickers, location, contact, polls or reactions in this adapter
+- ✅ Polls and reactions (custom emojis as `name:id`)
+- ❌ No stickers, location or contact in this adapter
 - **Limits:** 2,000 chars (longer texts are split), 20 MB files, 5 buttons per row
 
 `bot.start()` replaces the application's global slash commands with the bot's commands. If the bot has none,
@@ -644,7 +651,8 @@ import { loggingMiddleware, loggingPresets, commandLoggingMiddleware } from '@ig
 
 - Return **without** calling `next()` to stop: no other middleware, listener or command runs.
 - Return an object to add its fields to `ctx`, with or without calling `next()`.
-- Listeners and commands run after the whole chain, so `await next()` does not wait for them.
+- Listeners and commands run after the whole chain, so `await next()` does not wait for them. Use
+  `ctx.onFinish((error) => ...)` to run code after they finish, e.g. to measure time.
 
 ```typescript
 import type { Middleware } from '@igniter-js/bot'
@@ -751,7 +759,13 @@ const answer = await ctx.replyStream(textStream) // any AsyncIterable<string>
 await ctx.replyWithButtons('Choose an option:', [
   { id: '1', label: 'Option A', action: 'callback', data: 'opt_a' },
   { id: '2', label: 'Option B', action: 'callback', data: 'opt_b' },
-  { id: '3', label: 'Website', action: 'url', data: { url: 'https://example.com' } },
+  { id: '3', label: 'Website', action: 'url', data: 'https://example.com' },
+])
+
+// Rows control the layout; `style` colors the button on Telegram and Discord
+await ctx.replyWithButtons('Delete it?', [
+  [{ id: 'yes', label: 'Delete', action: 'callback', style: 'danger' }, { id: 'no', label: 'Keep', action: 'callback' }],
+  [{ id: 'code', label: 'Copy code', action: 'copy', data: 'ABC-123' }],
 ])
 
 // Reply with image
@@ -760,13 +774,14 @@ await ctx.replyWithImage('https://example.com/photo.jpg', 'Check this out!')
 // Reply with document
 await ctx.replyWithDocument(fileObject, 'Important document')
 
-// React to a message with emoji (Telegram, WhatsApp)
+// React to a message with emoji
 await ctx.react('👍')               // reacts to current message
 await ctx.react('❤️', 'msg-456')    // reacts to specific message
 
-// Edit an existing message (if adapter supports it)
-if (ctx.editMessage) {
-  await ctx.editMessage('message_id', { type: 'text', content: 'Updated!' })
+// Every reply returns the ID of the sent message, ready to be edited (if the adapter supports it)
+const id = await ctx.reply('Working on it...')
+if (id && ctx.editMessage) {
+  await ctx.editMessage(id, { type: 'text', content: 'Done!' })
 }
 
 // Delete a message (if adapter supports it)
@@ -781,6 +796,22 @@ if (ctx.sendTyping) {
   await ctx.reply('Here is your answer!')
 }
 ```
+
+**Pressed buttons** arrive as a message with `callback` content on every platform. `content.data` holds the
+button's `data`, or its `id` when it has none:
+
+```typescript
+.onMessage(async (ctx) => {
+  const { content, replyTo } = ctx.message
+  if (content?.type === 'callback' && content.data === 'opt_a') await ctx.reply('You chose A')
+  if (replyTo) console.log('Quoted message:', replyTo.id, replyTo.text)
+})
+```
+
+On Zaileys, a button named after a command runs that command instead.
+
+**Formatting:** write standard Markdown. It is converted to each platform's format, and long texts are split
+without breaking code blocks. Use `{ autoFormat: false }` to send the text untouched.
 
 ### Session Helpers
 
@@ -808,6 +839,7 @@ Adapters declare their capabilities. Check support before using features:
 ```typescript
 .addCommand('sendphoto', {
   name: 'sendphoto',
+  description: 'Send a photo',
   async handle(ctx) {
     const adapter = ctx.bot.getAdapter?.(ctx.provider)
 
@@ -1115,38 +1147,31 @@ const surveyBot = IgniterBot
   .addCommand('survey', {
     name: 'survey',
     description: 'Start a survey',
-    help: 'Use /survey to begin',
     async handle(ctx) {
-      const step = ctx.session.data.step || 0
-      const answers = ctx.session.data.answers || {}
+      await ctx.session.update({ step: 'rating' })
+      await ctx.reply('Q1: How satisfied are you? (1-5)')
+    }
+  })
+  // Answers are regular messages, so they arrive here
+  .onMessage(async (ctx) => {
+    const { content } = ctx.message
+    if (content?.type !== 'text') return
 
-      switch (step) {
-        case 0:
-          await ctx.reply('Q1: How satisfied are you? (1-5)')
-          ctx.session.data.step = 1
-          break
-        case 1: {
-          const rating = parseInt(ctx.message.content?.content || '0')
-          if (rating < 1 || rating > 5) {
-            await ctx.reply('Please enter a number between 1 and 5.')
-            return
-          }
-          answers.rating = rating
-          ctx.session.data.answers = answers
-          ctx.session.data.step = 2
-          await ctx.reply('Q2: What can we improve?')
-          break
-        }
-        case 2: {
-          answers.feedback = ctx.message.content?.content || ''
-          await saveSurveyResponse(ctx.message.author.id, answers)
-          await ctx.reply('Thank you for your feedback! 🎉')
-          await ctx.session.delete()
-          return
-        }
+    if (ctx.session.data.step === 'rating') {
+      const rating = Number(content.content)
+      if (!(rating >= 1 && rating <= 5)) {
+        await ctx.reply('Please enter a number between 1 and 5.')
+        return
       }
-
-      await ctx.session.save()
+      await ctx.session.update({ step: 'feedback', rating })
+      await ctx.reply('Q2: What can we improve?')
+    } else if (ctx.session.data.step === 'feedback') {
+      await saveSurveyResponse(ctx.message.author.id, {
+        rating: ctx.session.data.rating,
+        feedback: content.content,
+      })
+      await ctx.session.delete()
+      await ctx.reply('Thank you for your feedback! 🎉')
     }
   })
   .build()
@@ -1229,7 +1254,7 @@ const notifyBot = IgniterBot
 | `adapter` | `get adapter(): Record<string, Client>` | Access raw platform clients (typed) |
 | `stop()` | `(): Promise<void>` | Run plugin `onStop` hooks and close connections |
 | `handle(provider)` | `(provider: string): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
-| `send(params)` | `(params: BotSendParams): Promise<void>` | Send a message through an adapter |
+| `send(params)` | `(params: BotSendParams): Promise<string \| undefined>` | Send a message and get its ID |
 | `registerAdapter(key, adapter)` | `(key: string, adapter: IBotAdapter): this` | Add adapter at runtime |
 | `registerCommand(name, cmd)` | `(name: string, cmd: BotCommand): this` | Add command at runtime |
 | `use(middleware)` | `(middleware: Middleware): this` | Add middleware at runtime |
@@ -1250,9 +1275,9 @@ const notifyBot = IgniterBot
 
 ```typescript
 interface BotOptions {
-  timeout?: number                          // Request timeout in ms
-  retries?: number                          // Retry attempts for failed operations
-  autoRegisterCommands?: boolean            // Auto-register commands with platforms
+  timeout?: number                          // Timeout of each platform request in ms (default: 60000)
+  retries?: number                          // Retries when rate limited, waiting what the platform asks (default: 2)
+  autoRegisterCommands?: boolean            // Register commands on bot.start() (default: true)
   errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
 }
 ```
@@ -1265,9 +1290,12 @@ interface BotOptions {
 | `PROVIDER_NOT_FOUND` | No adapter registered for provider |
 | `COMMAND_NOT_FOUND` | Command not found in registry |
 | `INVALID_COMMAND_PARAMETERS` | Command args failed Zod validation |
+| `HANDLER_FAILED` | A middleware, listener or command threw; see `error.cause` |
 | `ADAPTER_HANDLE_RETURNED_NULL` | Adapter.handle() returned null |
 | `CONTENT_TYPE_NOT_SUPPORTED` | Platform doesn't support content type |
 | `INVALID_CONTENT` | Content payload is invalid |
+
+Requests rejected by a platform throw `BotApiError`, with `status`, `response` and `retryAfter`.
 
 ---
 

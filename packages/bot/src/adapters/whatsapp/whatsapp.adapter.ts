@@ -10,6 +10,7 @@ import {
   type WhatsAppWebhookValue,
 } from './whatsapp.schemas'
 import { createWhatsAppClient } from './whatsapp.client'
+import { formatWhatsAppText } from './whatsapp.format'
 
 /**
  * Resolves outbound media to what the Cloud API accepts: public URLs are sent as links,
@@ -31,6 +32,12 @@ async function resolveMedia(
   form.append('file', file, (file as File).name || 'file')
   const { id } = await client.post<{ id: string }>('/media', form)
   return { id }
+}
+
+/** Sends a message and returns its ID. */
+async function postMessage(client: AdapterClient<any>, body: Record<string, any>): Promise<string | undefined> {
+  const sent = await client.post<{ messages?: { id?: string }[] }>('/messages', body)
+  return sent?.messages?.[0]?.id
 }
 
 /**
@@ -96,8 +103,8 @@ export const whatsapp = Bot.adapter({
   /**
    * Returns a pre-configured HTTP client for the WhatsApp Cloud API.
    */
-  client: (config, logger) => {
-    return createWhatsAppClient(config.phone, config.token, logger)
+  client: (config, logger, http) => {
+    return createWhatsAppClient(config.phone, config.token, logger, http)
   },
 
   /**
@@ -118,15 +125,16 @@ export const whatsapp = Bot.adapter({
       recipient_type: 'individual',
       ...buildRecipient(channel),
       type: 'text',
-      text: { body: text },
+      text: { body: formatWhatsAppText(text, options) },
     }
 
     if (options?.replyToMessageId) {
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] text message sent', { channel })
+    return id
   },
 
   // Send image
@@ -144,7 +152,7 @@ export const whatsapp = Bot.adapter({
       type: 'image',
       image: {
         ...media,
-        ...(caption && { caption }),
+        ...(caption && { caption: formatWhatsAppText(caption, options) }),
       },
     }
 
@@ -152,8 +160,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] image sent', { channel })
+    return id
   },
 
   // Send video
@@ -171,7 +180,7 @@ export const whatsapp = Bot.adapter({
       type: 'video',
       video: {
         ...media,
-        ...(caption && { caption }),
+        ...(caption && { caption: formatWhatsAppText(caption, options) }),
       },
     }
 
@@ -179,8 +188,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] video sent', { channel })
+    return id
   },
 
   // Send audio
@@ -205,8 +215,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] audio sent', { channel })
+    return id
   },
 
   // Send document
@@ -225,7 +236,7 @@ export const whatsapp = Bot.adapter({
       document: {
         ...media,
         ...(filename && { filename }),
-        ...(caption && { caption }),
+        ...(caption && { caption: formatWhatsAppText(caption, options) }),
       },
     }
 
@@ -233,8 +244,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] document sent', { channel })
+    return id
   },
 
   // Send sticker
@@ -259,8 +271,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] sticker sent', { channel })
+    return id
   },
 
   // Send location
@@ -286,8 +299,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] location sent', { channel })
+    return id
   },
 
   // Send contact
@@ -319,18 +333,18 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] contact sent', { channel })
+    return id
   },
 
   // Send interactive message (with buttons/keyboard)
-  sendInteractive: async ({ client, channel, text, buttons, inlineKeyboard, options, logger }) => {
+  sendInteractive: async ({ client, channel, options, logger, ...input }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'WhatsApp client not provided')
     }
 
-    const all = inlineKeyboard?.length ? inlineKeyboard.flat() : buttons ?? []
-    const payload = buildInteractive(text, all)
+    const payload = buildInteractive({ ...input, text: formatWhatsAppText(input.text, options) })
     const baseBody: any = {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
@@ -344,8 +358,9 @@ export const whatsapp = Bot.adapter({
       baseBody.context = { message_id: options.replyToMessageId }
     }
 
-    await client.post('/messages', baseBody)
+    const id = await postMessage(client, baseBody)
     logger?.debug?.('[whatsapp] interactive message sent', { channel })
+    return id
   },
 
   // Send voice message (OGG/Opus files are shown as voice notes by WhatsApp)
@@ -355,7 +370,7 @@ export const whatsapp = Bot.adapter({
     }
     if (caption) logger?.warn?.('[whatsapp] voice messages do not support captions')
 
-    await client.post('/messages', {
+    const id = await postMessage(client, {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
       ...buildRecipient(channel),
@@ -364,6 +379,7 @@ export const whatsapp = Bot.adapter({
       ...(options?.replyToMessageId && { context: { message_id: options.replyToMessageId } }),
     })
     logger?.debug?.('[whatsapp] voice message sent', { channel })
+    return id
   },
 
   // React to a message with an emoji (an empty string removes the reaction)
@@ -445,7 +461,7 @@ export const whatsapp = Bot.adapter({
     const updateDataResult = await tryCatch<any>(() => JSON.parse(rawBody))
     if (isTryCatchError(updateDataResult)) {
       logger?.warn?.('[whatsapp] failed to parse JSON body', { error: updateDataResult.error })
-      throw updateDataResult.error
+      return new Response('Bad Request', { status: 400 })
     }
 
     const entries: { changes?: Partial<WhatsAppWebhook>[] }[] = updateDataResult.data?.entry ?? []
@@ -510,7 +526,7 @@ async function parseMessage(params: {
     // Use adapter handle or fallback to bot handle
     const handle = params.config.handle || params.botHandle || ''
     const cleanHandle = handle.replace('@', '')
-    isMentioned = messageText.toLowerCase().includes(cleanHandle.toLowerCase())
+    isMentioned = cleanHandle !== '' && messageText.toLowerCase().includes(cleanHandle.toLowerCase())
   } else {
     isMentioned = true
   }
@@ -557,6 +573,7 @@ async function parseMessage(params: {
   })
 
   return {
+    deliveryId: message.id,
     event: 'message' as const,
     provider: 'whatsapp',
     channel: {
@@ -574,6 +591,7 @@ async function parseMessage(params: {
         username: contact?.profile?.username || authorId,
       },
       isMentioned,
+      replyTo: message.context?.id ? { id: message.context.id, authorId: message.context.from } : undefined,
     },
   }
 }

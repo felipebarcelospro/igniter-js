@@ -67,7 +67,7 @@ export const supportCommands = {
     name: 'ticket',
     aliases: ['report', 'issue'],
     description: 'Create a support ticket',
-    help: 'Use /ticket &lt;description&gt; to report an issue',
+    help: 'Use /ticket <description> to report an issue',
     async handle(ctx, params) {
       const description = params.join(' ').trim();
       if (!description) {
@@ -154,7 +154,7 @@ export const shopCommands = {
     name: 'search',
     aliases: ['find', 'browse'],
     description: 'Search products',
-    help: 'Use /search &lt;query&gt; to find products',
+    help: 'Use /search <query> to find products',
     async handle(ctx, params) {
       const parsed = z.string().min(2).safeParse(params.join(' '));
       if (!parsed.success) {
@@ -246,7 +246,7 @@ export const shopCommands = {
     name: 'track',
     aliases: ['track-order'],
     description: 'Track an order',
-    help: 'Use /track &lt;order_id&gt; to check status',
+    help: 'Use /track <order_id> to check status',
     async handle(ctx, params) {
       const orderId = z.string().min(1).safeParse(params[0]);
       if (!orderId.success) {
@@ -315,7 +315,7 @@ const bot = IgniterBot.create()
       name: 'ban',
       aliases: [],
       description: 'Ban a user',
-      help: 'Use /mod_ban &lt;user_id&gt; [reason]',
+      help: 'Use /mod_ban <user_id> [reason]',
       async handle(ctx, params) {
         const [userId, ...reasonParts] = params;
         const reason = reasonParts.join(' ');
@@ -328,7 +328,7 @@ const bot = IgniterBot.create()
       name: 'kick',
       aliases: [],
       description: 'Kick a user',
-      help: 'Use /mod_kick &lt;user_id&gt;',
+      help: 'Use /mod_kick <user_id>',
       async handle(ctx, params) {
         const [userId] = params;
         if (!userId) { await ctx.reply('Use /mod_kick <user_id>.'); return; }
@@ -340,7 +340,7 @@ const bot = IgniterBot.create()
       name: 'warn',
       aliases: [],
       description: 'Warn a user',
-      help: 'Use /mod_warn &lt;user_id&gt; &lt;reason&gt;',
+      help: 'Use /mod_warn <user_id> <reason>',
       async handle(ctx, params) {
         const [userId, ...reasonParts] = params;
         const reason = reasonParts.join(' ');
@@ -353,7 +353,7 @@ const bot = IgniterBot.create()
       name: 'clear',
       aliases: ['purge'],
       description: 'Clear messages',
-      help: 'Use /mod_clear &lt;count&gt;',
+      help: 'Use /mod_clear <count>',
       async handle(ctx, params) {
         const count = z.coerce.number().int().positive().safeParse(params[0]);
         if (!count.success) { await ctx.reply('Use /mod_clear <count>.'); return; }

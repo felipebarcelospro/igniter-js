@@ -38,6 +38,9 @@ import type {
 import { memoryStore } from './stores/memory'
 import { resolveCommandInput } from './utils/command-input'
 import { splitText } from './utils/message-text'
+import { BotApiError, type BotHttpOptions } from './utils/http-client'
+import type { BotOptions } from './types/builder'
+import type { BotButton } from './types/content'
 
 // Regex patterns for rich content auto-detection (platform-agnostic)
 const RICH_HEADING = /^#{1,6}\s/m
@@ -65,6 +68,9 @@ function isRichContent(text: string): boolean {
 /** Minimum time between streaming previews, to stay clear of platform rate limits. */
 const DRAFT_INTERVAL_MS = 1_000
 
+/** Webhook deliveries remembered to detect repeated ones. */
+const MAX_DELIVERIES = 1_000
+
 /**
  * Error code constants – centralized for consistency & future i18n / mapping.
  */
@@ -73,6 +79,7 @@ export const BotErrorCodes = {
   PROVIDER_NOT_FOUND: 'PROVIDER_NOT_FOUND',
   COMMAND_NOT_FOUND: 'COMMAND_NOT_FOUND',
   INVALID_COMMAND_PARAMETERS: 'INVALID_COMMAND_PARAMETERS',
+  HANDLER_FAILED: 'HANDLER_FAILED',
   ADAPTER_HANDLE_RETURNED_NULL: 'ADAPTER_HANDLE_RETURNED_NULL',
   CONTENT_TYPE_NOT_SUPPORTED: 'CONTENT_TYPE_NOT_SUPPORTED',
   INVALID_CONTENT: 'INVALID_CONTENT',
@@ -87,9 +94,11 @@ export class BotError extends Error {
     public code: BotErrorCode,
     message?: string,
     public meta?: Record<string, unknown>,
+    cause?: unknown,
   ) {
     super(message || code)
     this.name = 'BotError'
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause
   }
 }
 
@@ -137,6 +146,10 @@ export class Bot<
   private logger?: BotLogger
   /** Session store for managing conversational state */
   private sessionStore?: BotSessionStore
+  /** Behavior options */
+  private options: BotOptions
+  /** Recently handled webhook deliveries, to ignore the ones platforms send again */
+  private deliveries = new Set<string>()
   /** Event listeners */
   private listeners: Partial<Record<BotEvent, ((ctx: BotContext) => Promise<void>)[]>> = {}
 
@@ -164,6 +177,7 @@ export class Bot<
     on?: Partial<Record<BotEvent, (ctx: BotContext) => Promise<void>>>
     logger?: BotLogger
     sessionStore?: BotSessionStore
+    options?: BotOptions
   }) {
     this.id = config.id
     this.name = config.name
@@ -173,6 +187,9 @@ export class Bot<
     this.commands = (config.commands || {}) as TCommands
     this.logger = config.logger
     this.sessionStore = config.sessionStore || memoryStore()
+
+    this.options = config.options ?? {}
+    for (const adapter of Object.values(this.adapters)) this.applyHttpOptions(adapter)
 
     // Register listeners
     if (config.on) {
@@ -184,6 +201,19 @@ export class Bot<
 
     // Build command index
     this.rebuildCommandIndex()
+  }
+
+  /** Forwards timeout and retry options to the client of an adapter. */
+  private applyHttpOptions(adapter: IBotAdapter<any, any>) {
+    const { timeout, retries } = this.options
+    if (adapter._http) Object.assign(adapter._http, { timeout, retries })
+  }
+
+  /** Errors are never silent: without a logger they go to the console. */
+  private logError(message: string, error: unknown) {
+    const scope = `Bot:${this.name}#${this.id}`
+    if (this.logger) this.logger.error?.(message, scope, error)
+    else console.error(message, scope, error)
   }
 
   /**
@@ -233,6 +263,7 @@ export class Bot<
   registerAdapter<K extends string, A extends IBotAdapter<any>>(key: K, adapter: A): this {
     // @ts-expect-error generic expansion
     this.adapters[key] = adapter
+    this.applyHttpOptions(adapter)
     this.logger?.debug?.(`Adapter registered '${key}'`, `Bot:${this.name}#${this.id}`)
     return this
   }
@@ -276,23 +307,23 @@ export class Bot<
     init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
     handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'>[] | Response | null>
     sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
-    client?: (config: TypeOf<TConfig>, logger?: BotLogger) => AdapterClient<TypeOf<TConfig>>
+    client?: (config: TypeOf<TConfig>, logger?: BotLogger, http?: BotHttpOptions) => AdapterClient<TypeOf<TConfig>>
     // Send methods (based on capabilities)
-    sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
+    sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<string | void>
     sendDraft?: (params: AdapterSendDraftParams<TypeOf<TConfig>>) => Promise<void>
     stop?: (params: AdapterStopParams<TypeOf<TConfig>>) => Promise<void>
     acknowledgeStatus?: number
-    sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
-    sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
-    sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
-    sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<void>
-    sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<void>
-    sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<void>
-    sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<void>
-    sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<void>
-    sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<void>
-    sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<void>
-    sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<void>
+    sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<string | void>
+    sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<string | void>
     editMessage?: (params: AdapterEditMessageParams<TypeOf<TConfig>>) => Promise<void>
     deleteMessage?: (params: AdapterDeleteMessageParams<TypeOf<TConfig>>) => Promise<void>
     reactMessage?: (params: AdapterReactParams<TypeOf<TConfig>>) => Promise<void>
@@ -301,13 +332,16 @@ export class Bot<
       // Merge with ENV vars - parse empty config first to get defaults
       const parsedConfig = adapter.parameters.parse(config || {}) as TypeOf<TConfig>
 
+      // Shared by reference: the bot fills it when the adapter is added
+      const http: BotHttpOptions = {}
+
       // Helper to wrap methods with config injection
       const wrapMethod = <T extends (...args: any[]) => any>(
         method?: T
       ): T | undefined => {
         if (!method) return undefined
         return ((params: any) => {
-          return method({ ...params, config: parsedConfig, logger: params.logger, client: adapter.client ? adapter.client(parsedConfig, params.logger) : undefined })
+          return method({ ...params, config: parsedConfig, logger: params.logger, client: adapter.client ? adapter.client(parsedConfig, params.logger, http) : undefined })
         }) as T
       }
 
@@ -317,21 +351,23 @@ export class Bot<
         parameters: adapter.parameters,
         capabilities: adapter.capabilities,
         _config: parsedConfig,
+        _http: http,
 
         // Raw platform client — set by the adapter during init().
         // - Zaileys: the zaileys Client instance (groups, newsletters, etc.)
         // - Telegram/Discord/WhatsApp: the AdapterClient (HTTP client)
         // @ts-expect-error - Expected Error
-        rawClient: adapter.client ? adapter.client(parsedConfig, undefined) : null,
+        rawClient: adapter.client ? adapter.client(parsedConfig, undefined, http) : null,
 
 
         verify: adapter.verify ? wrapMethod(adapter.verify) : undefined,
 
-        async init(options?: { commands: BotCommand[]; logger?: BotLogger; botHandle?: string; processContext?: (ctx: any) => Promise<void> }) {
+        async init(options?: { commands: BotCommand[]; registerCommands?: boolean; logger?: BotLogger; botHandle?: string; processContext?: (ctx: any) => Promise<void> }) {
           await adapter.init({
-            client: adapter.client ? adapter.client(parsedConfig, options?.logger) : undefined,
+            client: adapter.client ? adapter.client(parsedConfig, options?.logger, http) : undefined,
             config: parsedConfig,
             commands: options?.commands || [],
+            registerCommands: options?.registerCommands,
             logger: options?.logger,
             botHandle: options?.botHandle,
             processContext: options?.processContext,
@@ -346,7 +382,7 @@ export class Bot<
             config: parsedConfig,
             logger: params.logger,
             botHandle: params.botHandle,
-            client: adapter.client ? adapter.client(parsedConfig, params.logger) : undefined,
+            client: adapter.client ? adapter.client(parsedConfig, params.logger, http) : undefined,
           }) as any
         },
 
@@ -375,7 +411,7 @@ export class Bot<
         reactMessage: adapter.reactMessage ? wrapMethod(adapter.reactMessage) : undefined,
 
         // Client
-        client: adapter.client ? adapter.client(parsedConfig, undefined) : undefined,
+        client: adapter.client ? adapter.client(parsedConfig, undefined, http) : undefined,
       }
       return adapterInstance
     }
@@ -407,7 +443,9 @@ export class Bot<
    * })
    * ```
    */
-  static command<TContext extends BotContext, TContextAdditions>(command: BotCommand<TContext, TContextAdditions>): BotCommand<TContext, TContextAdditions> {
+  static command<TContext extends BotContext = BotContext, TArgs = string[]>(
+    command: BotCommand<TContext, TArgs>,
+  ): BotCommand<TContext, TArgs> {
     // Validate required fields
     if (!command.name || typeof command.name !== 'string') {
       throw new Error('Command must have a valid name (string)')
@@ -418,8 +456,8 @@ export class Bot<
     if (!command.description || typeof command.description !== 'string') {
       throw new Error('Command must have a valid description (string)')
     }
-    if (!command.help || typeof command.help !== 'string') {
-      throw new Error('Command must have valid help text (string)')
+    if (command.help !== undefined && typeof command.help !== 'string') {
+      throw new Error('Command help must be a string')
     }
     if (typeof command.handle !== 'function') {
       throw new Error('Command must have a handle function')
@@ -500,6 +538,7 @@ export class Bot<
     on?: Partial<Record<BotEvent, (ctx: BotContext) => Promise<void>>>
     logger?: BotLogger
     sessionStore?: BotSessionStore
+    options?: BotOptions
   }): Bot<TAdapters, TMiddlewares, TCommands> {
     return new Bot(config)
   }
@@ -546,8 +585,17 @@ export class Bot<
   /**
    * Sends a message (provider abstraction).
    * Routes to specific adapter methods based on content type.
+   *
+   * @returns ID of the sent message (the last one, if a long text was split)
    */
-  async send(params: Omit<BotSendParams<any>, 'config'> & { options?: BotSendOptions }): Promise<void> {
+  async send(params: Omit<BotSendParams<any>, 'config'> & { options?: BotSendOptions }): Promise<string | undefined> {
+    return this.deliver(params)
+  }
+
+  private async deliver(
+    params: Omit<BotSendParams<any>, 'config'> & { options?: BotSendOptions },
+    skipRich = false,
+  ): Promise<string | undefined> {
     const adapter = this.adapters[params.provider]
     if (!adapter) {
       const err = new BotError(BotErrorCodes.PROVIDER_NOT_FOUND, `Provider ${params.provider} not found`, {
@@ -557,6 +605,7 @@ export class Bot<
       throw err
     }
 
+    let sentId: string | void = undefined
     const config = (adapter as any)._config || {}
     const logger = this.logger
     const commonParams = {
@@ -573,20 +622,31 @@ export class Bot<
     if (
       content.type === 'text' &&
       adapter.sendRichMessage &&
+      !skipRich &&
       (params.options?.parseMode === 'Rich' ||
-        (!params.options?.parseMode && isRichContent(content.content)))
+        (!params.options?.parseMode &&
+          params.options?.autoFormat !== false &&
+          isRichContent(content.content)))
     ) {
-      await adapter.sendRichMessage({
-        ...commonParams,
-        markdown: content.content,
-        isRtl: params.options?.isRtl,
-        skipEntityDetection: params.options?.skipEntityDetection,
-      })
+      try {
+        sentId = await adapter.sendRichMessage({
+          ...commonParams,
+          markdown: content.content,
+          isRtl: params.options?.isRtl,
+          skipEntityDetection: params.options?.skipEntityDetection,
+        })
+      } catch (error) {
+        // The user did not ask for a rich message: if the platform rejects it, send regular text
+        const isRejected = error instanceof BotApiError && error.status === 400
+        if (!isRejected || params.options?.parseMode) throw error
+        this.logger?.warn?.('Rich message rejected, sending as text', `Bot:${this.name}#${this.id}`, error)
+        return this.deliver(params, true)
+      }
       this.logger?.debug?.(
         `Message sent {provider=${params.provider}, channel=${params.channel}, type=rich (auto-detected)}`,
         `Bot:${this.name}#${this.id}`,
       )
-      return
+      return sentId || undefined
     }
 
     // Route to specific method based on content type
@@ -605,7 +665,7 @@ export class Bot<
           : splitText(content.content, adapter.capabilities?.limits?.maxMessageLength)
         for (const [index, text] of chunks.entries()) {
           const options = index === 0 ? params.options : { ...params.options, replyToMessageId: undefined }
-          await adapter.sendText({ ...commonParams, options, text })
+          sentId = await adapter.sendText({ ...commonParams, options, text })
         }
         break
       }
@@ -618,7 +678,7 @@ export class Bot<
             { provider: params.provider, contentType: 'image' }
           )
         }
-        await adapter.sendImage({
+        sentId = await adapter.sendImage({
           ...commonParams,
           image: content.file || content.content,
           caption: content.caption,
@@ -634,7 +694,7 @@ export class Bot<
             { provider: params.provider, contentType: 'video' }
           )
         }
-        await adapter.sendVideo({
+        sentId = await adapter.sendVideo({
           ...commonParams,
           video: content.file || content.content,
           caption: content.caption,
@@ -650,7 +710,7 @@ export class Bot<
             { provider: params.provider, contentType: 'audio' }
           )
         }
-        await adapter.sendAudio({
+        sentId = await adapter.sendAudio({
           ...commonParams,
           audio: content.file || content.content,
         })
@@ -665,7 +725,7 @@ export class Bot<
             { provider: params.provider, contentType: 'voice' }
           )
         }
-        await adapter.sendVoice({
+        sentId = await adapter.sendVoice({
           ...commonParams,
           voice: content.file || content.content,
           caption: content.caption,
@@ -688,7 +748,7 @@ export class Bot<
             { contentType: 'document' }
           )
         }
-        await adapter.sendDocument({
+        sentId = await adapter.sendDocument({
           ...commonParams,
           file: content.file,
           filename: content.filename,
@@ -705,7 +765,7 @@ export class Bot<
             { provider: params.provider, contentType: 'sticker' }
           )
         }
-        await adapter.sendSticker({
+        sentId = await adapter.sendSticker({
           ...commonParams,
           sticker: content.file || content.content,
         })
@@ -720,7 +780,7 @@ export class Bot<
             { provider: params.provider, contentType: 'location' }
           )
         }
-        await adapter.sendLocation({
+        sentId = await adapter.sendLocation({
           ...commonParams,
           latitude: content.latitude,
           longitude: content.longitude,
@@ -738,7 +798,7 @@ export class Bot<
             { provider: params.provider, contentType: 'contact' }
           )
         }
-        await adapter.sendContact({
+        sentId = await adapter.sendContact({
           ...commonParams,
           phoneNumber: content.phoneNumber,
           firstName: content.firstName,
@@ -756,7 +816,7 @@ export class Bot<
             { provider: params.provider, contentType: 'poll' }
           )
         }
-        await adapter.sendPoll({
+        sentId = await adapter.sendPoll({
           ...commonParams,
           question: content.question,
           options: content.options,
@@ -776,11 +836,14 @@ export class Bot<
             { provider: params.provider, contentType: 'interactive' }
           )
         }
-        await adapter.sendInteractive({
+        sentId = await adapter.sendInteractive({
           ...commonParams,
           text: content.text,
           buttons: content.buttons,
           inlineKeyboard: content.inlineKeyboard,
+          menu: content.menu,
+          quickReplies: content.quickReplies,
+          footer: content.footer,
         })
         break
       }
@@ -793,12 +856,11 @@ export class Bot<
           replyToMessageId: content.messageId,
         }
         // Recursively call send with nested content
-        await this.send({
+        return this.send({
           ...params,
           content: nestedContent,
           options: mergedOptions,
         })
-        return
       }
 
       case 'rich': {
@@ -809,7 +871,7 @@ export class Bot<
             { provider: params.provider, contentType: 'rich' }
           )
         }
-        await adapter.sendRichMessage({
+        sentId = await adapter.sendRichMessage({
           ...commonParams,
           markdown: content.markdown,
           html: content.html,
@@ -833,6 +895,7 @@ export class Bot<
       `Message sent {provider=${params.provider}, channel=${params.channel}, type=${content.type}}`,
       `Bot:${this.name}#${this.id}`,
     )
+    return sentId || undefined
   }
 
   /**
@@ -950,34 +1013,34 @@ export class Bot<
         })
       } else {
         await this.emit('command', currentCtx)
+
+        let input: Awaited<ReturnType<typeof resolveCommandInput>>
         try {
-          const input = await resolveCommandInput(entry.command, currentCtx.message.content)
-          await input.handle(currentCtx, input.params)
-          this.logger?.debug?.(
-            `Command executed '${entry.name}' (alias used: ${cmdToken !== entry.name ? cmdToken : 'no'})`,
-            `Bot:${this.name}#${this.id}`,
-          )
+          input = await resolveCommandInput(entry.command, currentCtx.message.content)
         } catch (err: any) {
           this.logger?.warn?.(
-            `Command error '${entry.name}': ${err?.message || err}`,
+            `Invalid arguments for '${entry.name}': ${err?.message || err}`,
             `Bot:${this.name}#${this.id}`,
           )
-          if (entry.command.help) {
-            await this.send({
-              provider: currentCtx.provider,
-              channel: currentCtx.channel.id,
-              content: { type: 'text', content: entry.command.help, raw: entry.command.help },
-            })
-          }
+          if (entry.command.help) await currentCtx.reply(entry.command.help)
           await this.emit('error', {
             ...currentCtx,
             // @ts-expect-error augment
             error: new BotError(
               BotErrorCodes.INVALID_COMMAND_PARAMETERS,
               err?.message || 'Invalid command parameters',
+              { command: entry.name },
+              err,
             ),
           })
+          return
         }
+
+        await input.handle(currentCtx, input.params)
+        this.logger?.debug?.(
+          `Command executed '${entry.name}' (alias used: ${cmdToken !== entry.name ? cmdToken : 'no'})`,
+          `Bot:${this.name}#${this.id}`,
+        )
       }
     }
 
@@ -993,11 +1056,11 @@ export class Bot<
    */
   private async createContextHelpers(
     rawCtx: Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'replyRich'>,
-    provider: string
+    provider: string,
+    finishCallbacks: Array<(error?: unknown) => unknown> = [],
   ): Promise<BotContext> {
     const userId = rawCtx.message.author.id
     const channelId = rawCtx.channel.id
-    const botAdapters = this.adapters // capture for use in ctx helpers
 
     // Loaded before the pipeline runs so handlers always see the stored data
     const sessionStore = this.sessionStore!
@@ -1030,6 +1093,15 @@ export class Bot<
       },
     }
 
+    // Replies stay in the chat, and topic, where the message came from
+    const { threadId } = rawCtx.channel
+    const inThread = (options?: BotSendOptions): BotSendOptions | undefined =>
+      threadId ? { threadId, ...options } : options
+    const sendHere = (content: BotOutboundContent, options?: BotSendOptions) =>
+      this.send({ provider, channel: channelId, content, options: inThread(options) })
+    const toMedia = (media: string | File) =>
+      typeof media === 'string' ? { content: media } : { content: '', file: media }
+
     // Create full context with helpers
     const ctx: BotContext = {
       ...rawCtx,
@@ -1042,31 +1114,11 @@ export class Bot<
         getAdapters: () => this.adapters as Record<string, IBotAdapter<any>>,
       },
       session,
-      async reply(content: BotOutboundContent | string, options?: BotSendOptions) {
-        let contentObj: BotOutboundContent = typeof content === 'string'
-          ? { type: 'text', content, raw: content }
-          : content
-
-        // Auto-detect rich content: if the text has rich markers and the
-        // adapter supports Rich Messages, route to sendRichMessage instead.
-        if (
-          contentObj.type === 'text' &&
-          (options?.parseMode === 'Rich' ||
-            (!options?.parseMode && isRichContent(contentObj.content)))
-        ) {
-          const adapter = botAdapters[provider as keyof TAdapters] as any
-          if (adapter?.sendRichMessage) {
-            contentObj = { type: 'rich', markdown: contentObj.content }
-          }
-        }
-
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content: contentObj,
-          options,
-        })
+      onFinish(callback) {
+        finishCallbacks.push(callback)
       },
+      reply: (content, options) =>
+        sendHere(typeof content === 'string' ? { type: 'text', content, raw: content } : content, options),
       replyStream: async (chunks: AsyncIterable<string>, options?: BotSendOptions) => {
         const target = this.adapters[provider as keyof TAdapters]
         const draftId = Math.floor(Math.random() * 2_147_483_646) + 1
@@ -1085,7 +1137,7 @@ export class Bot<
               channel: channelId,
               draftId,
               text,
-              options,
+              options: inThread(options),
               config: (target as any)._config,
               logger: this.logger,
             })
@@ -1099,67 +1151,20 @@ export class Bot<
         if (text.trim()) await ctx.reply(text, options)
         return text
       },
-      async replyRich(markdown: string, options?: BotSendOptions) {
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content: { type: 'rich', markdown },
+      replyRich: (markdown, options) => sendHere({ type: 'rich', markdown }, options),
+      replyWithButtons: (text, buttons, options) => {
+        const isRows = (value: BotButton[] | BotButton[][]): value is BotButton[][] => Array.isArray(value[0])
+        return sendHere(
+          { type: 'interactive', text, ...(isRows(buttons) ? { inlineKeyboard: buttons } : { buttons }) },
           options,
-        })
+        )
       },
-      async replyWithButtons(text: string, buttons: any[], options?: BotSendOptions) {
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content: {
-            type: 'interactive',
-            text,
-            buttons,
-          },
-          options,
-        })
-      },
-      async replyWithImage(image: string | File, caption?: string, options?: BotSendOptions) {
-        const content: BotOutboundContent = {
-          type: 'image',
-          content: typeof image === 'string' ? image : '',
-          file: typeof image === 'object' ? image : undefined,
-          caption,
-        }
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content,
-          options,
-        })
-      },
-      async replyWithVoice(voice: string | File, caption?: string, options?: BotSendOptions) {
-        const content: BotOutboundContent = {
-          type: 'voice',
-          content: typeof voice === 'string' ? voice : '',
-          file: typeof voice === 'object' ? voice : undefined,
-          caption,
-        }
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content,
-          options,
-        })
-      },
-      async replyWithDocument(file: File, caption?: string, options?: BotSendOptions) {
-        await ctx.bot.send({
-          provider,
-          channel: channelId,
-          content: {
-            type: 'document',
-            content: '',
-            file,
-            caption,
-          },
-          options,
-        })
-      },
+      replyWithImage: (image, caption, options) =>
+        sendHere({ type: 'image', ...toMedia(image), caption }, options),
+      replyWithVoice: (voice, caption, options) =>
+        sendHere({ type: 'voice', ...toMedia(voice), caption }, options),
+      replyWithDocument: (file, caption, options) =>
+        sendHere({ type: 'document', content: '', file, caption }, options),
     }
 
     // Add optional adapter-specific methods if adapter supports them
@@ -1214,6 +1219,7 @@ export class Bot<
           await adapter.sendTyping!({
             channel: channelId,
             messageId: rawCtx.message.id,
+            threadId,
             config: (adapter as any)._config,
             logger: this.logger,
           })
@@ -1222,6 +1228,64 @@ export class Bot<
     }
 
     return ctx
+  }
+
+  /**
+   * Processes one inbound message: ignores repeated deliveries, runs the pipeline
+   * and reports failures to `onError`. Without error listeners the failure is thrown,
+   * so the platform knows it must deliver the message again.
+   */
+  private async dispatch(raw: any, provider: string): Promise<void> {
+    const { deliveryId, ...rawCtx } = raw
+    const delivery = deliveryId ? `${provider}:${deliveryId}` : undefined
+    if (delivery) {
+      if (this.deliveries.has(delivery)) {
+        this.logger?.debug?.(`Ignoring repeated delivery ${delivery}`, `Bot:${this.name}#${this.id}`)
+        return
+      }
+      this.deliveries.add(delivery)
+      if (this.deliveries.size > MAX_DELIVERIES) {
+        this.deliveries.delete(this.deliveries.values().next().value!)
+      }
+    }
+
+    const finishCallbacks: Array<(error?: unknown) => unknown> = []
+    let failure: unknown
+    try {
+      const ctx = await this.createContextHelpers(rawCtx, provider, finishCallbacks)
+      try {
+        await this.process(ctx)
+      } catch (error) {
+        failure = error ?? new Error('Unknown error')
+        this.logError('Failed to process message', error)
+        if (!this.listeners.error?.length) throw error
+
+        await this.emit('error', {
+          ...ctx,
+          // @ts-expect-error augment error
+          error:
+            error instanceof BotError
+              ? error
+              : new BotError(
+                  BotErrorCodes.HANDLER_FAILED,
+                  error instanceof Error ? error.message : String(error),
+                  undefined,
+                  error,
+                ),
+        })
+      }
+    } catch (error) {
+      if (delivery) this.deliveries.delete(delivery)
+      throw error
+    } finally {
+      for (const callback of finishCallbacks) {
+        try {
+          await callback(failure)
+        } catch (error) {
+          this.logError('onFinish callback failed', error)
+        }
+      }
+    }
   }
 
   /**
@@ -1268,7 +1332,7 @@ export class Bot<
         const errors: unknown[] = [];
         for (const raw of Array.isArray(rawContext) ? rawContext : [rawContext]) {
           try {
-            await this.process(await this.createContextHelpers(raw, String(adapter)));
+            await this.dispatch(raw, String(adapter));
           } catch (error) {
             errors.push(error);
           }
@@ -1303,13 +1367,13 @@ export class Bot<
       )
       await (adapter as any).init({
         commands: commandArray,
+        registerCommands: this.options.autoRegisterCommands ?? true,
         logger: this.logger,
         botHandle: this.botHandle,
         // Connection-based adapters (e.g. zaileys) use this callback to push
         // inbound messages into the bot pipeline without going through HTTP webhooks.
         processContext: async (rawCtx: any) => {
-          const ctx = await this.createContextHelpers(rawCtx, adapterKey)
-          await this.process(ctx)
+          await this.dispatch(rawCtx, adapterKey)
         },
       })
       this.logger?.debug?.(

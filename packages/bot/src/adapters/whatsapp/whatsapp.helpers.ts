@@ -27,6 +27,7 @@ import type {
   BotTextContent,
 } from '../../types/bot.types'
 import type { BotButton, BotCallbackContent, BotContactContent, BotLocationContent, BotStickerContent, BotVideoContent } from '../../types/content'
+import { getButtonValue, getCallbackData, joinLines, toButtonRows, type InteractiveInput } from '../../utils/interactive'
 import { parseMessageText } from '../../utils/message-text'
 import { WHATSAPP_GRAPH_API_URL } from './whatsapp.constants'
 
@@ -206,73 +207,88 @@ export async function verifyWhatsAppSignature(
   return subtle.verify('HMAC', key, signature, encoder.encode(body))
 }
 
-const buttonUrl = (button: BotButton) =>
-  typeof button.data === 'string' ? button.data : (button.data as { url?: string } | undefined)?.url
-
-const replyId = (button: BotButton, index: number) =>
-  (button.action === 'callback' && typeof button.data === 'string' && button.data) || button.id || `btn_${index}`
-
 /**
- * Builds the `interactive` payload that fits the given buttons:
+ * Builds the `interactive` payload that fits the given options:
  *  - a single link: call-to-action button
  *  - up to 3 options: reply buttons
- *  - 4 to 10 options: list menu
+ *  - a menu, or 4 to 10 options: list
  *
- * WhatsApp cannot mix links with reply options, so in that case links go in the text.
+ * WhatsApp cannot mix links with replies nor copy text, so in those cases the
+ * values are written in the message.
  *
  * @returns The interactive payload, or plain text when there are no options.
  */
 export function buildInteractive(
-  text: string,
-  buttons: BotButton[],
+  input: InteractiveInput,
 ): { interactive: Record<string, unknown> } | { text: string } {
-  const links = buttons.filter((button) => button.action === 'url')
-  const options = buttons.filter((button) => button.action !== 'url')
+  const isInText = (button: BotButton) => button.action === 'url' || button.action === 'copy'
+  const all = toButtonRows({ ...input, menu: undefined }).flat()
+  const inText = all.filter(isInText)
+  const options = all.filter((button) => !isInText(button))
+  const footer = input.footer ? { footer: { text: input.footer.slice(0, 60) } } : {}
 
-  if (links.length === 1 && options.length === 0) {
+  const [link] = inText
+  if (inText.length === 1 && link!.action === 'url' && options.length === 0 && !input.menu) {
     return {
       interactive: {
         type: 'cta_url',
-        body: { text },
+        body: { text: input.text },
+        ...footer,
         action: {
           name: 'cta_url',
-          parameters: { display_text: links[0]!.label.slice(0, 20), url: buttonUrl(links[0]!) },
+          parameters: { display_text: link!.label.slice(0, 20), url: getButtonValue(link!) },
         },
       },
     }
   }
 
-  const body = [text, ...links.map((link) => `${link.label}: ${buttonUrl(link)}`)].join('\n')
-  if (options.length === 0) return { text: body }
+  const text = joinLines(input.text, ...inText.map((button) => `${button.label}: ${getButtonValue(button)}`))
+  const base = { body: { text }, ...footer }
 
-  if (options.length <= 3) {
-    return {
-      interactive: {
-        type: 'button',
-        body: { text: body },
-        action: {
-          buttons: options.map((option, index) => ({
-            type: 'reply',
-            reply: { id: replyId(option, index), title: option.label.slice(0, 20) },
-          })),
+  if (!input.menu) {
+    if (options.length === 0) return { text: joinLines(text, input.footer) }
+    if (options.length <= 3) {
+      return {
+        interactive: {
+          type: 'button',
+          ...base,
+          action: {
+            buttons: options.map((option) => ({
+              type: 'reply',
+              reply: { id: getCallbackData(option), title: option.label.slice(0, 20) },
+            })),
+          },
         },
-      },
+      }
     }
   }
 
+  const title = input.menu?.title || 'Menu'
+  const sections = [
+    ...(input.menu?.sections ?? []),
+    { title, rows: options.map((option) => ({ id: getCallbackData(option), title: option.label, description: undefined })) },
+  ]
+  let remaining = 10 // Limit across all sections
   return {
     interactive: {
       type: 'list',
-      body: { text: body },
+      ...base,
       action: {
-        button: 'Menu',
-        sections: [{
-          title: 'Menu',
-          rows: options.slice(0, 10).map((option, index) => ({
-            id: replyId(option, index),
-            title: option.label.slice(0, 24),
-          })),
-        }],
+        button: title.slice(0, 20),
+        sections: sections
+          .map((section) => {
+            const rows = section.rows.slice(0, remaining)
+            remaining -= rows.length
+            return {
+              title: (section.title || title).slice(0, 24),
+              rows: rows.map((row) => ({
+                id: row.id,
+                title: row.title.slice(0, 24),
+                ...(row.description && { description: row.description.slice(0, 72) }),
+              })),
+            }
+          })
+          .filter((section) => section.rows.length > 0),
       },
     },
   }

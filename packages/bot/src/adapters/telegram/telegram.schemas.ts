@@ -66,7 +66,19 @@ export const TelegramUpdateSchema = z
             username: z.string().optional().describe('Sender @username'),
             language_code: z.string().optional().describe('IETF language code'),
           })
-          .describe('Sender of the message'),
+          .optional()
+          .describe('Sender of the message (absent in channel posts)'),
+        message_thread_id: z.number().optional().describe('Topic or reply thread identifier'),
+        is_topic_message: z.boolean().optional().describe('Whether the message belongs to a topic'),
+        reply_to_message: z
+          .object({
+            message_id: z.number(),
+            from: z.object({ id: z.number(), username: z.string().optional() }).optional(),
+            text: z.string().optional(),
+            caption: z.string().optional(),
+          })
+          .optional()
+          .describe('Quoted message'),
         chat: z
           .object({
             id: z.number().describe('Unique chat identifier'),
@@ -191,6 +203,8 @@ export const TelegramUpdateSchema = z
                 type: z.enum(['private', 'group', 'supergroup', 'channel']),
               })
               .describe('Chat where the message was sent'),
+            message_thread_id: z.number().optional().describe('Topic or reply thread identifier'),
+            is_topic_message: z.boolean().optional().describe('Whether the message belongs to a topic'),
           })
           .optional()
           .describe('Message with the callback button (absent for inline keyboards in inline mode)'),

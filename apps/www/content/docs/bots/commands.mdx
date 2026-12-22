@@ -28,12 +28,12 @@ builder.addCommand('start', {
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | `string` | ✅ | Command name without slash. Must not contain `/` or spaces. |
-| `aliases` | `string[]` | ✅ | Alternative names. Each must follow the same rules. |
+| `aliases` | `string[]` | ❌ | Alternative names. Each must follow the same rules. |
 | `description` | `string` | ✅ | Short description (used for platform registration). |
-| `help` | `string` | ✅ | Detailed help shown on invalid usage. |
-| `args` | `ZodType<TArgs>` | ❌ | Type-level command argument declaration. The runtime does not parse or validate this schema. |
-| `handle` | `(ctx, params) => Promise<void>` | ✅ | Receives the raw `params` from the normalized command message. |
-| `subcommands` | `Record<string, ...>` | ❌ | Declared in the type, but nested subcommands are not dispatched by the current runtime. Use flat command groups. |
+| `help` | `string` | ❌ | Help sent to the user when the arguments are invalid. |
+| `args` | `ZodType<TArgs>` | ❌ | Zod object that validates the arguments and types `params`. |
+| `handle` | `(ctx, params) => Promise<void>` | ✅ | Receives the validated `args`, or the words of the message as `string[]` without them. |
+| `subcommands` | `Record<string, ...>` | ❌ | Nested commands, chosen by the first word after the command. |
 
 <Callout type="info">
   `Bot.command()` validates the command definition and name when you create it. Builder methods such as `addCommand()` store the object under a key; they do not run that validation helper for you.
@@ -59,7 +59,7 @@ builder.addCommand('help', {
 
 ## Validate Command Input
 
-Handlers receive the normalized message's raw `params` array. The optional `args` property is part of the command type, but the runtime does not parse it, validate incoming arguments, or pass a parsed object to `handle`. Validate parameters in the handler:
+Describe the arguments with a Zod object in `args`. The handler receives them already validated and typed:
 
 ```typescript
 import { z } from 'zod';
@@ -68,47 +68,48 @@ builder.addCommand('search', {
   name: 'search',
   aliases: ['find', 's'],
   description: 'Search the catalog',
-  help: 'Use /search &lt;query&gt; [category] to find items',
-  async handle(ctx, params) {
-    const parsed = z.object({
-      query: z.string().min(2),
-      category: z.enum(['books', 'movies', 'music']).optional(),
-    }).safeParse({ query: params[0], category: params[1] });
-
-    if (!parsed.success) {
-      await ctx.reply('Use /search <query> [books|movies|music].');
-      return;
-    }
-
-    const { query, category } = parsed.data;
+  help: 'Use /search <category> <query> to find items',
+  args: z.object({
+    category: z.enum(['books', 'movies', 'music']),
+    query: z.string().min(2),
+  }),
+  async handle(ctx, { category, query }) {
     const results = await searchCatalog(query, category);
-
-    if (results.length === 0) {
-      await ctx.reply(`No results found for "${query}".`);
-      return;
-    }
-
-    await ctx.reply(
-      `🔍 Found **${results.length}** result(s) for "${query}":\n\n` +
-      results.map((r, i) => `${i + 1}. ${r.title}`).join('\n'),
-    );
+    await ctx.reply(`🔍 Found **${results.length}** result(s) for "${query}"`);
   },
 });
 ```
 
-<Callout type="info">
-  `params` comes from the adapter's normalized command message. Tokenization and quoting behavior can differ by platform; treat user input as untrusted and validate it in your handler. The runtime does not automatically use `BotCommand.args`.
-</Callout>
+- Words fill the fields in order, and the last field receives the rest of the message: `/search books clean code` gives `{ category: 'books', query: 'clean code' }`.
+- Numbers and booleans are converted.
+- On Discord, each field becomes a named option of the slash command.
+- When validation fails, the user receives the `help` text, the handler does not run, and `onError` receives `INVALID_COMMAND_PARAMETERS`.
+
+Without `args`, `params` is the list of words (`string[]`).
 
 ---
 
 ## Nested Subcommands
 
-`BotCommand` currently declares a `subcommands` property in its TypeScript type, but the message-processing runtime does not dispatch nested commands. Use `addCommandGroup()` to register flat, prefixed commands instead.
+The first word after the command selects a subcommand. Each one has its own `args` and `help`:
 
-<Callout type="warn">
-  Do not rely on `subcommands` to execute handlers. A message such as `/admin ban 123` is dispatched as the top-level `admin` command with remaining tokens in `params`.
-</Callout>
+```typescript
+builder.addCommand('config', {
+  name: 'config',
+  description: 'Manage settings',
+  handle: (ctx) => ctx.reply('Use /config get <key>'),
+  subcommands: {
+    get: {
+      description: 'Read a setting',
+      help: 'Use /config get <key>',
+      args: z.object({ key: z.string() }),
+      handle: async (ctx, { key }) => ctx.reply(await getConfig(key)),
+    },
+  },
+});
+```
+
+When no subcommand matches, the main `handle` runs. For flat, prefixed names, use `addCommandGroup()`.
 
 ---
 
@@ -122,14 +123,14 @@ builder.addCommandGroup('admin', {
     name: 'ban',
     aliases: ['block'],
     description: 'Ban a user',
-    help: 'Use /admin_ban &lt;user_id&gt;',
+    help: 'Use /admin_ban <user_id>',
     async handle(ctx) { /* ... */ },
   },
   kick: {
     name: 'kick',
     aliases: ['remove'],
     description: 'Kick a user',
-    help: 'Use /admin_kick &lt;user_id&gt;',
+    help: 'Use /admin_kick <user_id>',
     async handle(ctx) { /* ... */ },
   },
   stats: {
@@ -227,18 +228,17 @@ const bot = IgniterBot.create()
   .build();
 ```
 
-`Bot.command()` validates required fields and command-name constraints at creation time. It does not validate handler input.
+`Bot.command()` validates required fields and command-name constraints at creation time. Handler input is validated by `args` when a message arrives.
 
 ---
 
 ## Best Practices
 
 - ✅ **Use descriptive names** — `search` is better than `s`. Aliases handle shortcuts.
-- ✅ **Always provide help text** — The framework uses the command's help text when a handler reports invalid usage; it does not implement a special `/command --help` flag.
-- ✅ **Validate user input in the handler** — Parse the raw `params` array with Zod or another validator before using it.
+- ✅ **Always provide help text** — The framework uses the command's help text when the arguments are invalid; it does not implement a special `/command --help` flag.
+- ✅ **Validate user input with `args`** — The handler only runs with valid, typed values.
 - ✅ **Organize related commands with groups** — Keeps your bot configuration readable.
 - ✅ **Keep handlers focused** — Extract business logic into separate functions for testability.
-- ❌ **Don't assume nested `subcommands` are dispatched** — Use flat command groups for related commands.
 - ❌ **Don't hardcode platform-specific logic** — Use `ctx.provider` to check the current platform only when truly needed.
 
 ---

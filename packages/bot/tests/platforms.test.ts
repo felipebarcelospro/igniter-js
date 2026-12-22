@@ -2,6 +2,8 @@ import { generateKeyPairSync, createHmac, sign } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { discord, telegram, whatsapp } from '../src/adapters'
+import { convertMarkdownToTelegramHTML } from '../src/adapters/telegram/telegram.helpers'
+import { formatWhatsAppText } from '../src/adapters/whatsapp/whatsapp.format'
 import { command, createBuilder, post } from './helpers'
 
 const fetchMock = vi.fn()
@@ -56,8 +58,8 @@ describe('Telegram', () => {
       await ctx.reply('ok', { replyToMessageId: '7' })
       await ctx.replyWithImage('https://x/y.png', undefined, { replyToMessageId: '7' })
     })
-    expect(call('/sendMessage')!.body.reply_parameters).toEqual({ message_id: 7 })
-    expect(call('/sendPhoto')!.body.get('reply_parameters')).toBe('{"message_id":7}')
+    expect(call('/sendMessage')!.body.reply_parameters).toEqual({ message_id: 7, allow_sending_without_reply: true })
+    expect(call('/sendPhoto')!.body.get('reply_parameters')).toBe('{"message_id":7,"allow_sending_without_reply":true}')
   })
 
   it('streams drafts only in private chats', async () => {
@@ -73,6 +75,101 @@ describe('Telegram', () => {
   it('registers commands for all chats', async () => {
     await createBuilder(telegram({ token: 't', webhook: { url: 'https://x' } } as any)).addCommand('run', command()).build().start()
     expect(call('/setMyCommands')!.body).toEqual({ commands: [{ command: 'run', description: 'run' }] })
+  })
+
+  it('sends inline buttons and returns the message id', async () => {
+    fetchMock.mockImplementation(async () => Response.json({ ok: true, result: { message_id: 42 } }))
+    let id: unknown
+    await receive(adapter(), update({ text: 'hi' }), async (ctx) => {
+      id = await ctx.replyWithButtons('t', [
+        { id: 'a', label: 'A', action: 'callback', data: 'pick:1', style: 'danger' },
+        { id: 'l', label: 'L', action: 'url', data: 'https://x' },
+        { id: 'c', label: 'C', action: 'copy', data: 'CODE' },
+      ])
+    })
+    expect(id).toBe('42')
+    expect(call('/sendMessage')!.body.reply_markup.inline_keyboard).toEqual([
+      [{ text: 'A', style: 'danger', callback_data: 'pick:1' }],
+      [{ text: 'L', url: 'https://x' }],
+      [{ text: 'C', copy_text: { text: 'CODE' } }],
+    ])
+  })
+
+  it('stays in the topic of the message', async () => {
+    const { contexts } = await receive(
+      adapter(),
+      update({ text: 'hi', message_thread_id: 3, is_topic_message: true, reply_to_message: { message_id: 3 } }, 'supergroup'),
+    )
+    expect(contexts).toHaveLength(1)
+    await contexts[0].reply('ok')
+    await contexts[0].sendTyping()
+    expect(contexts[0].message.replyTo).toBeUndefined()
+    expect(call('/sendMessage')!.body.message_thread_id).toBe(3)
+    expect(call('/sendChatAction')!.body.message_thread_id).toBe(3)
+  })
+
+  it('treats a reply to the bot as a mention and exposes the quote', async () => {
+    const { contexts } = await receive(
+      adapter(),
+      update({ text: 'yes', reply_to_message: { message_id: 4, from: { id: 1, username: 'my_bot' }, text: 'sure?' } }, 'group'),
+    )
+    expect(contexts[0].message).toMatchObject({ isMentioned: true, replyTo: { id: '4', authorId: '1', text: 'sure?' } })
+  })
+
+  it('sends plain text when Telegram rejects the generated markup', async () => {
+    fetchMock.mockImplementationOnce(async () =>
+      Response.json({ ok: false, description: "Bad Request: can't parse entities: x" }, { status: 400 }))
+    await receive(adapter(), update({ text: 'hi' }), (ctx) => ctx.reply('**a**'))
+    expect(calls().map((c) => [c.body.text, c.body.parse_mode])).toEqual([['<b>a</b>', 'HTML'], ['**a**', undefined]])
+  })
+
+  it('cuts long captions without breaking tags', async () => {
+    await receive(adapter(), update({ text: 'hi' }), (ctx) =>
+      ctx.replyWithImage('https://x/y.png', `**${'<'.repeat(1010)}** ${'b'.repeat(100)}`))
+    const caption = call('/sendPhoto')!.body.get('caption')
+    expect(caption).toContain('</b>')
+    expect(caption.endsWith('...')).toBe(true)
+  })
+
+  it('falls back to text when a detected rich message is rejected', async () => {
+    fetchMock.mockImplementationOnce(async () => Response.json({ ok: false, description: 'Bad Request' }, { status: 400 }))
+    await receive(adapter(), update({ text: 'hi' }), (ctx) => ctx.reply('# Title'))
+    expect(calls().map((c) => c.url.split('/').pop())).toEqual(['sendRichMessage', 'sendMessage'])
+  })
+
+  it('waits and retries when rate limited', async () => {
+    fetchMock.mockImplementationOnce(async () =>
+      Response.json({ ok: false, description: 'Too Many Requests', parameters: { retry_after: 0.01 } }, { status: 429 }))
+    await receive(adapter(), update({ text: 'hi' }), (ctx) => ctx.reply('a'))
+    expect(calls()).toHaveLength(2)
+  })
+
+  it('sends quizzes and named places', async () => {
+    await receive(adapter(), update({ text: 'hi' }), async (ctx) => {
+      await ctx.reply({ type: 'poll', question: 'q', options: ['a', 'b'], correctOptionId: 1 })
+      await ctx.reply({ type: 'location', latitude: 1, longitude: 2, name: 'Cafe' })
+    })
+    expect(call('/sendPoll')!.body).toMatchObject({ type: 'quiz', options: [{ text: 'a' }, { text: 'b' }], correct_option_ids: [1] })
+    expect(call('/sendVenue')!.body).toMatchObject({ title: 'Cafe', address: 'Cafe' })
+  })
+
+  it('answers invalid requests without failing', async () => {
+    const secured = telegram({ token: 't', webhook: { url: 'https://x', secret: 's' } } as any)
+    expect((await receive(secured, update({ text: 'hi' }))).response.status).toBe(401)
+    expect((await receive(adapter(), post('{'))).response.status).toBe(400)
+    expect((await receive(adapter(), post({ nope: 1 }))).response.ok).toBe(true)
+  })
+
+  it.each([
+    ['a snake_case_name b', 'a snake_case_name b'],
+    ['_it_ *it* **b** ~~s~~', '<i>it</i> <i>it</i> <b>b</b> <s>s</s>'],
+    ['[a_b_c](https://x/a_b_c?q="1")', '<a href="https://x/a_b_c?q=&quot;1&quot;">a_b_c</a>'],
+    ['https://x/_a_/**b**', 'https://x/_a_/**b**'],
+    ['```ts\na < **b**\n```', '<pre><code class="language-ts">a &lt; **b**</code></pre>'],
+    ['**use `x_y_z`** 2 * 3 * 4', '<b>use <code>x_y_z</code></b> 2 * 3 * 4'],
+    ['[`c`](https://x)', '<a href="https://x"><code>c</code></a>'],
+  ])('formats %s', (markdown, html) => {
+    expect(convertMarkdownToTelegramHTML(markdown)).toBe(html)
   })
 })
 
@@ -129,6 +226,17 @@ describe('Discord', () => {
     const [buttons, image] = calls().filter((c) => c.url.endsWith('/channels/c/messages'))
     expect(buttons!.body.components[0].components).toEqual([{ type: 2, style: 5, label: 'L', url: 'https://x' }])
     expect(JSON.parse(image!.body.get('payload_json'))).toMatchObject({ content: 'caption' })
+  })
+
+  it('uses real message ids, polls and reactions', async () => {
+    const click = { ...interaction, type: 3, data: { custom_id: 'pick' }, message: { id: 'm9', channel_id: 'c' } }
+    const { contexts } = await receive(adapter(), signed(click), async (ctx) => {
+      await ctx.react('👍')
+      await ctx.reply({ type: 'poll', question: 'q', options: ['a', 'b'] })
+    })
+    expect(contexts[0].message).toMatchObject({ id: 'm9', content: { type: 'callback', data: 'pick' } })
+    expect(call('/reactions/')).toMatchObject({ method: 'PUT', url: expect.stringContaining('/messages/m9/reactions/%F0%9F%91%8D/@me') })
+    expect(calls().find((c) => c.body?.poll)!.body.poll.answers).toEqual([{ poll_media: { text: 'a' } }, { poll_media: { text: 'b' } }])
   })
 })
 
@@ -200,5 +308,27 @@ describe('WhatsApp Cloud API', () => {
     expect(upload!.body.get('messaging_product')).toBe('whatsapp')
     expect(image!.body.image).toEqual({ id: 'media-1', caption: 'c' })
     expect(reaction!.body.reaction).toEqual({ message_id: 'm0', emoji: '👍' })
+  })
+
+  it('sends menus as lists and exposes quotes', async () => {
+    const { contexts } = await receive(adapter(), post(payload({ ...text, context: { id: 'q', from: '1' } })), (ctx) =>
+      ctx.reply({
+        type: 'interactive', text: 't', footer: 'f',
+        menu: { title: 'Menu', sections: [{ title: 'S', rows: [{ id: 'r', title: 'R', description: 'd' }] }] },
+      }))
+    expect(contexts[0].message.replyTo).toEqual({ id: 'q', authorId: '1' })
+    expect(calls()[0]!.body.interactive).toMatchObject({
+      type: 'list', footer: { text: 'f' },
+      action: { button: 'Menu', sections: [{ title: 'S', rows: [{ id: 'r', title: 'R', description: 'd' }] }] },
+    })
+  })
+
+  it.each([
+    ['## Title\n**b** ~~s~~', '*Title*\n*b* ~s~'],
+    ['[Site](https://x/a) *own* _i_', 'Site (https://x/a) *own* _i_'],
+    ['`**x**`', '`**x**`'],
+  ])('formats %s', (markdown, expected) => {
+    expect(formatWhatsAppText(markdown)).toBe(expected)
+    expect(formatWhatsAppText(markdown, { autoFormat: false })).toBe(markdown)
   })
 })

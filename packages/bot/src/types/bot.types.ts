@@ -6,8 +6,7 @@
  *
  * @module bot.types
  */
-import { TypeOf, ZodObject, ZodType } from 'zod'
-import type { BotAdapterCapabilities } from './capabilities'
+import type { ZodType } from 'zod'
 import type { BotSessionHelper } from './session'
 import type {
   BotOutboundContent,
@@ -19,6 +18,7 @@ import type {
   BotDocumentContent,
   BotCommandContent,
   BotContent,
+  BotButton,
 } from './content'
 import type { AdapterClient, IBotAdapter } from './adapter'
 // Re-export adapter types
@@ -83,7 +83,7 @@ export interface BotContext {
     /** Bot name. */
     name: string
     /** Method to send a message from this bot. */
-    send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<void>
+    send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<string | undefined>
     /** Method to react to a message with an emoji. */
     react: (params: {
       provider: string
@@ -105,6 +105,8 @@ export interface BotContext {
     name: string
     /** Whether the channel is a group/supergroup (vs private chat). */
     isGroup: boolean
+    /** Topic of the message (Telegram forums). Replies stay in it automatically. */
+    threadId?: string
   }
   /** Message details, including content, attachments, and author. */
   message: {
@@ -125,6 +127,8 @@ export interface BotContext {
     }
     /** Whether the bot was mentioned in this message. */
     isMentioned: boolean
+    /** Message quoted by this one. */
+    replyTo?: { id: string; authorId?: string; text?: string }
   }
   
   /** Session helper for managing conversational state */
@@ -132,20 +136,23 @@ export interface BotContext {
   
   // Helper methods for sending messages
   
+  // Every reply resolves to the ID of the sent message (undefined when the platform gives none),
+  // ready to be used with editMessage, deleteMessage, react or replyToMessageId.
+
   /** 
    * Reply to the current message with text or content
    * @param content - Text string or structured content
    * @param options - Optional send options
    */
-  reply(content: BotOutboundContent | string, options?: BotSendOptions): Promise<void>
+  reply(content: BotOutboundContent | string, options?: BotSendOptions): Promise<string | undefined>
   
   /**
    * Reply with an interactive message containing buttons
    * @param text - Message text
-   * @param buttons - Array of buttons
+   * @param buttons - Array of buttons, or array of rows to control the layout
    * @param options - Optional send options
    */
-  replyWithButtons(text: string, buttons: any[], options?: BotSendOptions): Promise<void>
+  replyWithButtons(text: string, buttons: BotButton[] | BotButton[][], options?: BotSendOptions): Promise<string | undefined>
   
   /**
    * Reply with an image
@@ -153,7 +160,7 @@ export interface BotContext {
    * @param caption - Optional caption
    * @param options - Optional send options
    */
-  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<void>
+  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
   
   /**
    * Reply with a voice message (Telegram sendVoice - microphone icon, waveform)
@@ -161,7 +168,7 @@ export interface BotContext {
    * @param caption - Optional caption
    * @param options - Optional send options
    */
-  replyWithVoice(voice: string | File, caption?: string, options?: BotSendOptions): Promise<void>
+  replyWithVoice(voice: string | File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
   
   /**
    * Reply with a document/file
@@ -169,7 +176,7 @@ export interface BotContext {
    * @param caption - Optional caption
    * @param options - Optional send options
    */
-  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<void>
+  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
 
   /**
    * Replies with text that is still being generated (e.g. an LLM response).
@@ -187,7 +194,7 @@ export interface BotContext {
    * @param markdown - Rich Markdown content (GFM-like)
    * @param options - Optional send options (isRtl, skipEntityDetection, etc)
    */
-  replyRich(markdown: string, options?: BotSendOptions): Promise<void>
+  replyRich(markdown: string, options?: BotSendOptions): Promise<string | undefined>
 
   /**
    * Edit an existing message
@@ -214,6 +221,14 @@ export interface BotContext {
    * This indicates that the bot is processing and will send a message soon
    */
   sendTyping?(): Promise<void>
+
+  /**
+   * Registers a callback that runs once after listeners and commands finish.
+   * Useful in middlewares, since `next()` only waits for the next middlewares.
+   *
+   * @param callback - Receives the error when the processing failed
+   */
+  onFinish?(callback: (error?: unknown) => unknown): void
 }
 
 /**
@@ -234,6 +249,12 @@ export type BotSendParams<TConfig extends Record<string, any>> = {
 }
 
 /**
+ * Zod schema (v3 or v4) whose output is `TArgs`. The type is read from `parse`
+ * because the generics of `ZodType` differ between the two versions.
+ */
+export type BotArgsSchema<TArgs> = ZodType & { parse: (data: unknown, ...rest: any[]) => TArgs }
+
+/**
  * Represents a command that can be handled by the bot.
  * Extended with Zod validation support for type-safe arguments.
  */
@@ -244,12 +265,12 @@ export interface BotCommand<TContext extends BotContext = BotContext, TArgs = an
   aliases?: string[]
   /** Description of what the command does. */
   description: string
-  /** Help text to be shown if the command fails or is used incorrectly. */
-  help: string
-  /** Optional Zod schema for validating and typing command arguments */
-  args?: ZodType<TArgs>
+  /** Help text sent to the user when the arguments are invalid. */
+  help?: string
+  /** Zod schema that validates and types the arguments. Without it, `params` is a list of words. */
+  args?: BotArgsSchema<TArgs>
   /** Handler function to execute the command logic. */
-  handle: (ctx: TContext, params: TArgs) => Promise<void>
+  handle: (ctx: TContext, params: TArgs) => unknown
   /** Optional subcommands for nested command structures */
   subcommands?: Record<string, Omit<BotCommand<TContext>, 'name' | 'aliases'>>
 }
@@ -276,4 +297,4 @@ export type BotHandleParams<TConfig extends Record<string, any>> = {
 export type Middleware<TContextIn = BotContext, TContextOut = TContextIn> = (
   ctx: TContextIn,
   next: () => Promise<void>,
-) => Promise<void | Partial<TContextOut>>
+) => Promise<void | string | undefined | Partial<TContextOut>>

@@ -8,7 +8,8 @@
 import type { ZodObject, TypeOf } from 'zod'
 import type { BotLogger, BotCommand, BotContext } from './bot.types'
 import type { BotAdapterCapabilities } from './capabilities'
-import type { BotSendOptions, BotButton, BotInlineKeyboardRow } from './content'
+import type { BotSendOptions, BotButton, BotInlineKeyboardRow, BotMenu, BotQuickReply } from './content'
+import type { BotHttpOptions } from '../utils/http-client'
 
 // ============================================
 // PARAMETER TYPES (separated)
@@ -21,6 +22,8 @@ export interface AdapterInitParams<TConfig extends Record<string, any>> {
   client?: AdapterClient<TConfig>
   config: TConfig
   commands: BotCommand[]
+  /** False when the user opted out of registering commands on the platform. */
+  registerCommands?: boolean
   logger?: BotLogger
   botHandle?: string
   /**
@@ -97,6 +100,8 @@ export interface AdapterSendTypingParams<TConfig extends Record<string, any>> {
   channel: string
   /** Inbound message being answered. Required by platforms that bind typing to a message (WhatsApp Cloud API). */
   messageId?: string
+  /** Topic of the chat, when the platform has them (Telegram forums). */
+  threadId?: string
   config: TConfig
   logger?: BotLogger
 }
@@ -245,6 +250,9 @@ export interface AdapterSendInteractiveParams<TConfig extends Record<string, any
   text: string
   buttons?: BotButton[]
   inlineKeyboard?: BotInlineKeyboardRow[]
+  menu?: BotMenu
+  quickReplies?: BotQuickReply[]
+  footer?: string
   options?: BotSendOptions
   config: TConfig
   logger?: BotLogger
@@ -363,6 +371,9 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
   /** Declared adapter capabilities */
   capabilities: BotAdapterCapabilities
 
+  /** Network options, filled by the bot from `withOptions()` (for internal use) */
+  _http?: BotHttpOptions
+
   /** Stored configuration (for internal use) */
   _config?: TypeOf<TConfig>
 
@@ -415,12 +426,13 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
   client?: AdapterClient<TypeOf<TConfig>>
 
   // ===== SEND METHODS (based on capabilities) =====
+  // They resolve to the ID of the sent message, when the platform provides one.
 
   /**
    * Sends a text message
    * Required if capabilities.content.text === true
    */
-  sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
+  sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Shows a partial preview of a message still being generated (see `ctx.replyStream`)
@@ -439,67 +451,67 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
    * Sends an image
    * Required if capabilities.content.image === true
    */
-  sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
+  sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends a video
    * Required if capabilities.content.video === true
    */
-  sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
+  sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends audio
    * Required if capabilities.content.audio === true
    */
-  sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
+  sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends a voice message (Telegram sendVoice - microphone icon, waveform)
    * Required if capabilities.content.voice === true
    */
-  sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<void>
+  sendVoice?: (params: AdapterSendVoiceParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends a document/file
    * Required if capabilities.content.document === true
    */
-  sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<void>
+  sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends a sticker
    * Required if capabilities.content.sticker === true
    */
-  sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<void>
+  sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends location
    * Required if capabilities.content.location === true
    */
-  sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<void>
+  sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends contact
    * Required if capabilities.content.contact === true
    */
-  sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<void>
+  sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends poll
    * Required if capabilities.content.poll === true
    */
-  sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<void>
+  sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends interactive message with buttons
    * Required if capabilities.content.interactive === true
    */
-  sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<void>
+  sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<string | void>
 
   /**
    * Sends a rich structured message (headings, tables, media, etc)
    * Required if capabilities.content.rich === true
    */
-  sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<void>
+  sendRichMessage?: (params: AdapterSendRichMessageParams<TypeOf<TConfig>>) => Promise<string | void>
 
   // ===== ACTION METHODS (based on capabilities.actions) =====
 

@@ -18,6 +18,26 @@ import type { BotContext, BotAttachmentContent, BotLogger } from '../../types/bo
 import type { BotContent } from '../../types/content'
 import { parseMessageText } from '../../utils/message-text'
 
+/** A click runs the command with the same name, or arrives as a callback. */
+function buildClickContent(id: string, clickId: string | undefined, isCommand: (id: string) => boolean): BotContent {
+  return isCommand(id)
+    ? { type: 'command', command: id, params: [], raw: id }
+    : { type: 'callback', callbackId: clickId ?? id, data: id, raw: id }
+}
+
+/** Finds the quoted message inside whichever content type carries it. */
+function getQuoted(ctx: any): BotContext['message']['replyTo'] {
+  const contents: any[] = Object.values(ctx.message?.()?.message ?? {})
+  const info = contents.find((content) => content?.contextInfo?.stanzaId)?.contextInfo
+  if (!info) return undefined
+  const { conversation, extendedTextMessage, imageMessage, videoMessage } = info.quotedMessage ?? {}
+  return {
+    id: info.stanzaId,
+    authorId: info.participant ?? undefined,
+    text: conversation ?? extendedTextMessage?.text ?? imageMessage?.caption ?? videoMessage?.caption ?? undefined,
+  }
+}
+
 /** Clicks inside a group belong to the group chat, not to a private chat with whoever clicked. */
 function resolveClickChannel(ctx: any, authorId: string, authorName: string) {
   const roomId: string | undefined = ctx.key?.remoteJid
@@ -56,7 +76,7 @@ export const zaileysHelpers = {
     if (ctx.isGroup && botHandle) {
       const text = zaileysHelpers.getTextFromCtx(ctx).toLowerCase()
       const cleanHandle = botHandle.replace('@', '').toLowerCase()
-      return text.includes(cleanHandle)
+      return cleanHandle !== '' && text.includes(cleanHandle)
     }
 
     // In DMs, every message is implicitly addressed to the bot
@@ -254,7 +274,6 @@ export const zaileysHelpers = {
       return null
     }
 
-    const text = zaileysHelpers.getTextFromCtx(zaileysCtx)
     const isGroup = zaileysCtx.isGroup === true
     const isMentioned = zaileysHelpers.isBotMentioned(zaileysCtx, botHandle)
 
@@ -305,6 +324,7 @@ export const zaileysHelpers = {
           username: authorUsername,
         },
         isMentioned,
+        replyTo: getQuoted(zaileysCtx),
       },
     }
   },
@@ -314,6 +334,7 @@ export const zaileysHelpers = {
    */
   buildButtonClickContext(
     zaileysCtx: any,
+    isCommand: (id: string) => boolean,
     logger?: BotLogger,
   ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
     const sender = zaileysCtx.sender
@@ -336,12 +357,7 @@ export const zaileysHelpers = {
       channel: resolveClickChannel(zaileysCtx, authorId, authorName),
       message: {
         id: zaileysCtx.key?.id || undefined,
-        content: {
-          type: 'command',
-          command: zaileysCtx.buttonId || 'unknown',
-          params: [],
-          raw: zaileysCtx.buttonId || '',
-        },
+        content: buildClickContent(zaileysCtx.buttonId || '', zaileysCtx.key?.id, isCommand),
         attachments: [],
         author: {
           id: authorId,
@@ -358,6 +374,7 @@ export const zaileysHelpers = {
    */
   buildListSelectContext(
     zaileysCtx: any,
+    isCommand: (id: string) => boolean,
     logger?: BotLogger,
   ): Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyStream' | 'replyWithButtons' | 'replyWithImage' | 'replyWithVoice' | 'replyWithDocument' | 'replyRich' | 'sendTyping'> | null {
     const sender = zaileysCtx.sender
@@ -380,12 +397,7 @@ export const zaileysHelpers = {
       channel: resolveClickChannel(zaileysCtx, authorId, authorName),
       message: {
         id: zaileysCtx.key?.id || undefined,
-        content: {
-          type: 'command',
-          command: zaileysCtx.rowId || 'unknown',
-          params: [],
-          raw: zaileysCtx.rowId || '',
-        },
+        content: buildClickContent(zaileysCtx.rowId || '', zaileysCtx.key?.id, isCommand),
         attachments: [],
         author: {
           id: authorId,

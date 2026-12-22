@@ -78,7 +78,7 @@ export const searchCommand = Bot.command({
   name: 'search',
   aliases: ['find'],
   description: 'Search the catalog',
-  help: 'Use /search &lt;query&gt;',
+  help: 'Use /search <query>',
   async handle(ctx, params) {
     const query = z.string().min(2).safeParse(params[0]);
     if (!query.success) {
@@ -206,20 +206,15 @@ import { Bot } from '@igniter-js/bot';
 
 const chargeCommand = Bot.command({
   name: 'charge',
-  aliases: [],
   description: 'Charge a customer',
   help: 'Use /charge <user_id> <amount>.',
-  async handle(ctx, params) {
-    // Command handlers receive raw string parameters. Parse them explicitly.
-    const parsed = z.object({
-      userId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
-      amount: z.coerce.number().int().positive().max(10000),
-    }).safeParse({ userId: params[0], amount: params[1] });
-    if (!parsed.success) {
-      await ctx.reply('Use /charge <user_id> <amount>.');
-      return;
-    }
-    await charge(parsed.data.userId, parsed.data.amount);
+  // The handler only runs when the arguments are valid
+  args: z.object({
+    userId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+    amount: z.number().int().positive().max(10000),
+  }),
+  async handle(ctx, { userId, amount }) {
+    await charge(userId, amount);
   },
 });
 ```

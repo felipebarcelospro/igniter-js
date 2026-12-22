@@ -86,18 +86,22 @@ export function analyticsPlugin(options: AnalyticsOptions = {}): BotPlugin {
       async (ctx, next) => {
         const startTime = Date.now()
 
+        const track = () =>
+          trackEvent('bot.request', {
+            provider: ctx.provider,
+            event: ctx.event,
+            duration: Date.now() - startTime,
+            isGroup: ctx.channel.isGroup,
+          })
+
+        if (ctx.onFinish) {
+          ctx.onFinish(track)
+          return next()
+        }
         try {
           await next()
         } finally {
-          const duration = Date.now() - startTime
-
-          // Track execution time
-          await trackEvent('bot.request', {
-            provider: ctx.provider,
-            event: ctx.event,
-            duration,
-            isGroup: ctx.channel.isGroup,
-          })
+          await track()
         }
       },
     ],

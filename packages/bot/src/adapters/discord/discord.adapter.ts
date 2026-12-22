@@ -1,16 +1,13 @@
 import { Bot, BotError, BotErrorCodes } from '../../bot.provider'
 import type {
     AdapterClient,
-  BotAudioContent,
-  BotDocumentContent,
-  BotImageContent,
 } from '../../types/bot.types'
-import type { BotSendOptions, BotVideoContent } from '../../types/content'
+import type { BotSendOptions } from '../../types/content'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { DiscordAdapterParams, DiscordInteractionSchema } from './discord.schemas'
 import {
   buildDiscordCommand,
-  buildDiscordComponents,
+  buildDiscordInteractive,
   verifyDiscordSignature,
   parseDiscordMessageContent,
   getDiscordInteractionType,
@@ -26,12 +23,20 @@ function buildBasePayload(channel: string, options?: BotSendOptions) {
   if (options?.replyToMessageId) {
     payload.message_reference = {
       message_id: options.replyToMessageId,
+      // A deleted message must not prevent the answer from being sent
+      fail_if_not_exists: false,
     }
   }
   if (options?.disableNotification) {
     payload.flags = (payload.flags || 0) | 0x1000 // SUPPRESS_NOTIFICATIONS
   }
   return payload
+}
+
+/** Sends a channel message and returns its ID. */
+async function postMessage(client: AdapterClient<any>, channel: string, body: object): Promise<string | undefined> {
+  const sent = await client.post<{ id?: string }>(`/channels/${channel}/messages`, body)
+  return sent?.id
 }
 
 /**
@@ -61,13 +66,13 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       sticker: false, // Discord doesn't support sending stickers via API
       location: false, // Discord doesn't support location sharing
       contact: false, // Discord doesn't support contact sharing
-      poll: false, // Discord doesn't support polls
+      poll: true,
       interactive: true, // Discord supports buttons and select menus
     },
     actions: {
       edit: true,
       delete: true,
-      react: false, // Not implemented by this adapter
+      react: true,
       pin: false, // Discord doesn't support pinning via bot API
       thread: true, // Discord supports threads
       streaming: false,
@@ -93,13 +98,13 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
   /**
    * Returns a pre-configured HTTP client for the Discord API.
    */
-  client: (config, logger) => {
-    return createDiscordClient(config.token, logger)
+  client: (config, logger, http) => {
+    return createDiscordClient(config.token, logger, http)
   },
   /**
    * Initializes the adapter: registers slash commands.
    */
-  init: async ({ config, commands, logger, client }) => {
+  init: async ({ config, commands, registerCommands = true, logger, client }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
@@ -110,7 +115,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     }
 
     // A bot without commands must not erase commands registered by other tools
-    if (commands.length === 0) return
+    if (!registerCommands || commands.length === 0) return
 
     // Register slash commands. PUT replaces the whole list, removing commands that no longer exist.
     const result = await tryCatch(() =>
@@ -134,11 +139,10 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
-    const basePayload = buildBasePayload(channel, options)
-    const payload = { ...basePayload, content: text }
-
-    await client.post(`/channels/${channel}/messages`, payload)
+    const payload = { ...buildBasePayload(channel, options), content: text }
+    const id = await postMessage(client, channel, payload)
     logger?.debug?.('[discord] text message sent', { channel })
+    return id
   },
 
   // Send image
@@ -147,6 +151,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
+    let id: string | undefined
     const basePayload = buildBasePayload(channel, options)
 
     // If image is a File, use multipart/form-data
@@ -158,7 +163,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           content: caption || '',
         }),
       }
-      await client.post(`/channels/${channel}/messages`, formData)
+      id = await postMessage(client, channel, formData)
     } else {
       // URL or base64
       const payload = {
@@ -170,10 +175,11 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           },
         }],
       }
-      await client.post(`/channels/${channel}/messages`, payload)
+      id = await postMessage(client, channel, payload)
     }
 
     logger?.debug?.('[discord] image sent', { channel })
+    return id
   },
 
   // Send video
@@ -182,6 +188,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
+    let id: string | undefined
     const basePayload = buildBasePayload(channel, options)
 
     // If video is a File, use multipart/form-data
@@ -193,17 +200,18 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           content: caption || '',
         }),
       }
-      await client.post(`/channels/${channel}/messages`, formData)
+      id = await postMessage(client, channel, formData)
     } else {
       // URL - Discord doesn't support video embeds, so we just send the URL
       const payload = {
         ...basePayload,
         content: caption ? `${caption}\n${video}` : video,
       }
-      await client.post(`/channels/${channel}/messages`, payload)
+      id = await postMessage(client, channel, payload)
     }
 
     logger?.debug?.('[discord] video sent', { channel })
+    return id
   },
 
   // Send audio
@@ -212,6 +220,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
+    let id: string | undefined
     const basePayload = buildBasePayload(channel, options)
 
     // If audio is a File, use multipart/form-data
@@ -220,17 +229,18 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
         file: audio,
         payload_json: JSON.stringify(basePayload),
       }
-      await client.post(`/channels/${channel}/messages`, formData)
+      id = await postMessage(client, channel, formData)
     } else {
       // URL
       const payload = {
         ...basePayload,
         content: audio,
       }
-      await client.post(`/channels/${channel}/messages`, payload)
+      id = await postMessage(client, channel, payload)
     }
 
     logger?.debug?.('[discord] audio sent', { channel })
+    return id
   },
 
   // Send document
@@ -245,15 +255,16 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
 
     const basePayload = buildBasePayload(channel, options)
     const formData = {
-      file: file,
+      file: filename ? new File([file], filename, { type: file.type }) : file,
       payload_json: JSON.stringify({
         ...basePayload,
         content: caption || '',
       }),
     }
 
-    await client.post(`/channels/${channel}/messages`, formData)
+    const id = await postMessage(client, channel, formData)
     logger?.debug?.('[discord] document sent', { channel })
+    return id
   },
 
   // Send sticker - Discord doesn't support sending stickers via API
@@ -265,27 +276,46 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
   // Send contact - Discord doesn't support contact sharing
   sendContact: undefined,
 
-  // Send poll - Discord doesn't support polls
-  sendPoll: undefined,
-
-  // Send interactive message (with buttons/keyboard)
-  sendInteractive: async ({ client, channel, text, buttons, inlineKeyboard, options, logger }) => {
+  // Send poll (open for 24 hours, Discord's default)
+  sendPoll: async ({ client, channel, question, options, allowsMultipleAnswers, sendOptions, logger }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
-    const basePayload = buildBasePayload(channel, options)
-    const payload: any = { ...basePayload, content: text }
+    const id = await postMessage(client, channel, {
+      ...buildBasePayload(channel, sendOptions),
+      poll: {
+        question: { text: question },
+        answers: options.map((text) => ({ poll_media: { text } })),
+        allow_multiselect: allowsMultipleAnswers ?? false,
+      },
+    })
+    logger?.debug?.('[discord] poll sent', { channel })
+    return id
+  },
 
-    const rows = inlineKeyboard?.length ? inlineKeyboard : buttons?.length ? [buttons] : []
-    const components = buildDiscordComponents(rows)
-
-    if (components.length > 0) {
-      payload.components = components
+  // React to a message with an emoji (custom emojis use the name:id format)
+  reactMessage: async ({ client, channel, messageId, emoji, logger }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
 
-    await client.post(`/channels/${channel}/messages`, payload)
+    await client.put(`/channels/${channel}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`)
+    logger?.debug?.('[discord] reaction sent', { channel, messageId, emoji })
+  },
+
+  // Send interactive message (with buttons/keyboard)
+  sendInteractive: async ({ client, channel, options, logger, ...input }) => {
+    if (!client) {
+      throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
+    }
+
+    const id = await postMessage(client, channel, {
+      ...buildBasePayload(channel, options),
+      ...buildDiscordInteractive(input),
+    })
     logger?.debug?.('[discord] interactive message sent', { channel })
+    return id
   },
 
   // Send typing indicator
@@ -305,7 +335,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
   },
 
   // Edit an existing message
-  editMessage: async ({ client, channel, messageId, content, options, logger }) => {
+  editMessage: async ({ client, channel, messageId, content, logger }) => {
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
@@ -322,10 +352,8 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       })
       logger?.debug?.('[discord] message edited', { channel, messageId })
     } else if (content.type === 'interactive') {
-      // For interactive messages, we can edit the components
-      const rows = content.inlineKeyboard?.length ? content.inlineKeyboard : content.buttons?.length ? [content.buttons] : []
-      const components = buildDiscordComponents(rows)
-
+      const { content: text, components } = buildDiscordInteractive(content)
+      if (text) payload.content = text
       payload.components = components
       await client.request({
         method: 'PATCH',
@@ -381,7 +409,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     const interactionDataResult = await tryCatch<any>(() => JSON.parse(body))
     if (isTryCatchError(interactionDataResult)) {
       logger?.warn?.('[discord] failed to parse JSON body', { error: interactionDataResult.error })
-      throw interactionDataResult.error
+      return new Response('Bad Request', { status: 400 })
     }
     const interactionData = interactionDataResult.data
 
@@ -394,12 +422,10 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     const parsedInteraction = DiscordInteractionSchema.safeParse(interactionData)
 
     if (!parsedInteraction.success) {
-      logger?.warn?.('[discord] invalid interaction structure', {
+      logger?.warn?.('[discord] ignoring interaction with unexpected structure', {
         errors: parsedInteraction.error.issues,
       })
-      throw new Error(
-        `Invalid Discord interaction structure: ${parsedInteraction.error.message}`,
-      )
+      return new Response('Bad Request', { status: 400 })
     }
 
     const interaction = parsedInteraction.data
@@ -435,6 +461,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       }
 
       return {
+        deliveryId: interaction.id,
         event: 'message',
         provider: 'discord',
         channel: {
@@ -443,7 +470,8 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           isGroup: !!guildId,
         },
         message: {
-          id: interaction.id,
+          // A slash command has no message to quote, edit or react to
+          id: undefined,
           content: {
             type: 'command',
             command,
@@ -473,6 +501,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       }
 
       return {
+        deliveryId: interaction.id,
         event: 'message',
         provider: 'discord',
         channel: {
@@ -481,10 +510,10 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
           isGroup: !!guildId,
         },
         message: {
-          id: interaction.id,
+          id: interaction.message?.id,
           content: {
             type: 'callback',
-            callbackId: interaction.data.custom_id || '',
+            callbackId: interaction.id,
             data: interaction.data.values?.[0] ?? interaction.data.custom_id ?? '',
             messageId: interaction.message?.id,
             raw: interaction.data.custom_id || '',
@@ -523,6 +552,7 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
       )
 
       return {
+        deliveryId: interaction.id,
         event: 'message',
         provider: 'discord',
         channel: {

@@ -311,6 +311,10 @@ src/
 
 **Utils (`utils/`):**
 - `try-catch.ts`: Error handling utilities (`tryCatch`, `isTryCatchError`) for safe async operations.
+- `http-client.ts`: `createHttpClient()`, shared by the Telegram, WhatsApp and Discord clients. Handles timeout, retries (HTTP 429 only, because the platform did not run the request) and `BotApiError`. New HTTP adapters should use it.
+- `interactive.ts`: Turns buttons, inline keyboards, menus and quick replies into rows, and defines the callback value (`getCallbackData`) that must be the same on every platform.
+- `message-text.ts`: Command parsing and text splitting (keeps code blocks closed).
+- `command-input.ts`: Maps message words to the `args` schema and resolves subcommands.
 
 ---
 
@@ -425,11 +429,12 @@ If an adapter doesn't implement the required method, a `BotError` with code `CON
 - `verify?`: Webhook verification handler (GET requests)
 - `init`: Initialization handler (webhook setup, command registration, connection-based setup)
 - `handle`: Inbound request handler (POST requests; returns null for connection-based adapters)
-- `client?`: HTTP client factory `(config, logger?) => AdapterClient`
+- `client?`: HTTP client factory `(config, logger?, http?) => AdapterClient`. `http` carries `withOptions()` timeout and retries: pass it to `createHttpClient()`
 - `stop?`: Releases connections on `bot.stop()`
 - `sendDraft?`: Streaming preview used by `ctx.replyStream()`
 - `acknowledgeStatus?`: HTTP status after processing (Discord needs 202)
-- `handle` may return one context, a list (batched webhooks), `null`, or a `Response` (handshake, invalid signature)
+- `handle` may return one context, a list (batched webhooks), `null`, or a `Response` (handshake, invalid signature). Include `deliveryId` in the context so repeated webhooks are ignored; it is removed before handlers run
+- `init` receives `registerCommands`: skip platform registration when it is `false`
 - `sendText?`, `sendImage?`, etc.: Type-specific send methods
 - `editMessage?`, `deleteMessage?`, `reactMessage?`: Action methods
 
@@ -440,7 +445,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, Client>({...})
 // bot.adapter.whatsapp → typed as Client ✅
 ```
 
-**`Bot.command(command)`** — Validates a command definition (name, aliases, description, help, handle). Throws if any required field is missing or invalid.
+**`Bot.command(command)`** — Validates a command definition (`name`, `description` and `handle` are required). Throws if any field is invalid. Infers `params` from `args`, or `string[]` without it.
 
 **`Bot.middleware(middleware)`** — Validates a middleware function (must accept exactly 2 parameters: ctx, next).
 
@@ -454,6 +459,7 @@ export const BotErrorCodes = {
   PROVIDER_NOT_FOUND: 'PROVIDER_NOT_FOUND',
   COMMAND_NOT_FOUND: 'COMMAND_NOT_FOUND',
   INVALID_COMMAND_PARAMETERS: 'INVALID_COMMAND_PARAMETERS',
+  HANDLER_FAILED: 'HANDLER_FAILED', // original error in `cause`
   ADAPTER_HANDLE_RETURNED_NULL: 'ADAPTER_HANDLE_RETURNED_NULL',
   CONTENT_TYPE_NOT_SUPPORTED: 'CONTENT_TYPE_NOT_SUPPORTED',
   INVALID_CONTENT: 'INVALID_CONTENT',
@@ -463,10 +469,15 @@ export class BotError extends Error {
   constructor(
     public code: BotErrorCode,
     message?: string,
-    public meta?: Record<string, unknown>
+    public meta?: Record<string, unknown>,
+    cause?: unknown
   ) { ... }
 }
 ```
+
+**Failure flow (`Bot.dispatch`)**: exceptions are always logged (console when there is no logger). With an error
+listener or `errorHandler`, they are emitted as `error` and the webhook answers normally. Without one, `bot.handle()`
+rejects and the delivery is forgotten, so the platform can send it again.
 
 ---
 
@@ -500,17 +511,18 @@ interface IBotAdapter<TConfig extends ZodObject<any>> {
   client?: (config: TypeOf<TConfig>, logger?: BotLogger) => AdapterClient<TypeOf<TConfig>>
 
   // ===== SEND METHODS (based on capabilities.content.*) =====
+  // Resolve to the ID of the sent message, as a string
 
-  sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<void>
-  sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<void>
-  sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<void>
-  sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<void>
-  sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<void>
-  sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<void>
-  sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<void>
-  sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<void>
-  sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<void>
-  sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<void>
+  sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendImage?: (params: AdapterSendImageParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendVideo?: (params: AdapterSendVideoParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendAudio?: (params: AdapterSendAudioParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendDocument?: (params: AdapterSendDocumentParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendSticker?: (params: AdapterSendStickerParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendLocation?: (params: AdapterSendLocationParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendContact?: (params: AdapterSendContactParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendPoll?: (params: AdapterSendPollParams<TypeOf<TConfig>>) => Promise<string | void>
+  sendInteractive?: (params: AdapterSendInteractiveParams<TypeOf<TConfig>>) => Promise<string | void>
 
   // ===== ACTION METHODS (based on capabilities.actions.*) =====
 
@@ -656,16 +668,16 @@ export const myAdapter = Bot.adapter({
 | Image | ✅ | ✅ | ✅ | ✅ |
 | Video | ✅ | ✅ | ✅ | ✅ |
 | Audio | ✅ | ✅ | ✅ | ✅ (voice notes) |
-| Voice | ✅ | ❌ | ❌ | ✅ (ptt audio) |
+| Voice | ✅ | ✅ | ❌ | ✅ (ptt audio) |
 | Document | ✅ | ✅ | ✅ | ✅ |
 | Sticker | ✅ | ✅ | ❌ | ✅ |
 | Location | ✅ | ✅ | ❌ | ✅ |
 | Contact | ✅ | ✅ | ❌ | ✅ |
-| Poll | ✅ | ❌ | ❌ | ✅ |
+| Poll | ✅ | ❌ | ✅ | ✅ |
 | Interactive (buttons) | ✅ | ✅ | ✅ | ✅ (buttons, lists, carousels) |
 | Edit messages | ✅ | ❌ | ✅ | ✅ (text only) |
 | Delete messages | ✅ | ❌ | ✅ | ✅ |
-| Reactions | ✅ | ✅ | ❌ | ✅ |
+| Reactions | ✅ | ✅ | ✅ | ✅ |
 | Pin messages | ✅ | ❌ | ❌ | ❌ |
 | Streaming drafts | ✅ | ❌ | ❌ | ❌ |
 | Webhooks | ✅ | ✅ | ✅ | ❌ (WebSocket) |
@@ -992,12 +1004,13 @@ adapter.handle(request, config, logger, botHandle)
   ↓
 bot.process(context)  [internal]
   ↓
+  0. Session loaded, context helpers added
   1. Pre-process hooks (ctx → enriched ctx)
-  2. Middleware pipeline (ordered, each calls next())
-  3. Command resolution (if content.type === 'command')
-  4. Command handler execution
+  2. Middleware pipeline (stops everything if one returns nothing without calling next())
+  3. Event listeners (message)
+  4. Command: `command` listeners, args validation, handler
   5. Post-process hooks
-  6. Event emission (message, error)
+  6. ctx.onFinish() callbacks, also after a failure
   ↓
 Response (204 No Content, or adapter-specific)
 ```
@@ -1005,21 +1018,18 @@ Response (204 No Content, or adapter-specific)
 ### 10.2 Middleware Execution Order
 
 ```
-Middleware 1 → Middleware 2 → Middleware 3 → Command Handler
-     ↑              ↑              ↑
-     └──────────────┴──────────────┘  (each calls next())
+Middleware 1 → Middleware 2 → Middleware 3   then   Listeners → Command Handler → onFinish callbacks
 ```
 
-If a middleware does NOT call `next()`, the chain stops and no subsequent middlewares or command handlers execute.
+If a middleware does NOT call `next()`, the chain stops and no subsequent middlewares, listeners or command handlers execute. `next()` waits only for the next middlewares: code that must run after the command (timing, success logs) belongs in `ctx.onFinish((error) => ...)`.
 
 ### 10.3 Session Lifecycle
 
 ```
-1. Pre-process hook loads session from store (or creates new)
-2. Middleware pipeline executes (session available via ctx.session)
-3. Command handler reads/writes session data
-4. Post-process hook saves session to store
-5. Session expires after expiresAt (configurable per store)
+1. Session is loaded from the store before the pipeline
+2. Middlewares, listeners and commands read ctx.session.data
+3. It is written only by ctx.session.save() or ctx.session.update()
+4. Session expires after expiresAt (configurable per store)
 ```
 
 ---
@@ -1075,7 +1085,7 @@ Current TSDoc coverage is strong in:
 
 ## 12. Context Helper Methods
 
-The `BotContext` object is enriched with helper methods via `createContextHelpers()` in `bot.provider.ts`. These helpers delegate to adapter-specific methods:
+The `BotContext` object is enriched with helper methods via `createContextHelpers()` in `bot.provider.ts`. These helpers delegate to adapter-specific methods, and the reply ones resolve to the sent message ID:
 
 | Method | Adapter Method Required | Fallback if Missing |
 |--------|------------------------|---------------------|
@@ -1085,7 +1095,8 @@ The `BotContext` object is enriched with helper methods via `createContextHelper
 | `ctx.replyWithDocument(file, caption?, options?)` | `sendDocument` | Throws `CONTENT_TYPE_NOT_SUPPORTED` |
 | `ctx.editMessage?(messageId, content)` | `editMessage` | Method is `undefined` (optional) |
 | `ctx.deleteMessage?(messageId)` | `deleteMessage` | Method is `undefined` (optional) |
-| `ctx.react?(emoji, messageId?)` | N/A (not implemented in adapters) | Method is `undefined` (optional) |
+| `ctx.react?(emoji, messageId?)` | `reactMessage` | Method is `undefined` (optional) |
+| `ctx.onFinish(callback)` | None | Always available |
 | `ctx.sendTyping?()` | `sendTyping` | Method is `undefined` (optional) |
 
 ---

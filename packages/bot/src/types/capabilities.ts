@@ -13,7 +13,7 @@ export interface BotContentCapabilities {
   /** Plain text messages */
   text: boolean
   /** Rich structured messages (headings, tables, media blocks, etc) */
-  rich: boolean
+  rich?: boolean
   /** Image messages */
   image: boolean
   /** Video messages */
@@ -21,7 +21,7 @@ export interface BotContentCapabilities {
   /** Audio/voice messages */
   audio: boolean
   /** Voice messages (Telegram sendVoice - microphone icon) */
-  voice: boolean
+  voice?: boolean
   /** Document/file messages */
   document: boolean
   /** Sticker messages */
@@ -51,7 +51,7 @@ export interface BotActionCapabilities {
   /** Thread/reply support */
   thread: boolean
   /** Streaming/draft support (e.g., sendRichMessageDraft) */
-  streaming: boolean
+  streaming?: boolean
 }
 
 /**
