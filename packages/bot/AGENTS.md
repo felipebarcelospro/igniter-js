@@ -680,6 +680,8 @@ connection to WhatsApp using the [zaileys](https://github.com/zeative/zaileys) l
 (a type-safe Baileys wrapper).
 
 **Key differences from the WhatsApp Cloud API adapter:**
+- Typing is kept alive by a per-chat timer (`startTyping`) because WhatsApp clears it after ~10s. New send methods must go through `sendTo()`, which stops that timer.
+- `zaileys >= 4.18` is required: older versions lack `isOld`/`isGroupStatus`, so history would be handled as new messages.
 - No Meta Business account required — works with personal WhatsApp numbers.
 - Authentication via QR code scan or 8-digit pairing code.
 - Session/auth persists across restarts (default: `./.zaileys/auth/<sessionId>/`).

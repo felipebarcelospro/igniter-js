@@ -420,6 +420,12 @@ zaileys({
 - ❌ No webhooks — uses persistent WebSocket (no `bot.handle()` needed)
 - **Limits:** 65,536 chars, 100 MB files, 10 buttons per message
 
+**Requires** `zaileys` 4.18 or newer.
+
+**Typing indicator:** `ctx.sendTyping()` stays visible until the bot sends a message to that chat
+(up to 2 minutes), so call it once before slow work such as an AI response. The bot stays offline to keep
+push notifications working on the phone; call `bot.adapter.<name>.presence.online()` if you want it online.
+
 **Multi-bot support:** Create multiple adapter instances with different `sessionId` values.
 Each instance connects to a different WhatsApp number.
 

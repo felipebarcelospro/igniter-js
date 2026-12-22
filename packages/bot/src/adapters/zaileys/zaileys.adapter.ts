@@ -104,6 +104,56 @@ function getMessageKey(messageId: string): any {
   return messageKeyMap.get(messageId) || null
 }
 
+/**
+ * How often the typing indicator is re-sent. WhatsApp clears "composing" by itself
+ * after ~10s, so a single update disappears before slow replies (e.g. AI agents) are ready.
+ */
+const TYPING_REFRESH_MS = 8_000
+
+/** Upper bound for keeping the indicator alive when the handler never replies. */
+const TYPING_MAX_MS = 120_000
+
+/** Active typing keep-alive timers, scoped by client so sessions never affect each other. */
+const typingTimers = new WeakMap<object, Map<string, ReturnType<typeof setInterval>>>()
+
+/** Stops the typing keep-alive for a chat. */
+function stopTyping(client: any, jid: string): void {
+  const timers = typingTimers.get(client)
+  const timer = timers?.get(jid)
+  if (!timer) return
+  clearInterval(timer)
+  timers!.delete(jid)
+}
+
+/** Shows "typing..." and keeps it visible until a message is sent or TYPING_MAX_MS elapses. */
+async function startTyping(client: any, jid: string, logger?: BotLogger): Promise<void> {
+  stopTyping(client, jid)
+
+  const timers = typingTimers.get(client) ?? new Map<string, ReturnType<typeof setInterval>>()
+  typingTimers.set(client, timers)
+
+  const deadline = Date.now() + TYPING_MAX_MS
+  // Registered before the first update so a reply sent meanwhile can still cancel it
+  const timer = setInterval(async () => {
+    if (Date.now() >= deadline) {
+      stopTyping(client, jid)
+      return
+    }
+    const result = await tryCatch(() => client.presence.typing(jid))
+    if (isTryCatchError(result)) logger?.warn?.('[zaileys] typing refresh failed', result.error)
+  }, TYPING_REFRESH_MS)
+  timer.unref?.()
+  timers.set(jid, timer)
+
+  await client.presence.typing(jid)
+}
+
+/** Starts an outbound message, ending the typing indicator for that chat. */
+function sendTo(client: any, jid: string): any {
+  stopTyping(client, jid)
+  return client.send(jid)
+}
+
 /** Converts a File/Blob to Buffer for zaileys media methods. */
 async function fileToBuffer(file: File): Promise<Buffer> {
   const arrayBuffer = await file.arrayBuffer()
@@ -300,6 +350,9 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
         try {
           const rawCtx = await zaileysHelpers.buildRawContext(msg, logger, handle)
           if (rawCtx) {
+            // Remember inbound keys so ctx.react() can target the received message
+            const key = msg.message?.()?.key
+            if (rawCtx.message.id && key) storeMessageKey(rawCtx.message.id, key)
             await processContext(rawCtx)
           }
         } catch (err) {
@@ -353,7 +406,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const hasRich = /^#{1,6}\s|[|].*[|]|```[\s\S]*?```|~~.+~~|^- \[[ x]\]/m.test(text)
     const useRich = options?.parseMode === 'Rich' || (!options?.parseMode && hasRich)
 
-    const key = await client.send(jid).text(text, useRich ? { rich: true } : undefined)
+    const key = await sendTo(client, jid).text(text, useRich ? { rich: true } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] text sent', { jid, rich: useRich })
   },
@@ -364,7 +417,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const jid = resolveJid(channel)
     const src = typeof image === 'string' ? image : await fileToBuffer(image as File)
 
-    const key = await client.send(jid).image(src, caption ? { caption } : undefined)
+    const key = await sendTo(client, jid).image(src, caption ? { caption } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] image sent', { jid })
   },
@@ -375,7 +428,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const jid = resolveJid(channel)
     const src = typeof video === 'string' ? video : await fileToBuffer(video as File)
 
-    const key = await client.send(jid).video(src, caption ? { caption } : undefined)
+    const key = await sendTo(client, jid).video(src, caption ? { caption } : undefined)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] video sent', { jid })
   },
@@ -387,7 +440,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const src = typeof audio === 'string' ? audio : await fileToBuffer(audio as File)
 
     // ptt: true sends as voice note; ptt: false sends as audio file
-    const key = await client.send(jid).audio(src, { ptt: true })
+    const key = await sendTo(client, jid).audio(src, { ptt: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] audio sent', { jid })
   },
@@ -398,7 +451,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const jid = resolveJid(channel)
     const src = typeof voice === 'string' ? voice : await fileToBuffer(voice as File)
 
-    const key = await client.send(jid).audio(src, { ptt: true })
+    const key = await sendTo(client, jid).audio(src, { ptt: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] voice sent', { jid })
   },
@@ -410,7 +463,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const buf = await fileToBuffer(file as File)
     const name = filename || (file as File).name || 'file'
 
-    const key = await client.send(jid).document(buf, { fileName: name, caption })
+    const key = await sendTo(client, jid).document(buf, { fileName: name, caption })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] document sent', { jid, name })
   },
@@ -421,7 +474,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const jid = resolveJid(channel)
     const src = typeof sticker === 'string' ? sticker : await fileToBuffer(sticker as File)
 
-    const key = await client.send(jid).sticker(src)
+    const key = await sendTo(client, jid).sticker(src)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] sticker sent', { jid })
   },
@@ -431,7 +484,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     if (!client) { logger?.error?.('[zaileys] sendLocation: no client'); return }
     const jid = resolveJid(channel)
 
-    const key = await client.send(jid).location(latitude, longitude, { name, address })
+    const key = await sendTo(client, jid).location(latitude, longitude, { name, address })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] location sent', { jid })
   },
@@ -451,7 +504,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       'END:VCARD',
     ].join('\n')
 
-    const key = await client.send(jid).contact(vcard)
+    const key = await sendTo(client, jid).contact(vcard)
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] contact sent', { jid })
   },
@@ -461,7 +514,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     if (!client) { logger?.error?.('[zaileys] sendPoll: no client'); return }
     const jid = resolveJid(channel)
 
-    const key = await client.send(jid).poll(question, options, {
+    const key = await sendTo(client, jid).poll(question, options, {
       multipleChoice: allowsMultipleAnswers ?? false,
     })
     if (key?.id) storeMessageKey(key.id, key)
@@ -476,7 +529,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     const allButtons = buttons || (inlineKeyboard?.[0]) || []
 
     if (allButtons.length === 0) {
-      const key = await client.send(jid).text(text)
+      const key = await sendTo(client, jid).text(text)
       if (key?.id) storeMessageKey(key.id, key)
       return
     }
@@ -496,7 +549,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       }
     })
 
-    const key = await client.send(jid).buttons(zaileysButtons, { text })
+    const key = await sendTo(client, jid).buttons(zaileysButtons, { text })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] interactive sent', { jid, buttonCount: zaileysButtons.length })
   },
@@ -510,7 +563,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     if (!content) { logger?.warn?.('[zaileys] sendRichMessage: no content'); return }
 
     // zaileys AIRich renders markdown as Meta-AI-style rich card
-    const key = await client.send(jid).text(content, { rich: true })
+    const key = await sendTo(client, jid).text(content, { rich: true })
     if (key?.id) storeMessageKey(key.id, key)
     logger?.debug?.('[zaileys] rich message sent', { jid, contentLength: content.length })
   },
@@ -521,11 +574,12 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
 
   sendTyping: async ({ channel, config, logger }) => {
     const client = getClient(config as ZaileysAdapterParamsType)
-    if (!client) return
+    if (!client) { logger?.warn?.('[zaileys] sendTyping: no client'); return }
     const jid = resolveJid(channel)
 
-    const result = await tryCatch(() => client.presence.typing(jid, 3000))
+    const result = await tryCatch(() => startTyping(client, jid, logger))
     if (isTryCatchError(result)) {
+      stopTyping(client, jid)
       logger?.warn?.('[zaileys] sendTyping failed', result.error)
     }
   },
