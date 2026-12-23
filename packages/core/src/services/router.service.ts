@@ -3,6 +3,10 @@ import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
 import type { ContextCallback, DocsConfig, IgniterBaseConfig, IgniterControllerConfig, IgniterRouter, IgniterStoreCacheProcessor, IgniterStoreManager, IgniterStoreRealtimeProcessor, } from "../types";
 import type { IgniterPlugin } from "../types/plugin.interface";
 import type { IgniterServerOptions, IIgniterServerInstance } from "../types/server";
+import {
+  isIgniterStudioPath,
+  resolveIgniterStudioBasePath,
+} from "../types/studio.interface";
 import { RequestProcessor } from "../processors";
 import { createServerCaller } from "./caller.server.service";
 import { parseURL } from "../utils/url";
@@ -168,6 +172,7 @@ export const createIgniterRouter = <
   const processor = new RequestProcessor<TRouter>({
     baseURL: config.baseURL,
     basePATH: config.basePATH,
+    pageBase: config.pageBase,
     controllers: controllers,
     plugins: plugins,
     context: context,
@@ -191,13 +196,38 @@ export const createIgniterRouter = <
     const path = url.pathname;
     const basePath = config.basePATH ?? "/api/v1";
     const playgroundPath = docs?.playground?.route ?? "/docs";
+    const studio = $builder?.studio;
 
     logger?.debug("Parsed request:", {
       path,
       basePath,
       playgroundPath,
       fullPath: parseURL(basePath, playgroundPath),
+      studioBasePath: studio
+        ? resolveIgniterStudioBasePath(studio)
+        : undefined,
     });
+
+    // Studio owns its base path (UI + API) — resolve before playground/API.
+    if (studio) {
+      const studioBasePath = resolveIgniterStudioBasePath(studio);
+      if (isIgniterStudioPath(path, studioBasePath)) {
+        logger?.debug("Routing to Igniter Studio", { studioBasePath });
+        try {
+          const response = await studio.handle(request, {
+            basePath: studioBasePath || "/",
+          });
+          logger?.debug("Studio response:", {
+            status: response.status,
+            headers: Object.fromEntries(response.headers),
+          });
+          return response;
+        } catch (error) {
+          logger?.error("Studio error:", { error });
+          throw error;
+        }
+      }
+    }
 
     // Check if is playground
     if (path.startsWith(parseURL(basePath, playgroundPath))) {
@@ -218,9 +248,11 @@ export const createIgniterRouter = <
 
     logger?.debug("Routing to processor");
     try {
-      const response = telemetry
-        ? await telemetry.session().run(() => processor.process(request))
-        : await processor.process(request);
+      // Empty `{}` defaults from the builder are truthy but lack `.session()`.
+      const response =
+        typeof telemetry?.session === "function"
+          ? await telemetry.session().run(() => processor.process(request))
+          : await processor.process(request);
 
       logger?.debug("Processor response:", {
         status: response.status,

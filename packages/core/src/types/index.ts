@@ -15,6 +15,8 @@ export * from './utils.interface';
 export * from './context.interface';
 export * from './realtime.interface';
 export * from './telemetry.interface';
+export * from './studio.interface';
+export * from './page.interface';
 export * from './server';
 export type { IgniterStoreCacheProcessor } from '../services/cache.processor';
 export type { IgniterStoreRealtimeProcessor } from '../services/realtime.service';

@@ -12,6 +12,7 @@ import type {
 import type { IgniterLogger } from "../types";
 import type { IgniterStoreCacheProcessor, IgniterCacheOptions } from "../services/cache.processor";
 import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
+import type { IgniterCachedResponseV1 } from "./cache-response.processor";
 
 /**
  * Generic data type for better type safety
@@ -148,6 +149,54 @@ export class IgniterResponseProcessor<
   private _telemetry?: IgniterCoreTelemetryManager | null;
   private _request?: ResponseRequestMeta;
   private _action?: ResponseActionMeta;
+  private _responseMode: "json" | "page" = "json";
+  private _pageContent?: unknown;
+  private _pageCacheBody?: string;
+
+  get responseMode(): "json" | "page" {
+    return this._responseMode;
+  }
+
+  get isErrorState(): boolean {
+    return this._state === "error";
+  }
+
+  get statusCode(): number {
+    return this._status;
+  }
+
+  get errorCode(): string | undefined {
+    const error = this._response.error as { code?: string } | null;
+    return error?.code;
+  }
+
+  get pageContent(): unknown {
+    return this._pageContent;
+  }
+
+  collectResponseInit(): { headers: Headers; status: number } {
+    const headers = new Headers(this._headers);
+    for (const cookie of this._cookies) {
+      headers.append("Set-Cookie", cookie);
+    }
+
+    return {
+      headers,
+      status: this._status,
+    };
+  }
+
+  async persistRenderedPageCache(html: string): Promise<void> {
+    this._pageCacheBody = html;
+
+    if (this._revalidateInput) {
+      await this.handleRevalidation();
+    }
+
+    if (this._cacheOptions) {
+      await this.handleCache();
+    }
+  }
 
   get data(): TData | null {
     return (this._response as { data?: TData }).data ?? null;
@@ -189,6 +238,47 @@ export class IgniterResponseProcessor<
     });
 
     return instance;
+  }
+
+  /**
+   * Binds cache, store, and request metadata used for cache key resolution.
+   */
+  bindCacheContext(options: ResponseInitOptions<TContext>): this {
+    if (options.store !== undefined) {
+      this._store = options.store;
+    }
+
+    if (options.cache !== undefined) {
+      this._cache = options.cache;
+    }
+
+    if (options.context !== undefined) {
+      this._context = options.context;
+    }
+
+    if (options.logger !== undefined) {
+      this._logger = options.logger.child("IgniterResponseProcessor");
+    }
+
+    if (options.telemetry !== undefined) {
+      this._telemetry = options.telemetry;
+    }
+
+    if (options.request !== undefined) {
+      this._request = options.request;
+    }
+
+    if (options.action !== undefined) {
+      this._action = options.action;
+    }
+
+    return this;
+  }
+
+  getCacheScopeKeys(): string[] {
+    return this._scopeChain.map(
+      (entry) => `${entry.key}:${entry.identifier}`,
+    );
   }
 
   /**
@@ -242,6 +332,32 @@ export class IgniterResponseProcessor<
   ): IgniterResponseProcessor<TContext, "init", TData, TError> {
     this._scopeChain = [...this._scopeChain, { key, identifier: String(id) }];
     return this;
+  }
+
+  /**
+   * Creates an HTML page response with hono/jsx content.
+   */
+  page(
+    this: IgniterResponseProcessor<TContext, "init", TData, TError>,
+    content: unknown,
+  ): IgniterResponseProcessor<TContext, "success", TData, TError> {
+    this._responseMode = "page";
+    this._pageContent = content;
+    this._state = "success";
+    this._response = {
+      data: null,
+      error: null,
+    } as IgniterResponse<null, null>;
+    if (!this._statusExplicitlySet) this._status = 200;
+
+    this._telemetry?.emit("igniter.core.response.page.created", {
+      level: "debug",
+      attributes: {
+        "ctx.response.type": "page",
+      },
+    });
+
+    return this as unknown as IgniterResponseProcessor<TContext, "success", TData, TError>;
   }
 
   /**
@@ -597,7 +713,8 @@ export class IgniterResponseProcessor<
     this._headers.set("Cache-Control", directives.join(", "));
   }
 
-  private resolveResponseType(): "json" | "error" | "stream" | "no_content" {
+  private resolveResponseType(): "json" | "error" | "stream" | "no_content" | "page" {
+    if (this._responseMode === "page") return "page";
     if (this._isStream) return "stream";
     if (this._status === 204) return "no_content";
     return this._response.error ? "error" : "json";
@@ -642,7 +759,7 @@ export class IgniterResponseProcessor<
     }
 
     try {
-      await this._cache.set(cacheKey, this._response, this._cacheOptions);
+      await this._cache.set(cacheKey, this.buildCachePayload(), this._cacheOptions);
 
       this._telemetry?.emit("igniter.core.cache.set.success", {
         level: "debug",
@@ -677,6 +794,39 @@ export class IgniterResponseProcessor<
         },
       });
     }
+  }
+
+  private buildCachePayload(): IgniterCachedResponseV1 {
+    const headers: Record<string, string> = {};
+    this._headers.forEach((value, key) => {
+      headers[key] = value;
+    });
+
+    if (this._responseMode === "page" && this._pageCacheBody !== undefined) {
+      if (!headers["Content-Type"]) {
+        headers["Content-Type"] = "text/html; charset=UTF-8";
+      }
+
+      return {
+        version: 1,
+        status: this._status,
+        headers,
+        responseMode: "page",
+        body: this._pageCacheBody,
+      };
+    }
+
+    if (!headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+
+    return {
+      version: 1,
+      status: this._status,
+      headers,
+      responseMode: "json",
+      body: this.safeStringify(this._response),
+    };
   }
 
   private resolveCacheKey(): string | null {

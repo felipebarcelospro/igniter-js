@@ -39,9 +39,9 @@ export function parseURL(...args: string[]) {
   }
 
   const paths = args
-    .filter(Boolean)
-    .map(path => path.trim())
-    .map(path => path.replace(/^\/+|\/+$/g, ''));
+    .map((path) => path?.trim() ?? "")
+    .map((path) => path.replace(/^\/+|\/+$/g, ""))
+    .filter((segment) => segment.length > 0);
 
   const mergedPath = paths.join('/').replace(/\/+/g, '/');
 

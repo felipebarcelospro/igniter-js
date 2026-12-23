@@ -85,6 +85,7 @@ const RouteResolveSuccessSchema = RouteResolveBaseSchema.extend({
   "ctx.route.path_key": z.string(),
   "ctx.route.params_count": z.number(),
   "ctx.route.duration_ms": z.number(),
+  "ctx.route.type": z.enum(["action", "page"]).optional(),
 });
 
 const RouteResolveNotFoundSchema = RouteResolveBaseSchema.extend({
@@ -214,7 +215,7 @@ const ActionExecuteErrorSchema = ActionExecuteBaseSchema.extend({
 // ============================================================================
 
 const ResponseBuildBaseSchema = CoreBaseAttributesSchema.extend({
-  "ctx.response.type": z.enum(["json", "error", "stream", "no_content", "raw"]),
+  "ctx.response.type": z.enum(["json", "error", "stream", "no_content", "raw", "page"]),
 });
 
 const ResponseBuildSuccessSchema = ResponseBuildBaseSchema.extend({
@@ -252,6 +253,15 @@ const CacheInvalidateBaseSchema = CoreBaseAttributesSchema.extend({
 const CacheResolveFailedSchema = CoreBaseAttributesSchema.extend({
   "ctx.cache.policy": z.string(),
   "ctx.cache.key_resolved": z.boolean(),
+});
+
+const CacheGetBaseSchema = CoreBaseAttributesSchema.extend({
+  "ctx.cache.key_resolved": z.boolean(),
+});
+
+const CacheGetHitSchema = CacheGetBaseSchema.extend({
+  "ctx.response.type": z.enum(["json", "page"]).optional(),
+  "ctx.response.status_code": z.number().optional(),
 });
 
 const RevalidateBaseSchema = CoreBaseAttributesSchema.extend({
@@ -365,6 +375,7 @@ export const IgniterCoreTelemetryEvents = IgniterTelemetryEvents.namespace(
   .event("response.build.success", ResponseBuildSuccessSchema)
   .event("response.build.error", ResponseBuildErrorSchema)
   .event("response.stream.created", ResponseStreamCreatedSchema)
+  .event("response.page.created", ResponseBuildBaseSchema)
   // ==========================================================================
   // CACHE + REVALIDATE
   // ==========================================================================
@@ -378,6 +389,13 @@ export const IgniterCoreTelemetryEvents = IgniterTelemetryEvents.namespace(
     CacheInvalidateBaseSchema.extend(ErrorFieldsSchema.shape),
   )
   .event("cache.key.resolve_failed", CacheResolveFailedSchema)
+  .event("cache.get.started", CacheGetBaseSchema)
+  .event("cache.get.hit", CacheGetHitSchema)
+  .event("cache.get.miss", CacheGetBaseSchema)
+  .event(
+    "cache.get.error",
+    CacheGetBaseSchema.extend(ErrorFieldsSchema.shape),
+  )
   .event("revalidate.requested", RevalidateBaseSchema)
   .event("revalidate.published", RevalidatePublishedSchema)
   .event("revalidate.error", RevalidateErrorSchema)

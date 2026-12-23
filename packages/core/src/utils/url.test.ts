@@ -16,4 +16,9 @@ describe("parseURL", () => {
       "https://example.com/api/users",
     );
   });
+
+  it("drops empty root path segments", () => {
+    expect(parseURL("/api/v1", "/tasks", "/")).toBe("/api/v1/tasks");
+    expect(parseURL("/", "/tasks", "/")).toBe("/tasks");
+  });
 });

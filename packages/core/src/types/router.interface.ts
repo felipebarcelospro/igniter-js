@@ -6,6 +6,11 @@ import type { IgniterAction } from "./action.interface";
 import type { Prettify } from "./utils.interface";
 import type { IgniterServerOptions, IIgniterServerInstance } from "./server";
 import type { IgniterProcedure } from "./procedure.interface";
+import type { IgniterStudioHandler } from "./studio.interface";
+import type {
+  IgniterErrorPageComponent,
+  IgniterPageLayoutComponent,
+} from "./page.interface";
 
 /**
  * CORS configuration options.
@@ -163,6 +168,11 @@ export type IgniterRouter<
     rateLimit?: IgniterRateLimitOptions;
     onRequest?: IgniterOnRequestHook;
     onResponse?: IgniterOnResponseHook;
+    studio?: IgniterStudioHandler;
+    globalPageLayout?: IgniterPageLayoutComponent;
+    notFoundPage?: IgniterErrorPageComponent;
+    errorPage?: IgniterErrorPageComponent;
+    unauthorizedPage?: IgniterErrorPageComponent;
   };
 
   $Infer: {

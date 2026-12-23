@@ -2,6 +2,7 @@ import type { IgniterAction } from "./action.interface";
 import type { IgniterBaseContext } from "./context.interface";
 import type { IgniterPlugin } from "./plugin.interface";
 import type { HTTPMethod, IgniterActionHandler } from "./action.interface";
+import type { IgniterControllerBasePage, IgniterControllerPages } from "./page.interface";
 
 /**
  * Constraint que valida estrutura de action sem achatar tipos específicos
@@ -29,10 +30,24 @@ type ValidateActions<T> = {
 };
 
 export type IgniterControllerConfig<
-  TControllerActions extends Record<string, IgniterControllerBaseAction> // 🔄 Nova constraint
+  TControllerActions extends Record<string, IgniterControllerBaseAction>,
+  TControllerPages extends Record<string, IgniterControllerBasePage> = Record<
+    string,
+    IgniterControllerBasePage
+  >,
 > = {
   name: string;
   path: string;
   description?: string;
-  actions: ValidateActions<TControllerActions>; // 🔄 Validação com preservação de tipos
-}
+  actions: ValidateActions<TControllerActions>;
+  pages?: IgniterControllerPages<TControllerPages>;
+};
+
+/**
+ * Wide controller constraint for router registration and runtime maps.
+ * Preserves typed actions/pages instead of defaulting pages to `never`.
+ */
+export type AnyIgniterControllerConfig = IgniterControllerConfig<
+  Record<string, IgniterControllerBaseAction>,
+  Record<string, IgniterControllerBasePage>
+>;

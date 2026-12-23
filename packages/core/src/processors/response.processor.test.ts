@@ -131,7 +131,11 @@ describe("IgniterResponseProcessor", () => {
     expect(response.headers.get("Cache-Control")).toContain("max-age=60");
     expect(cache.set).toHaveBeenCalledWith(
       "users.getById",
-      { data: { ok: true }, error: null },
+      expect.objectContaining({
+        version: 1,
+        responseMode: "json",
+        body: JSON.stringify({ data: { ok: true }, error: null }),
+      }),
       expect.objectContaining({ ttl: 60 }),
     );
   });

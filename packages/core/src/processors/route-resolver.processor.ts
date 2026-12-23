@@ -1,6 +1,7 @@
-import { findRoute, type RouterContext } from "rou3";
 import type { IgniterAction, IgniterLogger } from "../types";
+import type { IgniterPageConfig } from "../types/page.interface";
 import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
+import type { IgniterHttpEngine } from "../http/igniter-http.engine";
 
 /**
  * Handles route resolution for HTTP requests.
@@ -8,7 +9,9 @@ import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
  */
 export interface RouteResult {
   success: boolean;
+  type?: "action" | "page";
   action?: IgniterAction<any, any, any, any, any, any, any, any, any, any>;
+  page?: IgniterPageConfig<any, any, any, any, any>;
   params?: Record<string, string>;
   error?: {
     status: number;
@@ -23,18 +26,9 @@ export interface RouteResult {
 export class RouteResolverProcessor {
   /**
    * Resolves a route based on method and path.
-   *
-   * @param router - The router context containing registered routes
-   * @param method - HTTP method (GET, POST, etc.)
-   * @param path - URL path to resolve
-   * @param logger - Optional logger instance
-   * @param telemetry - Optional telemetry provider for metrics
-   * @returns RouteResult with success status and route data or error
    */
   static resolve(
-    router: RouterContext<
-      IgniterAction<any, any, any, any, any, any, any, any, any, any>
-    >,
+    engine: IgniterHttpEngine,
     method: string,
     path: string,
     logger?: IgniterLogger,
@@ -55,7 +49,6 @@ export class RouteResolverProcessor {
     childLogger?.debug("Route resolution started", { method, path });
 
     try {
-      // Validate path
       if (!path?.length) {
         childLogger?.warn("Route resolution failed", {
           component: "RouteResolver",
@@ -83,10 +76,9 @@ export class RouteResolverProcessor {
         };
       }
 
-      // Find route in router
-      const route = findRoute(router, method, path);
+      const match = engine.match(method, path);
 
-      if (!route?.data) {
+      if (!match) {
         childLogger?.warn("Route not found", {
           component: "RouteResolver",
           method,
@@ -113,47 +105,75 @@ export class RouteResolverProcessor {
         };
       }
 
-      const finalParams = route.params
-        ? JSON.parse(JSON.stringify(route.params))
-        : {};
-
+      const { registration, params } = match;
+      const finalParams = JSON.parse(JSON.stringify(params));
       const duration = Date.now() - startTime;
       const paramsCount = Object.keys(finalParams).length;
 
-      const pathKey = route.data.$meta?.pathKey ?? path;
+      if (registration.type === "page" && registration.page) {
+        const pathKey = registration.page.$meta?.pathKey ?? path;
 
-      telemetry?.emit("igniter.core.route.resolve.success", {
-        level: "debug",
-        attributes: {
-          "ctx.route.method": method,
-          "ctx.route.path_key": pathKey,
-          "ctx.route.params_count": paramsCount,
-          "ctx.route.duration_ms": duration,
-        },
-      });
+        telemetry?.emit("igniter.core.route.resolve.success", {
+          level: "debug",
+          attributes: {
+            "ctx.route.method": method,
+            "ctx.route.path_key": pathKey,
+            "ctx.route.params_count": paramsCount,
+            "ctx.route.duration_ms": duration,
+            "ctx.route.type": "page",
+          },
+        });
 
-      childLogger?.debug("Route resolved", {
-        method,
-        path,
-        params: finalParams,
-        duration_ms: duration,
-      });
+        childLogger?.debug("Page route resolved", {
+          method,
+          path,
+          params: finalParams,
+          duration_ms: duration,
+        });
+
+        return {
+          success: true,
+          type: "page",
+          page: registration.page,
+          params: finalParams,
+        };
+      }
+
+      if (registration.type === "action" && registration.action) {
+        const pathKey = registration.action.$meta?.pathKey ?? path;
+
+        telemetry?.emit("igniter.core.route.resolve.success", {
+          level: "debug",
+          attributes: {
+            "ctx.route.method": method,
+            "ctx.route.path_key": pathKey,
+            "ctx.route.params_count": paramsCount,
+            "ctx.route.duration_ms": duration,
+            "ctx.route.type": "action",
+          },
+        });
+
+        childLogger?.debug("Action route resolved", {
+          method,
+          path,
+          params: finalParams,
+          duration_ms: duration,
+        });
+
+        return {
+          success: true,
+          type: "action",
+          action: registration.action,
+          params: finalParams,
+        };
+      }
 
       return {
-        success: true,
-        action: route.data as IgniterAction<
-          any,
-          any,
-          any,
-          any,
-          any,
-          any,
-          any,
-          any,
-          any,
-          any
-        >,
-        params: finalParams,
+        success: false,
+        error: {
+          status: 404,
+          statusText: "Not Found - Route not registered",
+        },
       };
     } catch (error) {
       const duration = Date.now() - startTime;

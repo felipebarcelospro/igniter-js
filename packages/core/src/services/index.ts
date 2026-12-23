@@ -5,6 +5,7 @@ export * from './cache.processor';
 export * from './cookie.service';
 export * from './jobs.service';
 export * from './procedure.service';
+export * from './page.service';
 export * from './router.service';
 export * from './logger.service';
 export * from './realtime.service';

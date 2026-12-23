@@ -1,6 +1,7 @@
 import { createIgniterProcedure } from "./procedure.service";
 import { createIgniterMutation, createIgniterQuery } from "./action.service";
 import { createIgniterController } from "./controller.service";
+import { createIgniterPage } from "./page.service";
 import { IgniterRouterBuilder } from "../builders/router.builder";
 import type {
   StandardSchemaV1,
@@ -18,9 +19,11 @@ import type {
   IgniterBaseConfig,
   IgniterBuilderConfig,
   IgniterControllerBaseAction,
+  IgniterControllerBasePage,
   IgniterStoreRealtimeProcessor,
   IgniterStoreCacheProcessor,
   DocsConfig,
+  IgniterStudioHandler,
 } from "../types";
 import type { IgniterStoreManager } from "../types/store.interface";
 import type { IgniterLogger } from "../types/logger.interface";
@@ -97,6 +100,7 @@ export class IgniterBuilder<
   private _cache: TCache;
   private _plugins: TPlugins = {} as TPlugins;
   private _docs: TDocs = {} as TDocs;
+  private _studio?: IgniterStudioHandler;
 
   constructor(
     config: Partial<IgniterBuilderConfig<
@@ -119,6 +123,7 @@ export class IgniterBuilder<
     cache?: TCache,
     plugins?: TPlugins,
     docs?: TDocs,
+    studio?: IgniterStudioHandler,
   ) {
     this._config = config;
     this._store = store || ({} as TStore);
@@ -129,6 +134,7 @@ export class IgniterBuilder<
     this._cache = cache || ({} as TCache);
     this._plugins = plugins || ({} as TPlugins);
     this._docs = docs || ({} as TDocs);
+    this._studio = studio;
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -227,6 +233,7 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -260,6 +267,7 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -321,6 +329,7 @@ export class IgniterBuilder<
       cache,
       this._plugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -366,6 +375,69 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       this._docs,
+      this._studio,
+    );
+  }
+
+  /**
+   * Mount Igniter Studio on the framework instance.
+   *
+   * The Studio handler is forwarded to routers created via
+   * `igniter.router.create()`, so `router.listen()` / `router.handler`
+   * serve Studio without a manual Fetch-handler compose.
+   *
+   * Accepts any object that implements {@link IgniterStudioHandler}
+   * (typically the manager from `@igniter-js/studio`). Routers can still
+   * override or set Studio via `router.withStudio()`.
+   *
+   * @example
+   * ```typescript
+   * import { IgniterStudio } from '@igniter-js/studio'
+   *
+   * const studio = IgniterStudio.create().withStore(store).build()
+   *
+   * const igniter = Igniter.create()
+   *   .withStore(store)
+   *   .withStudio(studio)
+   *   .build()
+   * ```
+   */
+  withStudio(
+    studio: IgniterStudioHandler,
+  ): IgniterBuilder<
+    TContext,
+    TConfig,
+    TStore,
+    TLogger,
+    TJobs,
+    TTelemetry,
+    TRealtime,
+    TCache,
+    TPlugins,
+    TDocs
+  > {
+    return new IgniterBuilder<
+      TContext,
+      TConfig,
+      TStore,
+      TLogger,
+      TJobs,
+      TTelemetry,
+      TRealtime,
+      TCache,
+      TPlugins,
+      TDocs
+    >(
+      { ...this._config },
+      this._store,
+      this._logger,
+      this._jobs,
+      this._telemetry,
+      this._realtime,
+      this._cache,
+      this._plugins,
+      this._docs,
+      studio,
     );
   }
 
@@ -425,6 +497,7 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -479,6 +552,7 @@ export class IgniterBuilder<
       this._cache,
       newPlugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -634,6 +708,7 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       this._docs,
+      this._studio,
     );
   }
 
@@ -709,6 +784,7 @@ export class IgniterBuilder<
       this._cache,
       pluginsRecord,
       this._docs,
+      this._studio,
     );
   }
 
@@ -745,6 +821,7 @@ export class IgniterBuilder<
       this._cache,
       this._plugins,
       docsConfig,
+      this._studio,
     );
   }
 
@@ -896,9 +973,45 @@ export class IgniterBuilder<
        */
       controller: <
         TActions extends Record<string, IgniterControllerBaseAction>,
+        TPages extends Record<string, IgniterControllerBasePage> = Record<
+          string,
+          never
+        >,
       >(
-        config: IgniterControllerConfig<TActions>,
-      ) => createIgniterController<TActions>(config),
+        config: IgniterControllerConfig<TActions, TPages>,
+      ) => createIgniterController<TActions, TPages>(config),
+
+      page: <
+        TPagePath extends string,
+        TPageQuery extends StandardSchemaV1 | undefined,
+        TPageMiddlewares extends
+          | readonly IgniterProcedure<TInferedContext, any, unknown>[]
+          | undefined,
+        TPageHandler extends import("../types").IgniterPageHandler<
+          TInferedContext,
+          TPagePath,
+          TPageQuery,
+          TPageMiddlewares,
+          TPlugins
+        >,
+      >(
+        options: import("../types").IgniterPageOptions<
+          TInferedContext,
+          TPagePath,
+          TPageQuery,
+          TPageMiddlewares,
+          TPlugins,
+          TPageHandler
+        >,
+      ) =>
+        createIgniterPage<
+          TInferedContext,
+          TPagePath,
+          TPageQuery,
+          TPageMiddlewares,
+          TPlugins,
+          TPageHandler
+        >(options),
 
       /**
        * Creates a router builder with enhanced configuration options.
@@ -937,10 +1050,27 @@ export class IgniterBuilder<
             plugins: this._plugins,
             docs: this._docs,
             logger: this._logger,
-            telemetry: this._telemetry,
-            store: this._store,
-            realtime: this._realtime,
-            cache: this._cache,
+            telemetry:
+              typeof (this._telemetry as { session?: unknown } | undefined)
+                ?.session === "function"
+                ? this._telemetry
+                : undefined,
+            store:
+              typeof (this._store as { kv?: unknown } | undefined)?.kv ===
+              "object"
+                ? this._store
+                : undefined,
+            realtime:
+              typeof (this._realtime as { $api?: unknown } | undefined)
+                ?.$api === "function"
+                ? this._realtime
+                : undefined,
+            cache:
+              typeof (this._cache as { $api?: unknown } | undefined)?.$api ===
+              "function"
+                ? this._cache
+                : undefined,
+            studio: this._studio,
           });
 
           // Otherwise return the builder for fluent API usage

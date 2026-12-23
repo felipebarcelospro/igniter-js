@@ -1,4 +1,4 @@
-import type { RouterContext } from "rou3";
+import type { IgniterHttpEngine } from "../http/igniter-http.engine";
 import type { IgniterAction } from "./action.interface";
 import type { IgniterRouter } from "./router.interface";
 import { DocsConfig } from "./builder.interface";
@@ -13,6 +13,7 @@ export interface RequestProcessorConfig<
 > {
   baseURL?: TConfig["config"]["baseURL"];
   basePATH?: TConfig["config"]["basePATH"];
+  pageBase?: TConfig["config"]["pageBase"];
   controllers: TConfig["controllers"];
   context: TConfig["$Infer"]["$context"];
   plugins?: Record<string, any>;
@@ -29,9 +30,7 @@ export interface RequestProcessorInterface<
   TRouter extends IgniterRouter<any, any, any, any, any>,
   TConfig extends RequestProcessorConfig<TRouter>,
 > {
-  router: RouterContext<
-    IgniterAction<any, any, any, any, any, any, any, any, any, any>
-  >;
+  engine: IgniterHttpEngine;
 
   /**
    * Process an incoming HTTP request

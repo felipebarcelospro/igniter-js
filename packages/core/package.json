@@ -96,6 +96,7 @@
   },
   "peerDependencies": {
     "@igniter-js/store": ">=0.1.0",
+    "@igniter-js/studio": ">=0.1.0",
     "@igniter-js/telemetry": ">=0.1.0",
     "ioredis": ">=5.0.0",
     "next": ">=13.0.0",
@@ -109,6 +110,9 @@
       "optional": true
     },
     "@igniter-js/store": {
+      "optional": true
+    },
+    "@igniter-js/studio": {
       "optional": true
     },
     "@igniter-js/telemetry": {
@@ -137,7 +141,7 @@
     "chalk": "^5.6.2",
     "glob": "^11.0.0",
     "lodash": "^4.17.21",
-    "rou3": "^0.7.10",
+    "hono": "^4.7.0",
     "uncrypto": "^0.1.3"
   },
   "publishConfig": {

@@ -174,4 +174,35 @@ describe("ContextBuilderProcessor", () => {
 
     geoSpy.mockRestore();
   });
+
+  it("maps ProcessedContext to public handler context with context (not $context)", async () => {
+    const processed = {
+      request: {
+        path: "/articles",
+        method: "GET",
+        params: { slug: "hello" },
+        headers: new Headers(),
+        cookies: new IgniterCookie(new Headers()),
+        body: null,
+        query: { page: "1" },
+        raw: mockRequest,
+      },
+      response: new IgniterResponseProcessor(),
+      $context: { article: { findAll: vi.fn() } },
+      $plugins: { telemetry: {} },
+    };
+
+    const handlerContext = ContextBuilderProcessor.toHandlerContext({
+      processed: processed as any,
+      request: mockRequest,
+      method: "GET",
+    });
+
+    expect(handlerContext.context).toEqual(processed.$context);
+    expect(handlerContext.context).toHaveProperty("article");
+    expect((handlerContext as any).$context).toBeUndefined();
+    expect(handlerContext.request.method).toBe("GET");
+    expect(handlerContext.request.params).toEqual({ slug: "hello" });
+    expect(handlerContext.plugins).toEqual(processed.$plugins);
+  });
 });

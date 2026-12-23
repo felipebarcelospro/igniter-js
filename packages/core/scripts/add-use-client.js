@@ -2,7 +2,7 @@
 
 /**
  * Script to add 'use client' directive to client-side chunk files
- * that import 'rou3' to ensure Next.js compatibility.
+ * that import server-only routing dependencies to ensure Next.js compatibility.
  */
 
 const fs = require('fs');
@@ -32,19 +32,23 @@ function addUseClientDirective() {
     const content = fs.readFileSync(filePath, 'utf-8');
 
     // Check if file imports 'rou3' (either require or import)
-    const hasRou3Import = 
-      content.includes("require('rou3')") || 
-      content.includes('require("rou3")') ||
-      content.includes("import 'rou3'") ||
-      content.includes('import "rou3"') ||
-      content.includes("from 'rou3'") ||
-      content.includes('from "rou3"');
+    const hasServerRoutingImport =
+      ["rou3", "hono"].some((pkg) =>
+        [
+          `require('${pkg}')`,
+          `require("${pkg}")`,
+          `import '${pkg}'`,
+          `import "${pkg}"`,
+          `from '${pkg}'`,
+          `from "${pkg}"`,
+        ].some((pattern) => content.includes(pattern)),
+      );
 
     // Check if already has 'use client' directive
     const hasUseClient = content.trimStart().startsWith("'use client'") || 
                          content.trimStart().startsWith('"use client"');
 
-    if (hasRou3Import && !hasUseClient) {
+    if (hasServerRoutingImport && !hasUseClient) {
       console.log(`✏️  Adding "use client" to: ${file}`);
       
       // Add 'use client' at the very beginning
@@ -52,10 +56,10 @@ function addUseClientDirective() {
       fs.writeFileSync(filePath, newContent, 'utf-8');
       
       modifiedCount++;
-    } else if (hasRou3Import && hasUseClient) {
+    } else if (hasServerRoutingImport && hasUseClient) {
       console.log(`✅ Already has "use client": ${file}`);
     } else {
-      console.log(`⏭️  Skipping (no rou3 import): ${file}`);
+      console.log(`⏭️  Skipping (no server routing import): ${file}`);
     }
   }
 

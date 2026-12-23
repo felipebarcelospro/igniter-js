@@ -113,6 +113,11 @@ export const createTelemetrySpy = () => {
     },
     session: () => ({
       run: async (fn: () => Promise<unknown>) => fn(),
+      id: () => ({
+        emit: (name: string, input?: IgniterTelemetryEmitInput<string>) => {
+          events.push({ name, input });
+        },
+      }),
     }),
     flush: async () => undefined,
     shutdown: async () => undefined,

@@ -1,15 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTelemetrySpy, validateTelemetryEvents } from "../test/telemetry";
-
-vi.mock("rou3", async () => {
-  const actual = await vi.importActual<typeof import("rou3")>("rou3");
-  return {
-    ...actual,
-    findRoute: () => {
-      throw new Error("boom");
-    },
-  };
-});
+import { IgniterHttpEngine } from "../http/igniter-http.engine";
 
 describe("RouteResolverProcessor telemetry", () => {
   it("emits error telemetry when route resolution fails", async () => {
@@ -17,10 +8,15 @@ describe("RouteResolverProcessor telemetry", () => {
       "./route-resolver.processor"
     );
     const { telemetry, events } = createTelemetrySpy();
+    const engine = new IgniterHttpEngine();
+
+    vi.spyOn(engine, "match").mockImplementation(() => {
+      throw new Error("boom");
+    });
 
     expect(() =>
       RouteResolverProcessor.resolve(
-        {} as any,
+        engine,
         "GET",
         "/boom",
         undefined,

@@ -627,6 +627,9 @@ describe("RequestProcessor", () => {
 
     expect(response.status).toBe(200);
 
+    const failures = await validateTelemetryEvents(events);
+    expect(failures).toEqual([]);
+
     const names = events.map((event) => event.name);
     expect(names).toEqual(
       expect.arrayContaining([
@@ -656,9 +659,56 @@ describe("RequestProcessor", () => {
         "igniter.core.cache.invalidate.success",
       ]),
     );
+  });
 
-    const failures = await validateTelemetryEvents(events);
-    expect(failures).toEqual([]);
+  it("serves cached GET responses without executing the handler", async () => {
+    const cache = createCache();
+    cache.resolveKey.mockReturnValue("users.list");
+    cache.get.mockResolvedValue({
+      version: 1,
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "public, max-age=30",
+      },
+      responseMode: "json",
+      body: JSON.stringify({ data: { cached: true }, error: null }),
+    });
+
+    const handler = vi.fn(async ({ response }) => response.success({ cached: false }));
+
+    const action = createIgniterQuery({
+      path: "/",
+      handler,
+    });
+
+    const controller = createIgniterController({
+      name: "users",
+      path: "users",
+      actions: { list: action },
+    });
+
+    const processor = new RequestProcessor({
+      baseURL: "http://localhost",
+      basePATH: "/api",
+      context: () => ({}),
+      controllers: { users: controller },
+      cache,
+    } as any);
+
+    await tick();
+
+    const response = await processor.process(
+      new Request("http://localhost/api/users", { method: "GET" }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-igniter-cache")).toBe("HIT");
+    expect(handler).not.toHaveBeenCalled();
+    expect(await response.json()).toEqual({
+      data: { cached: true },
+      error: null,
+    });
   });
 
   it("emits telemetry events for validation errors", async () => {

@@ -16,6 +16,7 @@ import type { IgniterPlugin, PluginActionsCollection, PluginSelfContext } from "
 export type IgniterBaseConfig = {
   baseURL?: string;
   basePATH?: string;
+  pageBase?: string;
 }
 
 // --- OpenAPI & Docs Configuration Types ---

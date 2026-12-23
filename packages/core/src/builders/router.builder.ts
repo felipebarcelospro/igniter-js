@@ -1,4 +1,5 @@
-import type { IgniterControllerConfig, IgniterProcedure, IgniterLogger, IgniterRouter, DocsConfig } from "../types";
+import type { IgniterControllerConfig, AnyIgniterControllerConfig, IgniterProcedure, IgniterLogger, IgniterRouter, DocsConfig, IgniterStudioHandler } from "../types";
+import type { IgniterErrorPageComponent, IgniterPageLayoutComponent } from "../types/page.interface";
 import type { IgniterStoreManager } from "../types/store.interface";
 import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
 import type { IgniterStoreRealtimeProcessor, IgniterStoreCacheProcessor } from "../types";
@@ -53,7 +54,7 @@ export type ErrorHandler = (
  * Internal state for the router builder.
  */
 interface RouterBuilderState<TContext, TPlugins> {
-  controllers: Map<string, IgniterControllerConfig<any>>;
+  controllers: Map<string, AnyIgniterControllerConfig>;
   middlewares: IgniterProcedure<TContext, any, any>[];
   errorHandler?: ErrorHandler;
   healthCheck?: { path: string };
@@ -61,6 +62,11 @@ interface RouterBuilderState<TContext, TPlugins> {
   rateLimit?: RateLimitOptions;
   onRequest?: OnRequestHook;
   onResponse?: OnResponseHook;
+  studio?: IgniterStudioHandler;
+  globalPageLayout?: IgniterPageLayoutComponent;
+  notFoundPage?: IgniterErrorPageComponent;
+  errorPage?: IgniterErrorPageComponent;
+  unauthorizedPage?: IgniterErrorPageComponent;
 }
 
 /**
@@ -104,7 +110,7 @@ interface RouterBuilderState<TContext, TPlugins> {
  */
 export class IgniterRouterBuilder<
   TContext extends object,
-  TControllers extends Record<string, IgniterControllerConfig<any>>,
+  TControllers extends Record<string, AnyIgniterControllerConfig>,
   TConfig extends object,
   TPlugins extends Record<string, any>,
   TDocs extends object,
@@ -130,10 +136,12 @@ export class IgniterRouterBuilder<
     store?: IgniterStoreManager;
     realtime?: IgniterStoreRealtimeProcessor;
     cache?: IgniterStoreCacheProcessor;
+    studio?: IgniterStudioHandler;
   } = {}) {
     this._state = {
       controllers: new Map(),
       middlewares: [],
+      studio: options.studio,
     };
     this._context = options.context ?? ({} as TContext);
     this._config = options.config ?? ({} as TConfig);
@@ -169,7 +177,7 @@ export class IgniterRouterBuilder<
    * router.addController('users', usersController)
    * ```
    */
-  addController<TKey extends string, TController extends IgniterControllerConfig<any>>(
+  addController<TKey extends string, TController extends AnyIgniterControllerConfig>(
     key: TKey,
     controller: TController,
   ): IgniterRouterBuilder<
@@ -314,6 +322,39 @@ export class IgniterRouterBuilder<
   }
 
   // ════════════════════════════════════════════════════════════════════════════
+  // STUDIO
+  // ════════════════════════════════════════════════════════════════════════════
+
+  /**
+   * Mount Igniter Studio on this router.
+   *
+   * Studio requests (UI + API under the Studio base path) are handled before
+   * the normal API pipeline. No manual Fetch-handler compose is required —
+   * `router.listen()` / `router.handler` route Studio automatically.
+   *
+   * Accepts any object that implements {@link IgniterStudioHandler}
+   * (typically the manager from `@igniter-js/studio`).
+   *
+   * @example
+   * ```typescript
+   * import { IgniterStudio } from '@igniter-js/studio'
+   *
+   * const studio = IgniterStudio.create().withStore(store).build()
+   *
+   * const router = igniter.router.create()
+   *   .withStudio(studio)
+   *   .addController('tasks', tasksController)
+   *   .build()
+   *
+   * await router.listen(3333)
+   * ```
+   */
+  withStudio(studio: IgniterStudioHandler): this {
+    this._state.studio = studio;
+    return this;
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
   // CORS
   // ════════════════════════════════════════════════════════════════════════════
 
@@ -378,6 +419,26 @@ export class IgniterRouterBuilder<
     return this;
   }
 
+  withGlobalPageLayout(layout: IgniterPageLayoutComponent): this {
+    this._state.globalPageLayout = layout;
+    return this;
+  }
+
+  withNotFoundPage(component: IgniterErrorPageComponent): this {
+    this._state.notFoundPage = component;
+    return this;
+  }
+
+  withErrorPage(component: IgniterErrorPageComponent): this {
+    this._state.errorPage = component;
+    return this;
+  }
+
+  withUnauthorizedPage(component: IgniterErrorPageComponent): this {
+    this._state.unauthorizedPage = component;
+    return this;
+  }
+
   // ════════════════════════════════════════════════════════════════════════════
   // BUILD
   // ════════════════════════════════════════════════════════════════════════════
@@ -397,6 +458,11 @@ export class IgniterRouterBuilder<
       rateLimit?: RateLimitOptions;
       onRequest?: OnRequestHook;
       onResponse?: OnResponseHook;
+      studio?: IgniterStudioHandler;
+      globalPageLayout?: IgniterPageLayoutComponent;
+      notFoundPage?: IgniterErrorPageComponent;
+      errorPage?: IgniterErrorPageComponent;
+      unauthorizedPage?: IgniterErrorPageComponent;
     };
   } {
     // Convert controllers Map to Record
@@ -412,6 +478,11 @@ export class IgniterRouterBuilder<
       rateLimit: this._state.rateLimit as any,
       onRequest: this._state.onRequest as any,
       onResponse: this._state.onResponse as any,
+      studio: this._state.studio,
+      globalPageLayout: this._state.globalPageLayout,
+      notFoundPage: this._state.notFoundPage,
+      errorPage: this._state.errorPage,
+      unauthorizedPage: this._state.unauthorizedPage,
     };
 
     // Create the base router - cast docs to satisfy DocsConfig constraint
@@ -467,6 +538,7 @@ export function createRouterBuilder<
   store?: IgniterStoreManager;
   realtime?: IgniterStoreRealtimeProcessor;
   cache?: IgniterStoreCacheProcessor;
+  studio?: IgniterStudioHandler;
 }): IgniterRouterBuilder<TContext, {}, TConfig, TPlugins, TDocs> {
   return new IgniterRouterBuilder(options);
 }

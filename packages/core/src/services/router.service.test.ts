@@ -21,7 +21,10 @@ const createRouter = (withTelemetry = false, withDocs = false) => {
   const telemetry = withTelemetry
     ? {
         emit: vi.fn(),
-        session: () => ({ run: telemetryRun }),
+        session: () => ({
+          run: telemetryRun,
+          id: () => ({ emit: vi.fn() }),
+        }),
       }
     : undefined;
 

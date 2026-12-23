@@ -5,9 +5,47 @@ import type { RequestProcessorConfig } from "../types/request.processor";
 import type { IgniterRouter, IgniterLogger } from "../types";
 import type { IgniterPluginManager } from "../services/plugin.service";
 import type { IgniterCoreTelemetryManager } from "../types/telemetry.interface";
-import { getRequestIp, parseDeviceFromUserAgent } from "../utils/request";
+import { getRequestIp, parseDeviceFromUserAgent, generateRequestId } from "../utils/request";
 import { resolveGeo } from "../utils/geo";
 import type { IgniterRequestDevice, IgniterRequestGeo } from "../types/realtime.interface";
+import type {
+  HTTPMethod,
+  IgniterCacheApi,
+  IgniterRealtimeApi,
+  IgniterTelemetrySession,
+} from "../types/action.interface";
+import type { IgniterStoreCacheProcessor } from "../services/cache.processor";
+import type { IgniterStoreRealtimeProcessor } from "../services/realtime.service";
+
+/**
+ * Public handler context passed to action handlers, page renders, and aligned APIs.
+ * `context` is the application context (services, procedure outputs) — never ProcessedContext.
+ */
+export type HandlerInvocationContext<
+  TContext = any,
+  TPlugins = Record<string, any>,
+> = {
+  request: {
+    id: string;
+    method: HTTPMethod;
+    path: string;
+    params: Record<string, any>;
+    headers: Headers;
+    cookies: IgniterCookie;
+    ip?: string;
+    device?: IgniterRequestDevice;
+    geo?: IgniterRequestGeo;
+    body: any;
+    query: Record<string, any>;
+    raw: Request;
+  };
+  context: TContext;
+  plugins: TPlugins;
+  response: IgniterResponseProcessor<TContext>;
+  realtime?: IgniterRealtimeApi;
+  cache?: IgniterCacheApi;
+  telemetry?: IgniterTelemetrySession;
+};
 
 /**
  * Represents the processed request data
@@ -425,5 +463,71 @@ export class ContextBuilderProcessor {
       });
       return {};
     }
+  }
+
+  /**
+   * Maps internal ProcessedContext to the public handler context shape.
+   * Used by action handlers and page renders so consumers always receive `context`, not `$context`.
+   */
+  static toHandlerContext<
+    TContext = any,
+    TPlugins = Record<string, any>,
+  >(options: {
+    processed: ProcessedContext<TContext, TPlugins>;
+    request: Request;
+    method?: HTTPMethod;
+    requestId?: string;
+    telemetry?: IgniterCoreTelemetryManager | null;
+    realtime?: IgniterStoreRealtimeProcessor;
+    cache?: IgniterStoreCacheProcessor;
+    response?: IgniterResponseProcessor<TContext>;
+  }): HandlerInvocationContext<TContext, TPlugins> {
+    const {
+      processed,
+      request,
+      method = processed.request.method as HTTPMethod,
+      telemetry,
+      realtime,
+      cache,
+      response = processed.response,
+    } = options;
+
+    const requestId = options.requestId ?? generateRequestId();
+    const telemetrySession =
+      typeof telemetry?.session === "function"
+        ? telemetry.session().id(requestId)
+        : undefined;
+
+    const realtimeApi =
+      typeof realtime?.$api === "function"
+        ? (realtime.$api() as IgniterRealtimeApi)
+        : undefined;
+    const cacheApi =
+      typeof cache?.$api === "function"
+        ? (cache.$api() as IgniterCacheApi)
+        : undefined;
+
+    return {
+      request: {
+        id: requestId,
+        method,
+        path: processed.request.path,
+        params: processed.request.params,
+        headers: processed.request.headers,
+        cookies: processed.request.cookies,
+        ip: processed.request.ip,
+        device: processed.request.device,
+        geo: processed.request.geo,
+        body: processed.request.body,
+        query: processed.request.query,
+        raw: request,
+      },
+      context: processed.$context,
+      plugins: processed.$plugins,
+      response,
+      realtime: realtimeApi,
+      cache: cacheApi,
+      telemetry: telemetrySession,
+    };
   }
 }

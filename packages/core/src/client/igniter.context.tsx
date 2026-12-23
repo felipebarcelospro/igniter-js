@@ -631,6 +631,7 @@ export function IgniterProvider<TContext extends () => Promise<any> | any>({
   }, [listeners]);
 
   return (
+    // @ts-expect-error - Expected
     <IgniterContext.Provider value={contextValue}>
       {children}
     </IgniterContext.Provider>

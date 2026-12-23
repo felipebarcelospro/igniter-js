@@ -1,4 +1,8 @@
-import type { IgniterControllerBaseAction, IgniterControllerConfig } from "../types";
+import type {
+  IgniterControllerBaseAction,
+  IgniterControllerConfig,
+} from "../types";
+import type { IgniterControllerBasePage } from "../types/page.interface";
 
 /**
  * Creates a controller configuration for the Igniter Framework.
@@ -30,9 +34,13 @@ import type { IgniterControllerBaseAction, IgniterControllerConfig } from "../ty
  * ```
  */
 export const createIgniterController = <
-  TControllerActions extends Record<string, IgniterControllerBaseAction>
+  TControllerActions extends Record<string, IgniterControllerBaseAction>,
+  TControllerPages extends Record<string, IgniterControllerBasePage> = Record<
+    string,
+    never
+  >,
 >(
-  config: IgniterControllerConfig<TControllerActions>
+  config: IgniterControllerConfig<TControllerActions, TControllerPages>,
 ) => {
-  return config as IgniterControllerConfig<TControllerActions>;
+  return config as IgniterControllerConfig<TControllerActions, TControllerPages>;
 };

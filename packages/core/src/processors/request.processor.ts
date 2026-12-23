@@ -1,4 +1,4 @@
-import { addRoute, createRouter, type RouterContext } from "rou3";
+import { IgniterHttpEngine } from "../http/igniter-http.engine";
 import { IgniterError } from "../error";
 import { IgniterResponseProcessor } from "./response.processor";
 import { parseURL } from "../utils/url";
@@ -21,6 +21,8 @@ import { RouteResolverProcessor } from "./route-resolver.processor";
 import type { ProcessedContext } from "./context-builder.processor";
 import { ContextBuilderProcessor } from "./context-builder.processor";
 import { MiddlewareExecutorProcessor } from "./middleware-executor.processor";
+import { PageProcessor } from "./page.processor";
+import { CacheResponseProcessor } from "./cache-response.processor";
 import { ErrorHandlerProcessor } from "./error-handler.processor";
 import { BodyParserProcessor } from "./body-parser.processor";
 import { IgniterPluginManager } from "../services/plugin.service";
@@ -62,10 +64,9 @@ export class RequestProcessor<
 > implements RequestProcessorInterface<TRouter, TConfig> {
   public plugins: Map<string, any>;
   public config: TConfig;
-  public router: RouterContext<
-    IgniterAction<any, any, any, any, any, any, any, any, any, any>
-  >;
+  public engine: IgniterHttpEngine;
   public pluginManager?: IgniterPluginManager<any>;
+  private pageProcessor: PageProcessor<TRouter, TConfig>;
   private logger?: IgniterLogger;
   private builderMiddlewares: IgniterProcedure<any, any, any>[] = [];
 
@@ -85,11 +86,8 @@ export class RequestProcessor<
     // Pre-instantiate builder middlewares to preserve state (e.g., Rate Limiting)
     this.initializeBuilderMiddlewares();
 
-    // Initialize router with async plugin registration
-    this.router =
-      createRouter<
-        IgniterAction<any, any, any, any, any, any, any, any, any, any>
-      >();
+    this.engine = new IgniterHttpEngine();
+    this.pageProcessor = new PageProcessor(this.config, this.logger);
 
     this.logger?.debug("Request processor instantiated", {
       controllersCount: Object.keys(this.config.controllers).length,
@@ -135,7 +133,7 @@ export class RequestProcessor<
       await this.registerPlugins();
 
       // Then register all routes (controllers + plugins)
-      this.registerRoutes();
+      this.registerHttpRoutes();
 
       this.logger?.debug("Request processor initialized", {
         hasPluginManager: !!this.pluginManager,
@@ -222,19 +220,20 @@ export class RequestProcessor<
    * Registers all routes (controllers + plugins) into the router.
    * Creates a routing table based on controller and plugin configurations.
    */
-  private registerRoutes(): void {
+  private registerHttpRoutes(): void {
     const basePATH =
       this.config.basePATH || process.env.IGNITER_APP_BASE_PATH || "/api/v1";
+    const pageBase = this.config.pageBase ?? "/";
 
-    this.logger?.debug("Registering routes", { basePATH });
+    this.logger?.debug("Registering routes", { basePATH, pageBase });
     let routeCount = 0;
+    let pageCount = 0;
 
-    // Register application controllers and actions
     for (const [controllerKey, controller] of Object.entries(
       this.config.controllers,
-    ) as [string, IgniterControllerConfig<any>][]) {
+    ) as [string, IgniterControllerConfig<any, any>][]) {
       for (const [actionKey, endpoint] of Object.entries(
-        controller.actions,
+        controller.actions ?? {},
       ) as [
         string,
         IgniterAction<any, any, any, any, any, any, any, any, any, any>,
@@ -246,13 +245,26 @@ export class RequestProcessor<
         };
 
         const path = parseURL(basePATH, controller.path, endpoint.path);
-        addRoute(this.router, endpoint.method, path, endpoint);
+        this.engine.registerAction(endpoint.method, path, endpoint);
         routeCount++;
+      }
+
+      for (const [pageKey, page] of Object.entries(
+        (controller.pages ?? {}) as Record<string, NonNullable<IgniterControllerConfig<any, any>["pages"]>[string]>,
+      )) {
+        page.$meta = {
+          controller: controllerKey,
+          page: pageKey,
+          pathKey: `${controllerKey}.${pageKey}`,
+        };
+
+        const path = parseURL(pageBase, controller.path, page.path);
+        this.engine.registerPage(path, page);
+        pageCount++;
       }
     }
 
-    // Log each registered route
-    this.logger?.debug("All application routes registered", { routeCount });
+    this.logger?.debug("All application routes registered", { routeCount, pageCount });
 
     // Register plugin routes if PluginManager exists
     if (this.pluginManager) {
@@ -283,7 +295,7 @@ export class RequestProcessor<
       $Caller: async () => ({}),
       $Infer: {} as any,
     };
-    addRoute(this.router, "GET", sseEndpoint, sseAction);
+    this.engine.registerAction("GET", sseEndpoint, sseAction);
 
     this.logger?.debug("Registered central SSE endpoint", { sseEndpoint });
     this.logger?.debug("Route registration completed", {
@@ -367,8 +379,7 @@ export class RequestProcessor<
               $Infer: {} as any,
             };
 
-            addRoute(
-              this.router,
+            this.engine.registerAction(
               actionConfig.method,
               pluginPath,
               wrappedAction,
@@ -599,7 +610,7 @@ export class RequestProcessor<
       }
 
       const routeResult = RouteResolverProcessor.resolve(
-        this.router,
+        this.engine,
         method,
         path,
         this.logger,
@@ -607,10 +618,13 @@ export class RequestProcessor<
       );
 
       if (!routeResult.success) {
-        let response = new Response(null, {
-          status: routeResult.error!.status,
-          statusText: routeResult.error!.statusText,
-        });
+        const isApiPath = path === basePATH || path.startsWith(`${basePATH}/`);
+        let response = isApiPath
+          ? new Response(null, {
+              status: routeResult.error!.status,
+              statusText: routeResult.error!.statusText,
+            })
+          : await this.pageProcessor.renderNotFound();
 
         // Apply CORS headers to 404/error responses if configured
         if (this.config.$builder?.cors) {
@@ -641,6 +655,23 @@ export class RequestProcessor<
             "ctx.response.type": "raw",
           },
         });
+
+        this.logResponse(request, response, startTime);
+        return response;
+      }
+
+      if (routeResult.type === "page" && routeResult.page) {
+        const response = await this.pageProcessor.process(
+          request,
+          routeResult,
+          context,
+          startTime,
+          telemetry,
+        );
+
+        if (this.config.$builder?.onResponse) {
+          await this.config.$builder.onResponse(response, request);
+        }
 
         this.logResponse(request, response, startTime);
         return response;
@@ -905,8 +936,6 @@ export class RequestProcessor<
       throw validationError; // Re-throw to be handled by the main error handler
     }
 
-    this.logger?.debug("Executing action handler function");
-
     const actionType =
       handler.type ?? (handler.method === "GET" ? "query" : "mutation");
     const actionPathKey = handler.$meta?.pathKey ?? context.request.path;
@@ -919,61 +948,80 @@ export class RequestProcessor<
       "ctx.action.middleware_count": handler.use?.length ?? 0,
     };
 
-    telemetry?.emit("igniter.core.action.execute.started", {
-      level: "debug",
-      attributes: actionAttributes,
-    });
-
-    // Execute handler with proper context structure
-    this.logger?.debug("Initializing response processor");
-
-    // Use the existing response processor from context, ensuring state persistence
     const responseProcessor = context.response;
 
-    // Update processor with telemetry and logging context if available
     // @ts-ignore - Valid private access for internal wiring
     if (this.logger) responseProcessor._logger = this.logger;
     // @ts-ignore
     if (telemetry) responseProcessor._telemetry = telemetry;
 
-    const realtimeApi = this.config.realtime?.$api() as any;
-    const cacheApi = this.config.cache?.$api() as any;
+    responseProcessor.bindCacheContext({
+      cache: this.config.cache,
+      store: this.config.store,
+      context: context.$context,
+      logger: this.logger,
+      telemetry,
+      request: {
+        path: context.request.path,
+        params: context.request.params,
+        query: context.request.query,
+      },
+      action: {
+        pathKey: actionPathKey,
+      },
+    });
 
     const actionStartTime = Date.now();
 
-    // Generate unique request ID for this request
+    if (context.request.method === "GET" && this.config.cache) {
+      const cachedResponse = await CacheResponseProcessor.tryGet({
+        cache: this.config.cache,
+        pathKey: actionPathKey,
+        params: context.request.params,
+        query: context.request.query,
+        scopes: responseProcessor.getCacheScopeKeys(),
+        telemetry,
+      });
+
+      if (cachedResponse) {
+        this.logger?.debug("Serving cached action response", {
+          pathKey: actionPathKey,
+        });
+
+        telemetry?.emit("igniter.core.action.execute.success", {
+          level: "debug",
+          attributes: {
+            ...actionAttributes,
+            "ctx.action.duration_ms": Date.now() - actionStartTime,
+          },
+        });
+
+        return cachedResponse;
+      }
+    }
+
+    telemetry?.emit("igniter.core.action.execute.started", {
+      level: "debug",
+      attributes: actionAttributes,
+    });
+
+    this.logger?.debug("Executing action handler function");
+
     const requestId = generateRequestId();
 
-    // Create telemetry session for this request
-    const telemetrySession = telemetry?.session().id(requestId);
-
     try {
-      // Initialize response processor or reuse existing one to preserve middleware changes
-      // const responseProcessor = context.response; // Removed shadowing
-
-      // Execute handler with proper IgniterActionContext structure
-      const response = await handler.handler({
-        request: {
-          id: requestId,
-          method: context.request.method as HTTPMethod,
-          path: context.request.path,
-          params: context.request.params,
-          headers: context.request.headers,
-          cookies: context.request.cookies,
-          ip: context.request.ip,
-          device: context.request.device,
-          geo: context.request.geo,
-          body: context.request.body,
-          query: context.request.query,
-          raw: context.request.raw,
-        },
-        context: context.$context,
-        plugins: context.$plugins,
+      const handlerContext = ContextBuilderProcessor.toHandlerContext({
+        processed: context,
+        request: context.request.raw,
+        method: context.request.method as HTTPMethod,
+        requestId,
+        telemetry,
+        realtime: this.config.realtime,
+        cache: this.config.cache,
         response: responseProcessor,
-        realtime: realtimeApi,
-        cache: cacheApi,
-        telemetry: telemetrySession,
       });
+
+      const response = await handler.handler(handlerContext);
 
       telemetry?.emit("igniter.core.action.execute.success", {
         level: "debug",
