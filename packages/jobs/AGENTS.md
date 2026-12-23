@@ -1,7 +1,7 @@
 # AGENTS.md - @igniter-js/jobs
 
 > **Last Updated:** 2026-06-02
-> **Version:** 0.1.15
+> **Version:** 0.3.0
 > **Goal:** Complete operational manual for Code Agents maintaining and consuming the @igniter-js/jobs package.
 
 ---
@@ -717,6 +717,9 @@ const adapter = IgniterJobsBullMQAdapter.create({
 ---
 
 ## VII. MAINTENANCE CHANGELOG
+
+### Version 0.3.0 (2026-12-22)
+- Bundled the BullMQ 6 adapter, typed the whole builder chain and hardened every backend. See `CHANGELOG.md`.
 
 ### Version 0.1.15 (2026-06-02)
 - Current version. All features documented.

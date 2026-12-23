@@ -1,14 +1,6 @@
 # Changelog - @igniter-js/jobs
 
-## 1.0.0-alpha.0
-
-### Patch Changes
-
-- Updated dependencies
-  - @igniter-js/core@*
-  - @igniter-js/adapter-bullmq@1.0.0-alpha.0
-
-## Unreleased
+## 0.3.0 — 2026-12-22
 
 - Update `bunqueue` to `^2.10.2`. The Bun SQLite adapter now requires Bun `>= 1.4.0`.
 - Fix `isFinalAttempt` never being `true` in the Bun SQLite adapter.
@@ -48,4 +40,15 @@
 - Emit the documented worker, queue, cron and `job.retrying` telemetry events.
 - Bun SQLite: fix live stream events lost within the same millisecond, `obliterate()` leaving the queue without handlers, cron `startDate`/`endDate` ignored, schedule rules ignoring the timezone, `search()` with a single status, stream subscriptions kept alive after `shutdown()`, and stream events left behind by `remove()`.
 - Memory: run jobs up to the worker concurrency, wait for active jobs on `close()`, call `onFailure` on every attempt, start `attemptsMade` at `0`, and fix delayed jobs running twice after `promote()`, being stuck after a pause, or being duplicated by `jobId`, and apply `removeOnComplete` and `removeOnFail`. Failing hooks no longer fail the job.
+
+## 1.0.0-alpha.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @igniter-js/core@*
+  - @igniter-js/adapter-bullmq@1.0.0-alpha.0
+
+## 0.1.0
+
 - Bootstrap package scaffolding and initial structure for builders, adapters, and types.

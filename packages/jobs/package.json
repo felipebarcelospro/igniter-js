@@ -1,6 +1,6 @@
 {
   "name": "@igniter-js/jobs",
-  "version": "0.1.15",
+  "version": "0.3.0",
   "description": "Type-safe jobs and workers for Igniter.js with BullMQ, Bun SQLite, and mock adapters",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
