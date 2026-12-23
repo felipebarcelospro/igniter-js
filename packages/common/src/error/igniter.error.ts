@@ -3,11 +3,17 @@ import type { IgniterLogger } from "../types/logger.interface";
 /**
  * Custom error class for Igniter.js.
  * Provides structured error handling with optional logger integration.
+ *
+ * Generics are additive (`TCode`/`TDetails` default to `string`/`unknown`) so
+ * existing call sites remain compatible while callers can narrow on `code`.
  */
-export class IgniterError extends Error {
-  public readonly code: string;
+export class IgniterError<
+  TCode extends string = string,
+  TDetails = unknown,
+> extends Error {
+  public readonly code: TCode;
   public readonly statusCode: number;
-  public readonly details?: unknown;
+  public readonly details?: TDetails;
   public readonly metadata?: Record<string, unknown>;
   public readonly causer?: string;
   public readonly cause?: Error;
@@ -24,10 +30,10 @@ export class IgniterError extends Error {
     cause,
   }: {
     message: string;
-    code: string;
+    code: TCode;
     statusCode?: number;
     causer?: string;
-    details?: unknown;
+    details?: TDetails;
     metadata?: Record<string, unknown>;
     logger?: IgniterLogger;
     cause?: Error;

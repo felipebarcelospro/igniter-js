@@ -68,11 +68,12 @@ Design constraints:
 
 ### Method: `new IgniterError(...)`
 
-1. **Argument assignment:** copies `message`, `code`, `statusCode`, `details`, `metadata`, `causer`, `cause` into instance fields.
-2. **Defaults:** `statusCode` defaults to `500` if not provided.
-3. **Stack capture:** stores `stackTrace` from native `Error` stack.
-4. **Logger integration (optional):** if `logger` is provided, calls `logger.error(this.message, { statusCode, code, details, metadata, stackTrace })`.
-5. **No side effects beyond logging** and property assignment.
+1. **Generics (additive):** `IgniterError<TCode extends string = string, TDetails = unknown>` — defaults preserve existing call sites; callers can narrow on `error.code`.
+2. **Argument assignment:** copies `message`, `code`, `statusCode`, `details`, `metadata`, `causer`, `cause` into instance fields.
+3. **Defaults:** `statusCode` defaults to `500` if not provided.
+4. **Stack capture:** stores `stackTrace` from native `Error` stack.
+5. **Logger integration (optional):** if `logger` is provided, calls `logger.error(this.message, { statusCode, code, details, metadata, stackTrace })`.
+6. **No side effects beyond logging** and property assignment.
 
 ### Method: `IgniterError.toJSON()`
 
