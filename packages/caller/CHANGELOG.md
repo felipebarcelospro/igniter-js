@@ -2,6 +2,73 @@
 
 All notable changes to this package will be documented in this file.
 
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.2.0 — 2026-07-20
+
+Major release: React client rewrite, response adapters, schema fidelity, and production type/test gates.
+
+### Added
+
+- **Response adapters** via `.withAdapter()`:
+  - Default identity adapter keeps wire bodies unchanged.
+  - `IgniterCallerCoreAdapter.create()` (`@igniter-js/caller/adapters`) unwraps Igniter.js `{ data, error }` envelopes into typed `result.data` and domain/framework `result.error.code`.
+- **Schema endpoint fields:** `body`, `query`, `headers`, and `meta` on OpenAPI-style schema maps; `.query()` on the request builder; URL path/query split; `validateQuery`; auto-`FormData` for `z.file()`; `OPTIONS` method; endpoint `meta` defaults (e.g. `staleTime` for React queries).
+- **Discriminated execute envelopes** with typed success/error narrowing (`ok` / `data` / `error`).
+- **React client (`@igniter-js/caller/client`) v2:**
+  - Single-caller `IgniterCallerProvider` + `useIgniterCaller<TCaller, TSession>()`.
+  - Reduce API from schema `tags` + `operationId` (`api.users.list.useQuery()`), with path fallback (`api.get('/x').useQuery()`).
+  - Typed **session** (`resolve` + `strategy` + optional Standard Schema), **request** overlay (`api.request.set`), and **`api.reset({ scope })`**.
+  - `api.useSession()` for session observation (`data` / `error` / `isLoading` / `set` / `refresh` / `clear`).
+  - Discriminated Provider `onEvent` plus shortcuts (`onQueryError`, `onSessionError`, …).
+  - Cache correctness: dedupe, GC, abort, race safety, structural sharing, suspense, optimistic mutations, `select` / `prefetch` / `keepPreviousData`, optional multi-tab persistence.
+- **`getAdapter()`** on `IgniterCallerManager` and **`InferCallerAdapter`** so React hooks mirror `execute()` unwrap/error typing when using `IgniterCallerCoreAdapter`.
+- **Production test gate:** `npm test` runs Vitest (including RTL/jsdom hook specs) then `tsc --noEmit` so `expectTypeOf` suites are enforced.
+
+### Changed
+
+- React Provider is **single-caller** only (`caller` prop); multi-caller `callers` map removed.
+- Provider auth/transport configuration is **`session`** (not `config` / `context` / `contextOptions`).
+- Client surface uses **`session` / `request` / `reset({ scope })` / `useSession`** instead of `config` / `invalidateAll` / `clear` / `refreshContext`.
+- Mutation hook renamed: **`useMutate` → `useMutation`**.
+- Builder `.build()` returns `IgniterCallerManager` directly (no `DeepPrettify` / `Prettify` wrappers) so adapter identity and hook inference stay intact.
+- Package version bumped to **0.2.0**; docs (`README.md`, `AGENTS.md`) aligned with the Session + Events + adapter APIs.
+
+### Breaking
+
+- `@igniter-js/caller/client`: remove multi-caller Provider map; remove Provider `config` / `context` / `contextOptions`; remove client `config` / `invalidateAll` / `clear` / `refreshContext`; rename `useMutate` → `useMutation`; `useIgniterCaller` now takes a second generic for session typing.
+- Call sites that wrapped or depended on `Prettify`/`DeepPrettify` inference from caller should use the manager/adapter types directly.
+
+### Migration (React client)
+
+```tsx
+// Before
+<IgniterCallerProvider callers={{ api }} config={…} context={…} />
+const api = useIgniterCaller();
+api.invalidateAll();
+api.users.create.useMutate();
+
+// After
+<IgniterCallerProvider
+  caller={apiManager}
+  session={{ strategy: 'ttl', resolve: async () => ({ … }) }}
+  onEvent={(e) => { /* … */ }}
+/>
+const api = useIgniterCaller<AppCaller, AppSession>();
+api.reset({ scope: 'cache' });
+api.users.create.useMutation();
+```
+
+For Igniter.js backends, pair schemas with the core adapter so hooks and `execute()` share unwrapped `data` / typed errors:
+
+```ts
+IgniterCaller.create()
+  .withSchemas(schemas)
+  .withAdapter(IgniterCallerCoreAdapter.create())
+  .build();
+```
+
 ## 0.1.3
 
 ### Added

@@ -1,7 +1,7 @@
 # AGENTS.md - @igniter-js/caller
 
-> **Last Updated:** 2026-06-02  
-> **Version:** 0.1.58  
+> **Last Updated:** 2026-07-20  
+> **Version:** 0.2.0  
 > **Goal:** Complete operational manual for Code Agents maintaining and developing the HTTP client package.
 
 ---
@@ -24,6 +24,8 @@
 
 5. **Schema Validation Overhead:** Integrating runtime schema validation (Zod, Valibot, etc.) requires custom middleware.
 
+6. **Wire Envelope DX:** Igniter.js APIs return `{ data, error }` envelopes on the wire. Without adaptation, consumers must access `result.data.data` on success and deeply nested `error.data.code` on failure.
+
 ### 1.2 Design Philosophy
 
 The package follows these core principles:
@@ -37,6 +39,8 @@ The package follows these core principles:
 - **Immutability First:** Builders use the immutable state pattern, preventing accidental mutation during request construction.
 
 - **Schema Agnostic:** Supports any `StandardSchemaV1` implementation (Zod v4+, Valibot, ArkType, etc.).
+
+- **Wire vs Adapted Responses:** OpenAPI/wire schemas describe transport bodies. Optional **response adapters** remap validated wire bodies into the `execute()` DX (unwrap success payloads, surface domain error codes).
 
 - **Zero Runtime Dependency:** No external HTTP libraries—just `fetch` and `AbortController`.
 
@@ -70,16 +74,27 @@ The source code is organized into clear functional domains. This section maps ev
 ```
 packages/caller/src/
 ├── index.ts                    # Main entry point barrel
+├── adapters/                   # Response + store adapters (subpath export)
+│   ├── index.ts               # Adapters barrel (`@igniter-js/caller/adapters`)
+│   ├── identity.adapter.ts    # Default identity adapter (wire passthrough)
+│   ├── mock.adapter.ts        # Mock store adapter for tests
+│   └── igniter/               # Igniter.js core response adapter
+│       ├── igniter.adapter.ts
+│       ├── igniter.adapter.types.ts
+│       ├── igniter.adapter.spec.ts  # Runtime + type contract tests (sample-api)
+│       └── fixtures/sample-api/     # Internal OpenAPI-aligned fixture
 ├── builders/                   # Builder pattern implementations
 │   ├── index.ts               # Builder exports barrel
 │   ├── main.builder.ts         # IgniterCallerBuilder (package initializer)
-│   ├── main.builder.spec.ts    # Builder type inference tests
+│   ├── main.builder.spec.ts    # Builder + schema cascade type tests
 │   ├── mock.builder.ts         # IgniterCallerMockBuilder (typed mocks)
 │   ├── mock.builder.spec.ts    # Mock builder tests
 │   ├── request.builder.ts      # IgniterCallerRequestBuilder (request lifecycle)
+│   ├── request.builder.spec.ts # Request builder tests (colocated)
 │   ├── schema.builder.ts       # IgniterCallerSchema (schema registry builder)
 │   ├── schema.builder.spec.ts  # Schema builder tests
-│   └── schema-path.builder.ts # IgniterCallerSchemaPathBuilder (path+methods)
+│   ├── schema-path.builder.ts  # IgniterCallerSchemaPathBuilder (path+methods)
+│   └── schema-path.builder.spec.ts
 ├── client/                    # React client layer (Provider + hooks)
 │   ├── index.ts               # React client entrypoint barrel
 │   ├── builders/              # Provider + hook factories
@@ -94,6 +109,7 @@ packages/caller/src/
 │   ├── mock.ts                # IgniterCallerMockManager (typed mock runtime)
 │   ├── mock.spec.ts           # Mock manager tests
 │   └── events.ts             # IgniterCallerEvents (global event emitter)
+│   └── events.spec.ts         # Event emitter tests
 ├── errors/                    # Error handling
 │   ├── index.ts               # Error exports barrel
 │   └── caller.error.ts        # IgniterCallerError class
@@ -101,6 +117,7 @@ packages/caller/src/
 │   └── index.ts              # IgniterCallerTelemetryEvents registry
 ├── types/                     # Type definitions (pure contracts)
 │   ├── index.ts               # Type exports barrel
+│   ├── adapter.ts             # IgniterCallerResponseAdapter + AdaptSuccess/AdaptErrorBodies
 │   ├── builder.ts             # Builder state and params types
 │   ├── events.ts              # Event callback and pattern types
 │   ├── http.ts               # HTTP method constants
@@ -112,7 +129,8 @@ packages/caller/src/
 │   ├── retry.ts             # Retry configuration types
 │   ├── schema-builder.ts     # Schema builder helper types
 │   ├── schemas.ts           # Schema map and endpoint types
-│   └── store.ts             # Store adapter types
+│   ├── store.ts             # Store adapter types
+│   └── utils.ts             # Shared type helpers (`Input`, `DeepPartial`, path helpers)
 └── utils/                     # Utility functions
     ├── index.ts               # Utility exports barrel
     ├── body.ts               # Body normalization utilities
@@ -121,6 +139,8 @@ packages/caller/src/
     ├── cache.spec.ts         # Cache utility tests
     ├── schema.ts             # Schema matching and validation
     ├── schema.spec.ts        # Schema utility tests
+    ├── response-envelope.ts  # execute() ok/data/error helpers + HTTP error mapping
+    ├── response-envelope.spec.ts
     ├── testing.ts            # Testing helpers
     ├── testing.spec.ts       # Testing utility tests
     ├── url.ts               # URL construction utilities
@@ -133,22 +153,38 @@ packages/caller/src/
 
 | File                     | Responsibility                                                                                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `main.builder.ts`        | `IgniterCallerBuilder` class - package initialization with immutable state accumulation. Handles baseURL, headers, cookies, interceptors, store, schemas, and telemetry configuration.     |
+| `main.builder.ts`        | `IgniterCallerBuilder` class - package initialization with immutable state accumulation. Handles baseURL, headers, cookies, interceptors, store, schemas, **response adapter**, and telemetry configuration.     |
 | `mock.builder.ts`        | `IgniterCallerMockBuilder` class - typed mock registry builder for schema-driven mocks.                                                                                                    |
 | `request.builder.ts`     | `IgniterCallerRequestBuilder` class - per-request builder. Manages request lifecycle including URL, body, params, headers, timeout, cache, retry, fallback, and response type.             |
 | `schema.builder.ts`      | `IgniterCallerSchema` class - schema registry builder with `$Infer` type helpers and `get` runtime helpers. Prevents duplicate keys and paths.                                             |
-| `schema-path.builder.ts` | `IgniterCallerSchemaPathBuilder` class - path-first fluent API for defining HTTP methods (GET, POST, PUT, PATCH, DELETE, HEAD) on a path. Provides `ref()` helper for registry references. |
+| `schema-path.builder.ts` | `IgniterCallerSchemaPathBuilder` class - path-first fluent API for defining HTTP methods (GET, POST, PUT, PATCH, DELETE, HEAD, **OPTIONS**) on a path. Provides `ref()` helper for registry references. |
+
+#### 2.1.1 Adapters Directory (`src/adapters/`)
+
+**Purpose:** Pluggable adapters exported via `@igniter-js/caller/adapters`.
+
+| File / Folder | Responsibility |
+| ------------- | -------------- |
+| `identity.adapter.ts` | `IgniterCallerIdentityAdapter` — default wire passthrough (`kind: 'identity'`). Used when no `.withAdapter()` is configured. |
+| `mock.adapter.ts` | `MockCallerStoreAdapter` — in-memory store adapter for cache tests. |
+| `igniter/igniter.adapter.ts` | `IgniterCallerCoreAdapter` — unwraps Igniter.js `{ data, error }` envelopes (`kind: 'igniter-core'`). |
+| `igniter/igniter.adapter.types.ts` | Type-level helpers: `UnwrapIgniterSuccess`, `MapIgniterErrorEnvelope`, domain error distribution. |
+| `igniter/igniter.adapter.spec.ts` | Exhaustive runtime + `expectTypeOf` contract tests against `fixtures/sample-api`. |
+| `igniter/fixtures/sample-api/` | Internal fixture mirroring CLI-generated callers (not published). |
 
 #### 2.2 Client Directory (`src/client/`)
 
-**Purpose:** React-specific layer that provides Provider + hooks for multiple callers.
+**Purpose:** Single-caller React layer with reduce API (`resource.operationId`), path fallback, managers, and static utils.
 
-| Folder/File          | Responsibility                                                                                          |
-| -------------------- | -------------------------------------------------------------------------------------------------------- |
-| `builders/`          | `IgniterCallerProvider`, `useIgniterCaller`, and hook factories for `useQuery`/`useMutate`.            |
-| `interfaces/`        | Client-only types for config, hooks, context, and the wrapper client API.                              |
-| `utils/`             | Client-only helpers (query keys, in-memory cache, cookie header merge).                                |
-| `index.ts`           | Client entrypoint barrel used by `@igniter-js/caller/client`.                                          |
+| Folder/File | Responsibility |
+| ----------- | -------------- |
+| `builders/` | `IgniterCallerProvider`, `useIgniterCaller`, client proxy, operations tree, hook factories (`useQuery`/`useMutation`/`useSuspenseQuery`). RTL specs: `*.builder.spec.tsx`. |
+| `managers/` | Business logic: cache (dedupe/GC/race), query, mutation, session, request overlay, events, persistence, visibility — each with unit specs. |
+| `utils/` | Static helper classes: query keys, cookies, casing, structural share, operations index. |
+| `interfaces/` | Client-only types: `client`, `hooks`, `operations`, `provider`, `session`, `request`, `events`, `persistence`, `context`, `config` (transport re-exports). |
+| `test/` | Shared RTL helpers (`render-caller.tsx`) for Provider/hooks integration tests. |
+| `index.ts` | Client entrypoint barrel used by `@igniter-js/caller/client`. |
+| `*.types.spec.ts` | Compile-time suites gated by `tsc` via `npm test` (`client.types`, `sample-api.types`, `session.types`). |
 
 #### 2.3 Core Directory (`src/core/`)
 
@@ -156,7 +192,7 @@ packages/caller/src/
 
 | File         | Responsibility                                                                                                                                                                                                         |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manager.ts` | `IgniterCallerManager` class - the main HTTP client runtime. Creates request builders, executes direct requests, manages global event emission, and provides static methods for cache invalidation and batch requests. |
+| `manager.ts` | `IgniterCallerManager` class - the main HTTP client runtime. Creates request builders, executes direct requests, manages global event emission, exposes `getSchemas()` / `getAdapter()` for React client inference, and provides static methods for cache invalidation and batch requests. |
 | `mock.ts`    | `IgniterCallerMockManager` class - resolves typed mock handlers for schema-driven testing and mock-enabled execution.                                                                                                   |
 | `events.ts`  | `IgniterCallerEvents` class - global event emitter supporting exact URL matches and RegExp patterns. Handles listener registration, cleanup, and error-safe emission.                                                  |
 
@@ -169,14 +205,15 @@ packages/caller/src/
 | `builder.ts`        | `IgniterCallerBuilderState` (builder state), `IgniterCallerRequestBuilderParams` (request builder constructor params), `IgniterCallerMethodRequestBuilder` (public builder type).                                                                                                                                                                                    |
 | `events.ts`         | `IgniterCallerEventCallback` (listener signature), `IgniterCallerUrlPattern` (string or RegExp).                                                                                                                                                                                                                                                                     |
 | `http.ts`           | `IgniterCallerHttpMethod` union type.                                                                                                                                                                                                                                                                                                                                |
-| `infer.ts`          | Type inference helpers: `InferSuccessResponse`, `GetEndpoint`, `InferResponse`, `TypedRequestBuilder`.                                                                                                                                                                                                                                                               |
+| `infer.ts`          | Type inference helpers: `InferSuccessResponse`, `GetEndpoint`, `InferResponse`, `InferExecuteError`, `TypedRequestBuilder` (adapter-aware).                                                                                                                                                                                                                                                               |
 | `interceptors.ts`   | `IgniterCallerRequestInterceptor`, `IgniterCallerResponseInterceptor`.                                                                                                                                                                                                                                                                                               |
 | `manager.ts`        | `IIgniterCallerManager` interface - public contract for the manager.                                                                                                                                                                                                                                                                                                 |
 | `request.ts`        | `IgniterCallerBaseRequestOptions`, `IgniterCallerRequestOptions`, `IgniterCallerDirectRequestOptions`.                                                                                                                                                                                                                                                               |
-| `response.ts`       | `IgniterCallerApiResponse<T>`, `IgniterCallerFileResponse`, `IgniterCallerResponseContentType`, `IgniterCallerValidatableContentType`, `IgniterCallerResponseMarker`.                                                                                                                                                                                                |
+| `response.ts`       | `IgniterCallerApiResponse<TData, TError>` (discriminated `ok` union), `MapErrorBodyToCallerError`, `IgniterCallerFileResponse`, content-type markers.                                                                                                                                                                                                               |
 | `retry.ts`          | `IgniterCallerRetryOptions`.                                                                                                                                                                                                                                                                                                                                         |
 | `schema-builder.ts` | Complex types for schema builder: `IgniterCallerSchemaRegistry`, `IgniterCallerSchemaEndpointConfig`, schema wrapper types (`SchemaArray`, `SchemaNullable`, `SchemaOptional`, `SchemaRecord`), inference helpers (`IgniterCallerSchemaInfer`, `IgniterCallerSchemaGetters`), build result type.                                                                     |
 | `schemas.ts`        | Core schema types: `IgniterCallerSchemaMethod`, `IgniterCallerEndpointSchema`, `IgniterCallerSchemaMap`, path extraction types (`ExtractPathParams`), inference types (`InferRequestType`, `InferResponseType`, `InferSuccessResponseType`, `InferAllResponseTypes`), path filtering types (`GetPaths`, `PostPaths`, etc.), endpoint info types, validation options. |
+| `adapter.ts`        | `IgniterCallerResponseAdapter`, `AdaptSuccess`, `AdaptErrorBodies`, `IgniterCallerAdaptContext` — response adapter contract and type-level remapping. |
 | `store.ts`          | `IgniterCallerStoreAdapter<TClient>`, `IgniterCallerStoreOptions`.                                                                                                                                                                                                                                                                                                   |
 
 #### 2.5 Utils Directory (`src/utils/`)
@@ -185,11 +222,12 @@ packages/caller/src/
 
 | File         | Responsibility                                                                                                                                                                                                                |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `body.ts`    | `IgniterCallerBodyUtils` - detects raw body types (FormData, Blob, ArrayBuffer, etc.), normalizes headers for FormData (removes Content-Type).                                                                                |
-| `cache.ts"   | `IgniterCallerCacheUtils` - in-memory Map-based cache with optional store adapter fallback. Handles get/set/clear with TTL and glob pattern invalidation.                                                                     |
-| `schema.ts`  | `IgniterCallerSchemaUtils` - path matching with param extraction (`matchPath`), schema lookup (`findSchema`), StandardSchemaV1 validation (`validateWithStandardSchema`), request/response validation with strict/soft modes. |
+| `body.ts`    | `IgniterCallerBodyUtils` - detects raw body types (FormData, Blob, ArrayBuffer, etc.), auto-converts plain objects with File/Blob fields to FormData, normalizes headers for FormData. |
+| `cache.ts`   | `IgniterCallerCacheUtils` - in-memory Map-based cache with optional store adapter fallback. Handles get/set/clear with TTL and glob pattern invalidation.                                                                     |
+| `schema.ts`  | `IgniterCallerSchemaUtils` - path matching, schema lookup, body/query/response validation (`validateRequest` / `validateQuery` / `validateResponse`) with strict/soft/off modes. |
+| `response-envelope.ts` | Helpers for `ok`/`data`/`error` envelopes and mapping HTTP error bodies to domain or transport `IgniterCallerError` codes. |
 | `testing.ts` | Testing helpers for mocking and assertions.                                                                                                                                                                                   |
-| `url.ts`     | `IgniterCallerUrlUtils` - builds full URLs with base URL concatenation and query parameter encoding using `URLSearchParams`.                                                                                                  |
+| `url.ts`     | `IgniterCallerUrlUtils` - builds URLs with separate `pathParams` + `query` (legacy mixed `params` supported), array repeated keys, fail-fast unresolved `:param`. |
 
 ---
 
@@ -214,7 +252,7 @@ The package follows a **Builder → Manager → Request Builder → Execution** 
 │  │  - baseURL, headers, cookies                              │   │
 │  │  - requestInterceptors, responseInterceptors                 │   │
 │  │  - store, storeOptions                                     │   │
-│  │  - schemas, schemaValidation                               │   │
+│  │  - schemas, schemaValidation, adapter                      │   │
 │  │  - logger, telemetry                                      │   │
 │  └─────────────────────────────────────────────────────────────┘   │
 └────────────────────────┬────────────────────────────────────────────────┘
@@ -223,7 +261,7 @@ The package follows a **Builder → Manager → Request Builder → Execution** 
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                   Manager Layer                                  │
 │  IgniterCallerManager (Runtime)                                │
-│  - get/post/put/patch/delete/head() methods                   │
+│  - get/post/put/patch/delete/head/options() methods             │
 │  - request() method (axios-style)                              │
 │  - Static methods: batch(), on(), off(), invalidate()          │
 │  - Global event emission via IgniterCallerEvents                │
@@ -235,7 +273,7 @@ The package follows a **Builder → Manager → Request Builder → Execution** 
 │  IgniterCallerRequestBuilder (Per-Request Configuration)         │
 │  ┌─────────────────────────────────────────────────────────────┐   │
 │  │ Configuration:                                           │   │
-│  │  - url, method, body, params                           │   │
+│  │  - url, method, body, params, query, headers               │   │
 │  │  - headers (merged with defaults)                         │   │
 │  │  - timeout, cache, staleTime                             │   │
 │  │  - retry options                                         │   │
@@ -253,11 +291,12 @@ The package follows a **Builder → Manager → Request Builder → Execution** 
 │  4. Fetch with Retry Logic                                    │
 │  5. Response Parsing (Content-Type auto-detect)                │
 │  6. Response Validation (if schema configured)                 │
-│  7. Response Interceptor Chain                                 │
-│  8. Cache Store (if successful)                               │
-│  9. Fallback (if failed and fallback set)                     │
-│  10. Telemetry Emission                                      │
-│  11. Global Event Emission                                    │
+│  7. Response Adapter (adaptSuccess / adaptError)               │
+│  8. Response Interceptor Chain                                 │
+│  9. Cache Store (if successful)                               │
+│  10. Fallback (if failed and fallback set)                     │
+│  11. Telemetry Emission                                      │
+│  12. Global Event Emission                                    │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -313,6 +352,67 @@ Emission flow:
 4. All listeners are called with the result and a context object (url, method, timestamp)
 
 The event system is static on `IgniterCallerManager`, enabling global observation across all manager instances.
+
+#### 3.5 Response Adapter System
+
+Response adapters remap **validated wire bodies** into the `execute()` developer experience. Validation always runs against OpenAPI/wire schemas first; the adapter runs afterward.
+
+**Built-in adapters:**
+
+| Adapter | `kind` | Success behavior | Error behavior |
+| ------- | ------ | ---------------- | -------------- |
+| `IgniterCallerIdentityAdapter` | `'identity'` | Passthrough wire body | `mapHttpErrorBody()` |
+| `IgniterCallerCoreAdapter` | `'igniter-core'` | Unwrap `{ data, error: null }` → `data` | Prefer domain `error.data.code`, then framework `error.code` |
+
+**Configuration:**
+
+```typescript
+const api = IgniterCaller.create()
+  .withSchemas(apiCallerSchemas)
+  .withAdapter(IgniterCallerCoreAdapter.create()) // optional; identity is default
+  .build()
+```
+
+**Type cascade:** `TAdapter` flows through `IgniterCallerBuilder` → `IgniterCallerManager` → `TypedRequestBuilder` → `execute()` via `AdaptSuccess` / `AdaptErrorBodies` in `src/types/adapter.ts`.
+
+**Error typing rules:**
+
+- Schema error responses with **required** `code` literals infer domain/framework codes on `result.error.code`.
+- After narrowing `if (!result.ok && result.error.code === 'ORDER_NOT_FOUND')`, `result.error.details` is required when `TDetails` is concrete (`IgniterCallerErrorDetailsValue` in `caller.error.ts`).
+- `InferExecuteError` unions schema errors + transport errors only (no bare `IgniterError` — avoids widening codes to `string`).
+
+**Mock status handling:** Non-success HTTP statuses for mocks use `isCallerSuccessStatus()` (`200 | 201 | 202 | 204`). Statuses like `302`, `400`, `404` are treated as failures even when `< 400`.
+
+#### 3.6 Schema Endpoint Contract
+
+Endpoint schemas (`IgniterCallerEndpointSchema`) support:
+
+| Field | Purpose |
+| ----- | ------- |
+| `body` | Request body schema (preferred) |
+| `request` | Legacy alias of `body` (`body ?? request` at runtime and type level) |
+| `query` | Query string schema — use `.query()` on the request builder |
+| `headers` | Request headers schema — use `.headers()` on the request builder |
+| `responses` | Status-code map of response schemas |
+| `meta` | Per-endpoint defaults (`timeoutMs`, `staleTime`, `retry`) |
+
+**HTTP methods:** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`.
+
+**CLI alignment:** `igniter generate caller` emits schemas from OpenAPI. For Igniter.js APIs, success envelopes use required `data` + `error: z.null()`; error envelopes use required framework `error.code` and optional domain `error.data` (discriminated unions when OpenAPI provides `oneOf` + discriminator).
+
+#### 3.7 Execute() Response Contract
+
+`execute()` returns a discriminated union (`IgniterCallerApiResponse`):
+
+```typescript
+// Success
+{ ok: true, data: TSuccess, status: number, headers?: Headers }
+
+// Failure
+{ ok: false, error: TError, status: number, headers?: Headers }
+```
+
+Always branch on `result.ok` before accessing `data` or `error`.
 
 ---
 
@@ -447,7 +547,22 @@ This section provides step-by-step flow documentation for every public method.
 
 ---
 
-#### 4.9 Method: `IgniterCallerBuilder.withTelemetry(telemetry)`
+#### 4.9 Method: `IgniterCallerBuilder.withAdapter(adapter)`
+
+**Purpose:** Attaches a response adapter that remaps validated wire bodies for `execute()` DX.
+
+**Flow:**
+
+1. **Input:** `IgniterCallerResponseAdapter` instance (e.g. `IgniterCallerCoreAdapter.create()`).
+2. **State Copy:** Creates new builder with `adapter` in state.
+3. **Type Narrowing:** Returns `IgniterCallerBuilder<TSchemas, TNewAdapter>` so `TypedRequestBuilder` and `execute()` infer adapted success/error types.
+4. **Default:** `IgniterCallerIdentityAdapter.create()` when not specified.
+
+**Runtime:** Passed to `IgniterCallerManager` → `IgniterCallerRequestBuilder` → `adaptSuccess` / `adaptError` after schema validation.
+
+---
+
+#### 4.10 Method: `IgniterCallerBuilder.withTelemetry(telemetry)`
 
 **Purpose:** Attaches `IgniterTelemetryManager` for request observability.
 
@@ -470,7 +585,7 @@ This section provides step-by-step flow documentation for every public method.
 
 ---
 
-#### 4.10 Method: `IgniterCallerBuilder.build()`
+#### 4.11 Method: `IgniterCallerBuilder.build()`
 
 **Purpose:** Creates the `IgniterCallerManager` instance.
 
@@ -483,7 +598,7 @@ This section provides step-by-step flow documentation for every public method.
 
 ---
 
-#### 4.11 Method: `IgniterCallerManager.get(url)` and similar HTTP methods
+#### 4.12 Method: `IgniterCallerManager.get(url)` and similar HTTP methods
 
 **Purpose:** Creates a typed request builder for a specific HTTP method.
 
@@ -500,12 +615,13 @@ This section provides step-by-step flow documentation for every public method.
 
 **Type Inference:**
 
-- When URL matches a schema path, `TypedRequestBuilder` provides typed `body()` and `params()` methods.
-- Response type is inferred from the schema's success status (200 or 201).
+- When URL matches a schema path, `TypedRequestBuilder` provides typed `body()`, `params()`, `query()`, and `headers()`.
+- Response type is inferred from success status (`200 | 201 | 202 | 204`) and transformed by the active adapter.
+- Error union is inferred from non-success response schemas via `InferExecuteError`.
 
 ---
 
-#### 4.12 Method: `IgniterCallerManager.request(options)`
+#### 4.13 Method: `IgniterCallerManager.request(options)`
 
 **Purpose:** Executes a request directly with all options in one object (axios-style).
 
@@ -722,16 +838,18 @@ IgniterCallerBuilderState<TSchemas>
          │                  │        ▼
          │                  │   IgniterCallerRequestBuilderParams
          │                  │
-         │                  ├─→ get/post/put/patch/delete/head()
+         │                  ├─→ get/post/put/patch/delete/head/options()
          │                  │        │
          │                  │        ▼
-         │                  │   TypedRequestBuilder<TSchemas, TPath, TMethod>
+         │                  │   TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>
          │                  │        │
-         │                  │        ├─→ body() / params() (typed from schema)
+         │                  │        ├─→ body() / params() / query() / headers() (typed from schema)
          │                  │        └─→ execute()
          │                  │                 │
+         │                  │                 ├─→ validate wire body (schema)
+         │                  │                 ├─→ adapter.adaptSuccess / adaptError
          │                  │                 ▼
-         │                  │         IgniterCallerApiResponse<TResponse>
+         │                  │         IgniterCallerApiResponse<TSuccess, TError>
 
 IgniterCallerSchema<TSchemas, TRegistry>
          │
@@ -829,6 +947,22 @@ This section provides a step-by-step guide for making changes to the package.
 3. **Write Tests:** Create `<utility>.spec.ts` in same directory with comprehensive coverage.
 4. **Type Check:** Run `npm run typecheck`.
 5. **Lint:** Run `npm run lint`.
+
+#### 6.6 Adding a Response Adapter
+
+1. **Define contract:** Extend `IgniterCallerResponseAdapter<TKind>` in `src/types/adapter.ts` if adding a new `kind` discriminator.
+2. **Type helpers:** Add kind-specific mappers (see `src/adapters/igniter/igniter.adapter.types.ts`).
+3. **Implement class:** `static create()`, private constructor, `adaptSuccess`, `adaptError` (see `identity.adapter.ts` / `igniter.adapter.ts`).
+4. **Wire cascade:** Ensure `AdaptSuccess` / `AdaptErrorBodies` handle the new `kind` in `src/types/adapter.ts`.
+5. **Export:** Add to `src/adapters/index.ts` (subpath `@igniter-js/caller/adapters`).
+6. **Tests:** Colocated `*.spec.ts` with runtime assertions + `expectTypeOf` per endpoint/status (see `igniter.adapter.spec.ts`).
+7. **Update docs:** AGENTS.md + README.md.
+
+#### 6.7 Test Placement Policy
+
+- **Colocated specs:** Place `*.spec.ts` next to the source file under test (`builders/`, `core/`, `utils/`, `adapters/`).
+- **Contract tests:** Adapter integration tests use `fixtures/sample-api` and assert both runtime values and narrowed TypeScript types in the same `it` block.
+- **Do not** add new tests under `__tests__/` — prefer colocated specs.
 
 ---
 
@@ -945,8 +1079,8 @@ The package is distributed as a standard npm package with multiple entry points.
 │   │   ├── index.mjs       # Telemetry definitions (ESM)
 │   │   └── index.d.ts      # Telemetry type definitions
 │   └── adapters/
-│       ├── index.js         # Mock adapter (CJS)
-│       ├── index.mjs       # Mock adapter (ESM)
+│       ├── index.js         # Response + store adapters (CJS)
+│       ├── index.mjs       # Response + store adapters (ESM)
 │       └── index.d.ts      # Adapter type definitions
 └── package.json
 ```
@@ -960,10 +1094,14 @@ import { IgniterCaller, IgniterCallerManager } from "@igniter-js/caller";
 // Telemetry definitions - for observability setup
 import { IgniterCallerTelemetryEvents } from "@igniter-js/caller/telemetry";
 
-// Mock adapter - for testing
-import { MockCallerStoreAdapter } from "@igniter-js/caller/adapters";
+// Response adapters — identity (default) + Igniter.js core envelope unwrapping
+import {
+  IgniterCallerIdentityAdapter,
+  IgniterCallerCoreAdapter,
+  MockCallerStoreAdapter,
+} from "@igniter-js/caller/adapters";
 
-// React client - Provider + hooks
+// React client - Provider + hooks (single caller)
 import { IgniterCallerProvider, useIgniterCaller } from "@igniter-js/caller/client";
 
 // Typed mock registry
@@ -1002,7 +1140,7 @@ const api = IgniterCaller.create()
 
 const result = await api.get("/users").execute();
 
-if (result.error) {
+if (!result.ok) {
   console.error(result.error);
   throw result.error;
 }
@@ -1010,11 +1148,19 @@ if (result.error) {
 console.log(result.data);
 ```
 
-#### 9.2 With Query Parameters
+#### 9.2 Path Params vs Query Params
+
+Use `.params()` for **path template** segments (`/users/:id`) and `.query()` for **query string** values:
 
 ```typescript
-const result = await api.get("/users").params({ page: 1, limit: 10 }).execute();
+// Path params — replaces `:id` in the URL template
+const user = await api.get("/users/:id").params({ id: "123" }).execute();
+
+// Query params — appends `?page=1&limit=10`
+const list = await api.get("/users").query({ page: 1, limit: 10 }).execute();
 ```
+
+Legacy note: `.params()` on GET without a path template may still serialize as query string for backward compatibility, but prefer `.query()` for new code.
 
 #### 9.3 With POST Body
 
@@ -1051,36 +1197,58 @@ const result = await api
 
 ```tsx
 import { IgniterCallerProvider, useIgniterCaller } from "@igniter-js/caller/client";
+import { z } from "zod";
 
-export function CallerProvider() {
+const AppSessionSchema = z.object({ id: z.string(), name: z.string() });
+type AppSession = z.infer<typeof AppSessionSchema>;
+const useAppCaller = () => useIgniterCaller<typeof api, AppSession>();
+
+export function CallerProvider({ children }: { children: React.ReactNode }) {
   return (
-    <IgniterCallerProvider callers={{ github: githubApi }}>
-      <App />
+    <IgniterCallerProvider
+      caller={api}
+      session={{
+        strategy: "ttl",
+        ttlMs: 30_000,
+        schema: AppSessionSchema,
+        resolve: async () => ({
+          credentials: "include",
+          data: { id: "1", name: "Ada" },
+        }),
+      }}
+      onEvent={(e) => console.debug(e)}
+    >
+      {children}
     </IgniterCallerProvider>
   );
 }
 
-export const useCaller = useIgniterCaller<{
-  github: typeof githubApi;
-}>();
-
 function Profile() {
-  const github = useCaller("github");
-  const { data, isLoading, error, refetch, invalidate } = github
-    .get("/me")
-    .useQuery({ staleTime: 5000 });
+  const client = useAppCaller();
+  const { data: session } = client.useSession();
+
+  // Reduce API (schema tags + operationId), e.g. tags: ['Users'], operationId: 'me'
+  const { data, isLoading, error } = client.users.me.useQuery({ staleTime: 5000 });
+
+  // Path fallback
+  // client.get('/me').useQuery({ staleTime: 5000 })
 
   if (isLoading) return <div>Loading...</div>;
   if (error) return <div>Error</div>;
-  return <pre>{JSON.stringify(data, null, 2)}</pre>;
+  return <pre>{JSON.stringify({ session, data }, null, 2)}</pre>;
 }
 ```
 
 Notes:
 
 - `@igniter-js/caller/client` is the only entrypoint that depends on React.
-- Global defaults can be set via `github.config.set(...)`.
-- Invalidation supports an optional data payload for optimistic updates.
+- Provider manages **one** caller (breaking vs previous multi-caller map).
+- Reduce keys: `camelCase(tags[0] || pathSegment).operationId`.
+- Runtime session/request: `client.session.*`, `client.request.*`, `client.reset({ scope })`, `client.useSession()`.
+- Lifecycle observation: Provider `onEvent` (canonical) + shortcuts (`onQueryError`, `onSessionError`, …).
+- Endpoint `meta.staleTime` is used as the default for React query cache when hook `staleTime` is omitted.
+- **Adapter parity:** `InferCallerAdapter` reads `getAdapter()` so `IgniterCallerCoreAdapter` unwraps React hook `data` and types `error` the same way as `execute()` (do not wrap `build()` in `DeepPrettify` — it erases manager identity).
+- **Tests:** `npm test` runs Vitest then `tsc --noEmit` so `expectTypeOf` suites are enforced. Hook/Provider specs use jsdom + `@testing-library/react`.
 
 #### 9.7 Typed Mocks (IgniterCallerMock)
 
@@ -1118,6 +1286,39 @@ Notes:
 
 - Mock handlers receive the full request context (method, url, headers, query, params, body).
 - When mock is enabled and no handler is registered, the request falls back to the real transport.
+
+#### 9.8 Igniter.js API Integration (Response Adapter)
+
+Igniter.js APIs return `{ data, error }` envelopes on the wire. Use `IgniterCallerCoreAdapter` to unwrap success payloads and surface domain error codes on `result.error`. The same adapter applies to React hooks when the Provider receives that manager (`getAdapter()` / `InferCallerAdapter`).
+
+```typescript
+import { IgniterCaller } from "@igniter-js/caller";
+import { IgniterCallerCoreAdapter } from "@igniter-js/caller/adapters";
+import { apiCallerSchemas } from "./callers/api/schema";
+
+const api = IgniterCaller.create()
+  .withBaseUrl(process.env.API_URL!)
+  .withSchemas(apiCallerSchemas)
+  .withAdapter(IgniterCallerCoreAdapter.create())
+  .build();
+
+const result = await api.get("/orders/:id").params({ id: "12" }).execute();
+
+if (result.ok) {
+  result.data; // Order — unwrapped from wire envelope
+} else if (result.error.code === "ORDER_NOT_FOUND") {
+  result.error.details; // { orderId: string } — required when schema defines concrete details
+}
+```
+
+**Wire vs adapted:**
+
+| Configuration | Success `result.data` | Error codes |
+| ------------- | --------------------- | ----------- |
+| No adapter (identity) | Full wire body `{ data, error: null }` | Nested in wire envelope |
+| `IgniterCallerCoreAdapter` | Unwrapped domain payload | Flat `result.error.code` literals |
+
+Generate schemas with `igniter generate caller` — the CLI emits OpenAPI-aligned wire schemas; pair them with `IgniterCallerCoreAdapter` for ideal DX.
 
 ---
 
@@ -1157,7 +1358,7 @@ async function getProducts(category?: string) {
     .stale(300_000) // 5 minutes
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to fetch products: ${result.error.message}`);
   }
 
@@ -1226,7 +1427,7 @@ async function processPayment(payment: z.infer<typeof PaymentRequestSchema>) {
     })
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     // Log payment failure
     console.error(`Payment failed: ${result.error.message}`);
 
@@ -1292,7 +1493,7 @@ const FeedResponseSchema = z.object({
 
 // Set up global event listener for cache invalidation
 IgniterCallerManager.on(/^\/feed/, async (result, ctx) => {
-  if (!result.error) {
+  if (result.ok) {
     console.log(`Feed fetched: ${ctx.method} ${ctx.url}`);
   }
 });
@@ -1313,7 +1514,7 @@ async function getFeed(cursor?: string) {
     .stale(120_000) // 2 minutes
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to fetch feed: ${result.error.message}`);
   }
 
@@ -1328,7 +1529,7 @@ async function createPost(content: string) {
     .responseType(PostSchema)
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to create post: ${result.error.message}`);
   }
 
@@ -1416,7 +1617,7 @@ async function updateDeviceStatus(
     })
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to update device: ${result.error.message}`);
   }
 
@@ -1515,7 +1716,7 @@ async function addMedication(
     .responseType(z.object({ id: z.string() }))
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     // Log error for compliance audit
     console.error(`Medication add failed: ${result.error.message}`);
     throw result.error;
@@ -1588,7 +1789,7 @@ async function getArticles(params: { page?: number; category?: string }) {
     .stale(600_000) // 10 minutes
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to fetch articles: ${result.error.message}`);
   }
 
@@ -1606,7 +1807,7 @@ async function uploadImage(file: File) {
     .headers({ "Content-Type": "multipart/form-data" }) // Let fetch set boundary
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to upload image: ${result.error.message}`);
   }
 
@@ -1621,7 +1822,7 @@ async function createArticle(article: { title: string; body: string }) {
     .responseType(ContentSchema)
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to create article: ${result.error.message}`);
   }
 
@@ -1687,7 +1888,7 @@ async function getMetrics(period: { start: string; end: string }) {
     .stale(30_000) // 30 seconds
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     // Return empty metrics on error (graceful degradation)
     return {
       metrics: [],
@@ -1791,7 +1992,7 @@ async function searchFlights(search: {
     .stale(60_000) // Cache for 1 minute
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     // Check if rate limited
     if ((result.error as any).statusCode === 429) {
       throw new Error("Rate limited. Please try again later.");
@@ -1827,7 +2028,7 @@ async function bookFlight(
     .timeout(15_000) // 15 second timeout for booking
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Booking failed: ${result.error.message}`);
   }
 
@@ -1964,21 +2165,28 @@ const api = IgniterCaller.create()
 type UsersResponse = Awaited<ReturnType<typeof api.get('/users').execute>>
 
 async function main() {
-  // All calls are fully typed
   const usersResult = await api.get('/users').execute()
-  const users = usersResult.data  // User[] | undefined
+  if (usersResult.ok) {
+    const users = usersResult.data  // User[]
+  }
 
-  const userResult = await api.get('/users/123')
-    .params({ id: '123' })  // params are typed from path pattern
+  const userResult = await api.get('/users/:id')
+    .params({ id: '123' })
     .execute()
-  const user = userResult.data  // User | undefined
+  if (userResult.ok) {
+    const user = userResult.data  // User
+  }
 
   const createResult = await api.post('/users')
-    .body({ name: 'John', email: 'john@example.com' })  // body is typed
+    .body({ name: 'John', email: 'john@example.com' })
     .execute()
-  const created = createResult.data  // User | undefined
+  if (createResult.ok) {
+    const created = createResult.data  // User
+  }
 }
 ```
+
+For Igniter.js APIs, add `.withAdapter(IgniterCallerCoreAdapter.create())` after `.withSchemas()` — see [§9.8](#98-igniterjs-api-integration-response-adapter).
 
 ---
 
@@ -1999,7 +2207,7 @@ function useUsers() {
     queryKey: ["users"],
     queryFn: async () => {
       const result = await api.get("/users").execute();
-      if (result.error) throw result.error;
+      if (!result.ok) throw result.error;
       return result.data;
     },
     retry: (failureCount, error) => {
@@ -2032,7 +2240,7 @@ function useUsers() {
 
 | Practice                                           | Why                              | Example                                     |
 | -------------------------------------------------- | -------------------------------- | ------------------------------------------- |
-| ✅ Check `result.error`                            | Result is always returned        | `if (result.error) throw result.error`      |
+| ✅ Branch on `result.ok`                           | Discriminated union — `data` and `error` are mutually exclusive | `if (!result.ok) throw result.error`        |
 | ✅ Use `stale()` for caching                       | Simple cache strategy            | `.stale(60_000)` for 1-minute cache         |
 | ✅ Set reasonable timeouts                         | Prevents hanging requests        | `.timeout(30_000)` for 30-second limit      |
 | ❌ Don't ignore errors                             | Errors indicate problems         | Always handle or re-throw                   |
@@ -2077,7 +2285,7 @@ This section provides detailed information for every error code emitted by `@ign
 ```typescript
 const result = await api.get("/users").execute();
 
-if (result.error) {
+if (!result.ok) {
   if (
     IgniterCallerError.is(result.error) &&
     result.error.code === "IGNITER_CALLER_HTTP_ERROR"
@@ -2289,6 +2497,10 @@ if (result.error?.code === "IGNITER_CALLER_UNKNOWN_ERROR") {
 | `IgniterCallerSchemaUtils`                            | Schema validation                   | `src/utils/schema.ts`                 |
 | `IgniterCallerUrlUtils`                               | URL construction                    | `src/utils/url.ts`                    |
 | `MockCallerStoreAdapter`                              | Mock store for testing              | `src/adapters/mock.adapter.ts`        |
+| `IgniterCallerIdentityAdapter`                        | Default wire passthrough adapter    | `src/adapters/identity.adapter.ts`  |
+| `IgniterCallerCoreAdapter`                            | Igniter.js envelope unwrapping      | `src/adapters/igniter/igniter.adapter.ts` |
+| `IgniterCallerMockBuilder`                            | Typed mock registry builder         | `src/builders/mock.builder.ts`      |
+| `IgniterCallerMockManager`                            | Mock runtime resolver               | `src/core/mock.ts`                  |
 
 ---
 
@@ -2305,6 +2517,8 @@ if (result.error?.code === "IGNITER_CALLER_UNKNOWN_ERROR") {
 | `withResponseInterceptor` | `withResponseInterceptor(interceptor: IgniterCallerResponseInterceptor): IgniterCallerBuilder<TSchemas>`                                                           | Adds response interceptor      |
 | `withStore`               | `withStore(store: IgniterCallerStoreAdapter, options?: IgniterCallerStoreOptions): IgniterCallerBuilder<TSchemas>`                                                 | Configures persistent store    |
 | `withSchemas`             | `withSchemas<TNewSchemas>(schemas: TNewSchemas, validation?: IgniterCallerSchemaValidationOptions): IgniterCallerBuilder<IgniterCallerSchemaMapFrom<TNewSchemas>>` | Configures schema validation   |
+| `withAdapter`             | `withAdapter<TAdapter>(adapter: TAdapter): IgniterCallerBuilder<TSchemas, TAdapter>`                                                                              | Attaches response adapter      |
+| `withMock`                | `withMock(config: IgniterCallerMockConfig): IgniterCallerBuilder<TSchemas>`                                                                                        | Enables typed mock mode        |
 | `withTelemetry`           | `withTelemetry(telemetry: IgniterTelemetryManager): IgniterCallerBuilder<TSchemas>`                                                                                | Attaches telemetry manager     |
 | `build`                   | `build(): IgniterCallerManager<TSchemas>`                                                                                                                          | Builds the manager instance    |
 
@@ -2320,6 +2534,7 @@ if (result.error?.code === "IGNITER_CALLER_UNKNOWN_ERROR") {
 | `patch`             | `patch<TPath extends PatchPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'PATCH'>`                                                                      | Creates a PATCH request                 |
 | `delete`            | `delete<TPath extends DeletePaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'DELETE'>`                                                                   | Creates a DELETE request                |
 | `head`              | `head<TPath extends HeadPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'HEAD'>`                                                                         | Creates a HEAD request                  |
+| `options`           | `options<TPath extends OptionsPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'OPTIONS'>`                                                                  | Creates an OPTIONS request              |
 | `request`           | `async request<T = unknown>(options: IgniterCallerDirectRequestOptions): Promise<IgniterCallerApiResponse<T>>`                                                              | Executes request directly (axios-style) |
 | `batch`             | `static async batch<T extends readonly Promise<IgniterCallerApiResponse<any>>[]>(requests: [...T]): Promise<{ [K in keyof T]: T[K] extends Promise<infer R> ? R : never }>` | Executes requests in parallel           |
 | `on`                | `static on(pattern: IgniterCallerUrlPattern, callback: IgniterCallerEventCallback): () => void`                                                                             | Registers global event listener         |
@@ -2335,7 +2550,8 @@ if (result.error?.code === "IGNITER_CALLER_UNKNOWN_ERROR") {
 | -------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `url`          | `url(url: string): this`                                                                       | Sets the request URL                                  |
 | `body`         | `body<TBody>(body: TBody): this`                                                               | Sets the request body                                 |
-| `params`       | `params(params: Record<string, string \| number \| boolean>): this`                            | Sets query parameters                                 |
+| `params`       | `params(params: Record<string, string \| number \| boolean>): this`                            | Sets path template params (`:id`)                     |
+| `query`        | `query(params: Record<string, string \| number \| boolean>): this`                            | Sets query string params (typed when schema defines `query`) |
 | `headers`      | `headers(headers: Record<string, string>): this`                                               | Merges additional headers                             |
 | `timeout`      | `timeout(timeout: number): this`                                                               | Sets request timeout in milliseconds                  |
 | `cache`        | `cache(cache: RequestCache, key?: string): this`                                               | Sets cache strategy and optional key                  |
@@ -2371,6 +2587,7 @@ if (result.error?.code === "IGNITER_CALLER_UNKNOWN_ERROR") {
 | `patch`  | `patch<TRequest, TResponses>(config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>): IgniterCallerSchemaPathBuilder<TMethods & { PATCH: IgniterCallerEndpointSchema<TRequest, TResponses> }, TRegistry>`                                                              | Defines a PATCH endpoint           |
 | `delete` | `delete<TRequest, TResponses>(config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>): IgniterCallerSchemaPathBuilder<TMethods & { DELETE: IgniterCallerEndpointSchema<TRequest, TResponses> }, TRegistry>`                                                            | Defines a DELETE endpoint          |
 | `head`   | `head<TRequest, TResponses>(config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>): IgniterCallerSchemaPathBuilder<TMethods & { HEAD: IgniterCallerEndpointSchema<TRequest, TResponses> }, TRegistry>`                                                                | Defines a HEAD endpoint            |
+| `options`| `options<TRequest, TResponses>(config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>): IgniterCallerSchemaPathBuilder<TMethods & { OPTIONS: IgniterCallerEndpointSchema<TRequest, TResponses> }, TRegistry>`                                                            | Defines an OPTIONS endpoint        |
 | `build`  | `build(): TMethods`                                                                                                                                                                                                                                                             | Builds the method map for the path |
 
 ---
@@ -2639,6 +2856,16 @@ Files must NEVER use `igniter-` prefixes in their names. This was a legacy conve
 - ❌ `igniter-caller-events.ts` → ✅ `events.ts`
 - ❌ `igniter-caller.error.ts` → ✅ `caller.error.ts`
 
+---
+
+## IV. VERSION HISTORY
+
+| Version | Date | Summary |
+|---------|------|---------|
+| **0.2.0** | 2026-07-20 | Major React client rewrite (session/request/reset/`onEvent`, reduce API); response adapters (`withAdapter` / `IgniterCallerCoreAdapter`); schema `body`/`query`/typed errors; production test gate (Vitest + `tsc`); removed `DeepPrettify`/`Prettify` from caller types |
+| 0.1.x | 2025–2026 | Telemetry, mocks, axios-style `request()`, content-type detection, initial HTTP client |
+
+---
 
 ## End of Document
 

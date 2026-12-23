@@ -26,7 +26,22 @@ Making API calls shouldn't require choosing between developer experience and run
 - ✅ **Production resilience** — Retries, timeouts, fallbacks, and caching built-in
 - ✅ **Full observability** — Telemetry, logging, and global events for every request
 - ✅ **Schema validation** — Runtime type checking with Zod, Valibot, or any StandardSchemaV1 library
+- ✅ **Response adapters** — Unwrap Igniter.js `{ data, error }` wire envelopes into clean `result.ok` / `result.data` DX
+- ✅ **React client** — Reduce API, typed session/request, `onEvent`, cache, suspense (`@igniter-js/caller/client`)
 - ✅ **Developer experience** — Fluent API, autocomplete everywhere, zero boilerplate
+
+---
+
+## 📦 What's new in 0.2.0
+
+| Area | Highlights |
+|------|------------|
+| **React client** | Single-caller Provider, reduce API (`tags` + `operationId`), `session` / `request` / `reset({ scope })` / `useSession`, `onEvent` + shortcuts, cache/suspense/optimistic mutations |
+| **Adapters** | `.withAdapter()` + `IgniterCallerCoreAdapter` for Igniter.js envelope unwrap (same typing in `execute()` and React hooks via `getAdapter()` / `InferCallerAdapter`) |
+| **Schemas** | Endpoint `body` / `query` / `headers` / `meta`, `.query()`, typed errors, `OPTIONS`, FormData for `z.file()` |
+| **Tests** | `npm test` = Vitest + `tsc --noEmit` (type suites are gated) |
+
+**Breaking (React client):** multi-caller `callers` map removed; Provider `config`/`context` → `session`; client `invalidateAll`/`clear`/`refreshContext` → `reset` / `session` / `request`; `useMutate` → `useMutation`; `useIgniterCaller<TCaller, TSession>()`. See [CHANGELOG](./CHANGELOG.md).
 
 ---
 
@@ -58,7 +73,7 @@ npm install zod
 npm install @igniter-js/telemetry
 ```
 
-> **Note:** `@igniter-js/common` is installed automatically. `zod` is optional for schema validation. Install `@igniter-js/telemetry` if you plan to use `withTelemetry()` or `@igniter-js/caller/telemetry`.
+> **Note:** `@igniter-js/common` is installed automatically. `zod` is optional for schema validation. Install `@igniter-js/telemetry` if you plan to use `withTelemetry()` or `@igniter-js/caller/telemetry`. Install `react` (>=18) when using `@igniter-js/caller/client`.
 
 ### Your First API Call (60 seconds)
 
@@ -78,7 +93,7 @@ const api = IgniterCaller.create()
 const result = await api.get('/users/octocat').execute();
 
 // 3️⃣ Handle the response
-if (result.error) {
+if (!result.ok) {
   console.error('Request failed:', result.error.message);
 } else {
   console.log('User:', result.data);
@@ -97,7 +112,7 @@ if (result.error) {
 ┌──────────────────────────────────────────────────────────────────┐
 │                      Your Application                             │
 ├──────────────────────────────────────────────────────────────────┤
-│  api.get('/users').params({ page: 1 }).execute()                │
+│  api.get('/users').query({ page: 1 }).execute()                 │
 └────────────┬─────────────────────────────────────────────────────┘
              │ Type-safe fluent API
              ▼
@@ -107,14 +122,14 @@ if (result.error) {
 │  │ Configuration:                                             │ │
 │  │  - baseURL, headers, cookies                               │ │
 │  │  - requestInterceptors, responseInterceptors                │ │
-│  │  - store, schemas, telemetry, logger                       │ │
+│  │  - store, schemas, adapter, telemetry, logger              │ │
 │  └────────────────────────────────────────────────────────────┘ │
 └────────────┬─────────────────────────────────────────────────────┘
              │ .build()
              ▼
 ┌──────────────────────────────────────────────────────────────────┐
 │              IgniterCallerManager (Runtime)                       │
-│  - get/post/put/patch/delete/head() → RequestBuilder           │
+│  - get/post/put/patch/delete/head/options() → RequestBuilder   │
 │  - request() → axios-style direct execution                    │
 │  - Static: batch(), on(), invalidate()                         │
 └────────────┬─────────────────────────────────────────────────────┘
@@ -139,19 +154,21 @@ if (result.error) {
 │  4. Fetch with Retry Logic                                       │
 │  5. Response Parsing (Content-Type auto-detect)                  │
 │  6. Response Validation (if schema defined)                      │
-│  7. Response Interceptors                                        │
-│  8. Cache Store (if successful)                                  │
-│  9. Fallback (if failed and fallback set)                        │
-│  10. Telemetry Emission                                         │
-│  11. Global Event Emission                                       │
+│  7. Response Adapter (adaptSuccess / adaptError)                 │
+│  8. Response Interceptors                                        │
+│  9. Cache Store (if successful)                                  │
+│  10. Fallback (if failed and fallback set)                        │
+│  11. Telemetry Emission                                          │
+│  12. Global Event Emission                                       │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 ### Key Abstractions
 
-- **Builder** → Immutable configuration (`.withHeaders()`, `.withSchemas()`)
+- **Builder** → Immutable configuration (`.withHeaders()`, `.withSchemas()`, `.withAdapter()`)
 - **Manager** → Operational HTTP client instance (`.get()`, `.post()`)
-- **RequestBuilder** → Per-request fluent API (`.body()`, `.retry()`, `.execute()`)
+- **RequestBuilder** → Per-request fluent API (`.body()`, `.query()`, `.retry()`, `.execute()`)
+- **Response Adapter** → Remaps validated wire bodies into `execute()` DX (unwrap envelopes, flatten error codes)
 - **Interceptors** → Request/Response transformation pipeline
 - **Schemas** → Type inference + runtime validation (StandardSchemaV1)
 - **Cache** → In-memory or store-based (Redis, etc.)
@@ -191,7 +208,7 @@ const updated = await api
 const deleted = await api.delete('/users/123').execute();
 
 // Check for errors
-if (users.error) {
+if (!users.ok) {
   console.error('Request failed:', users.error.message);
   throw users.error;
 }
@@ -202,14 +219,20 @@ console.log('Users:', users.data);
 ### Query Parameters
 
 ```typescript
-// Using .params()
-const result = await api
-  .get('/search')
-  .params({ q: 'typescript', page: 1, limit: 10 })
+// Path params — replace `:id` in the URL template
+const user = await api
+  .get('/users/:id')
+  .params({ id: '123' })
   .execute();
 
-// GET with body (auto-converted to query params)
+// Query params — append `?page=1&limit=10` (typed when schema defines `query`)
 const result = await api
+  .get('/search')
+  .query({ q: 'typescript', page: 1, limit: 10 })
+  .execute();
+
+// GET with body (auto-converted to query params — legacy convenience)
+const legacy = await api
   .get('/search')
   .body({ q: 'typescript', page: 1 })
   .execute();
@@ -292,7 +315,7 @@ const result = await api
   .execute();
 
 // result.data will be fallback value if request fails
-// result.error will still contain the original error
+// result.ok will be false and result.error contains the original error
 ```
 
 ### axios-Style Direct Requests
@@ -382,12 +405,16 @@ const apiSchemas = IgniterCallerSchema.create()
   
   .path('/users', (path) =>
     path.get({
+      query: z.object({
+        page: z.number().optional(),
+        limit: z.number().optional(),
+      }),
       responses: {
         200: path.ref('User').array(),
       },
     })
     .post({
-      request: z.object({
+      body: z.object({
         name: z.string(),
         email: z.string().email(),
       }),
@@ -408,19 +435,58 @@ const api = IgniterCaller.create()
 
 // Full type inference!
 const result = await api.get('/users/:id')
-  .params({ id: '123' }) // ✅ params typed from path pattern
+  .params({ id: '123' }) // ✅ path params from `:id`
   .execute();
 
-// ✅ result.data is User | undefined (typed from schema)
-console.log(result.data?.name);
+if (result.ok) {
+  // ✅ result.data is User (success only)
+  console.log(result.data.name);
+} else {
+  // ✅ result.error is typed; narrow with error.code when schemas use literal codes
+  console.error(result.error.message);
+}
 
-// POST with typed body
+// GET with typed query
+const listed = await api.get('/users')
+  .query({ page: 1, limit: 10 })
+  .execute();
+
+// POST with typed body (`request` remains a legacy alias of `body`)
 const created = await api.post('/users')
-  .body({ name: 'John', email: 'john@example.com' }) // ✅ body is typed
+  .body({ name: 'John', email: 'john@example.com' })
   .execute();
-
-// ✅ created.data is User | undefined
 ```
+
+### Igniter.js Integration (Response Adapter)
+
+Igniter.js APIs return `{ data, error }` envelopes on the wire. Use `IgniterCallerCoreAdapter` to unwrap success payloads and surface domain error codes:
+
+```typescript
+import { IgniterCaller } from '@igniter-js/caller';
+import { IgniterCallerCoreAdapter } from '@igniter-js/caller/adapters';
+import { apiCallerSchemas } from './callers/api/schema';
+
+const api = IgniterCaller.create()
+  .withBaseUrl(process.env.API_URL!)
+  .withSchemas(apiCallerSchemas)
+  .withAdapter(IgniterCallerCoreAdapter.create())
+  .build();
+
+const result = await api.get('/orders/:id').params({ id: '12' }).execute();
+
+if (result.ok) {
+  console.log(result.data); // Order — unwrapped from wire envelope
+} else if (result.error.code === 'ORDER_NOT_FOUND') {
+  console.error(result.error.details); // { orderId: string } — required when schema defines concrete details
+}
+```
+
+Generate schemas with `igniter generate caller`. The CLI emits OpenAPI-aligned wire schemas; pair them with `IgniterCallerCoreAdapter` for ideal DX.
+
+| Configuration | Success `result.data` | Error handling |
+| ------------- | --------------------- | -------------- |
+| No adapter (identity default) | Full wire body `{ data, error: null }` | Nested in wire envelope |
+| `IgniterCallerCoreAdapter` | Unwrapped domain payload | Flat `result.error.code` with typed `details` after narrowing |
 
 ### Global Events
 
@@ -431,21 +497,21 @@ import { IgniterCallerManager } from '@igniter-js/caller';
 const unsubscribe = IgniterCallerManager.on(/.*/, (result, ctx) => {
   console.log(`[${ctx.method}] ${ctx.url}`, {
     status: result.status,
-    success: !result.error,
+    success: result.ok,
     duration: Date.now() - ctx.timestamp,
   });
 });
 
 // Listen to specific paths
 IgniterCallerManager.on(/^\/users/, (result, ctx) => {
-  if (result.error) {
+  if (!result.ok) {
     console.error('User API failed:', result.error.message);
   }
 });
 
 // Listen to exact URL
 IgniterCallerManager.on('/auth/login', (result, ctx) => {
-  if (!result.error) {
+  if (result.ok) {
     console.log('User logged in successfully');
   }
 });
@@ -550,7 +616,7 @@ async function getProducts(category?: string) {
     .stale(300_000) // 5 minutes
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     throw new Error(`Failed to fetch products: ${result.error.message}`);
   }
 
@@ -567,11 +633,11 @@ async function searchProducts(query: string) {
 
   const result = await api
     .get('/products/search')
-    .params({ q: query })
+    .query({ q: query })
     .timeout(3000)
     .execute();
 
-  return result.data?.products || [];
+  return result.ok ? result.data.products : [];
 }
 
 // Usage
@@ -613,7 +679,7 @@ async function processPayment(payment: {
     }))
     .execute();
 
-  if (result.error) {
+  if (!result.ok) {
     console.error('Payment failed:', result.error.message);
     // Log to monitoring service
     throw result.error;
@@ -634,7 +700,7 @@ const api = IgniterCaller.create()
 
 // Global event listener for monitoring
 IgniterCallerManager.on(/^\/metrics/, (result, ctx) => {
-  if (!result.error) {
+  if (result.ok) {
     console.log(`Metrics fetched in ${Date.now() - ctx.timestamp}ms`);
   }
 });
@@ -651,7 +717,7 @@ async function startMetricsPolling(intervalMs: number) {
       .stale(30_000) // 30 seconds
       .execute();
 
-    if (!result.error) {
+    if (result.ok) {
       updateDashboard(result.data);
     }
   };
@@ -726,6 +792,7 @@ class IgniterCallerBuilder<TSchemas> {
   withResponseInterceptor(interceptor: ResponseInterceptor): this
   withStore(store: StoreAdapter, options?: StoreOptions): this
   withSchemas<T>(schemas: T, validation?: ValidationOptions): Builder<T>
+  withAdapter(adapter: IgniterCallerResponseAdapter): this
   withTelemetry(telemetry: TelemetryManager): this
   withMock(config: MockConfig): this
   
@@ -746,6 +813,7 @@ class IgniterCallerBuilder<TSchemas> {
 | `withResponseInterceptor()` | `interceptor: Function` | `this` | Add response transformer (runs after fetch) |
 | `withStore()` | `store: Adapter, options?` | `this` | Configure persistent cache (Redis, etc.) |
 | `withSchemas()` | `schemas: Map, validation?` | `Builder<T>` | Enable type inference + validation |
+| `withAdapter()` | `adapter: IgniterCallerResponseAdapter` | `this` | Remap wire bodies (e.g. unwrap Igniter.js envelopes) |
 | `withTelemetry()` | `telemetry: Manager` | `this` | Connect to telemetry system |
 | `withMock()` | `config: MockConfig` | `this` | Enable mock mode for testing |
 | `build()` | None | `Manager` | Build the operational client instance |
@@ -776,9 +844,10 @@ class IgniterCallerManager<TSchemas> {
   patch<T>(url?: string): RequestBuilder<T>
   delete<T>(url?: string): RequestBuilder<T>
   head<T>(url?: string): RequestBuilder<T>
+  options<T>(url?: string): RequestBuilder<T>
   
   // Direct execution (axios-style)
-  request<T>(options: DirectRequestOptions): Promise<ApiResponse<T>>
+  request<T>(options: DirectRequestOptions): Promise<IgniterCallerApiResponse<T>>
   
   // Static methods
   static on(pattern: string | RegExp, callback: EventCallback): () => void
@@ -799,7 +868,8 @@ class IgniterCallerManager<TSchemas> {
 | `patch()` | `url?: string` | `RequestBuilder` | Create PATCH request |
 | `delete()` | `url?: string` | `RequestBuilder` | Create DELETE request |
 | `head()` | `url?: string` | `RequestBuilder` | Create HEAD request |
-| `request()` | `options: DirectRequestOptions` | `Promise<ApiResponse>` | Execute request directly |
+| `options()` | `url?: string` | `RequestBuilder` | Create OPTIONS request |
+| `request()` | `options: DirectRequestOptions` | `Promise<IgniterCallerApiResponse>` | Execute request directly |
 | `on()` | `pattern, callback` | `unsubscribe: Function` | Register global event listener |
 | `off()` | `pattern, callback?` | `void` | Remove event listener(s) |
 | `invalidate()` | `key: string` | `Promise<void>` | Invalidate specific cache entry |
@@ -818,6 +888,7 @@ class IgniterCallerRequestBuilder<TResponse> {
   url(url: string): this
   body<T>(body: T): this
   params<T>(params: T): this
+  query<T>(query: T): this
   headers(headers: Record<string, string>): this
   timeout(ms: number): this
   cache(cache: RequestCache, key?: string): this
@@ -827,7 +898,7 @@ class IgniterCallerRequestBuilder<TResponse> {
   responseType<T>(schema?: StandardSchemaV1<T>): RequestBuilder<T>
   getFile(url: string): { execute(): Promise<IgniterCallerFileResponse> }
   
-  execute(): Promise<ApiResponse<TResponse>>
+  execute(): Promise<IgniterCallerApiResponse<TResponse>>
 }
 ```
 
@@ -838,7 +909,8 @@ class IgniterCallerRequestBuilder<TResponse> {
 | `withLogger()` | `logger: IgniterLogger` | `this` | Override logger for this request |
 | `url()` | `url: string` | `this` | Set request URL |
 | `body()` | `body: any` | `this` | Set request body (JSON, FormData, Blob) |
-| `params()` | `params: Record<string, string \| number \| boolean>` | `this` | Set query parameters |
+| `params()` | `params: Record<string, string \| number \| boolean>` | `this` | Set path template params (`:id`) |
+| `query()` | `query: Record<string, string \| number \| boolean>` | `this` | Set query string params (typed when schema defines `query`) |
 | `headers()` | `headers: Record<string, string>` | `this` | Merge additional headers |
 | `timeout()` | `ms: number` | `this` | Set request timeout |
 | `cache()` | `cache: RequestCache, key?: string` | `this` | Set fetch cache mode + optional cache key |
@@ -847,22 +919,23 @@ class IgniterCallerRequestBuilder<TResponse> {
 | `fallback()` | `fn: () => T` | `this` | Provide fallback value on error |
 | `responseType()` | `schema?: StandardSchemaV1` | `RequestBuilder<T>` | Set expected response type (validates JSON/XML/CSV) |
 | `getFile()` | `url: string` | `{ execute(): Promise<IgniterCallerFileResponse> }` | **Deprecated**. Use `responseType<File>().execute()` instead |
-| `execute()` | None | `Promise<ApiResponse>` | Execute the request |
+| `execute()` | None | `Promise<IgniterCallerApiResponse>` | Execute the request |
 
 ---
 
 ### Types
 
-#### ApiResponse
+#### IgniterCallerApiResponse
+
+`execute()` returns a discriminated union — always branch on `result.ok`:
 
 ```typescript
-interface IgniterCallerApiResponse<TData> {
-  data?: TData;
-  error?: IgniterCallerError;
-  status?: number;
-  headers?: Headers;
-}
+type IgniterCallerApiResponse<TData, TError = IgniterError> =
+  | { ok: true; data: TData; status: number; headers?: Headers }
+  | { ok: false; error: TError; status: number; headers?: Headers };
 ```
+
+After narrowing `if (!result.ok && result.error.code === 'ORDER_NOT_FOUND')`, `result.error.details` is required when the schema defines concrete error details.
 
 #### RetryOptions
 
@@ -887,6 +960,23 @@ interface IgniterCallerSchemaValidationOptions {
 ---
 
 ## 🔧 Configuration
+
+### Response Adapters
+
+Response adapters remap validated wire bodies into the `execute()` developer experience. Exported from `@igniter-js/caller/adapters`:
+
+```typescript
+import {
+  IgniterCallerIdentityAdapter,  // default — wire passthrough
+  IgniterCallerCoreAdapter,      // unwrap Igniter.js { data, error } envelopes
+  MockCallerStoreAdapter,          // in-memory store for cache tests
+} from '@igniter-js/caller/adapters';
+```
+
+| Adapter | `kind` | Use when |
+| ------- | ------ | -------- |
+| `IgniterCallerIdentityAdapter` | `'identity'` | Generic REST APIs (default) |
+| `IgniterCallerCoreAdapter` | `'igniter-core'` | Igniter.js APIs with `{ data, error }` wire envelopes |
 
 ### Store Adapter
 
@@ -1027,8 +1117,10 @@ describe('API Client', () => {
   it('should fetch user', async () => {
     const result = await api.get('/users/:id').params({ id: '123' }).execute();
     
-    expect(result.error).toBeUndefined();
-    expect(result.data).toEqual({ id: '123', name: 'Test User' });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data).toEqual({ id: '123', name: 'Test User' });
+    }
   });
 
   it('should handle errors', async () => {
@@ -1044,7 +1136,10 @@ describe('API Client', () => {
 
     const result = await api.get('/error').execute();
     
-    expect(result.error).toBeDefined();
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toBeDefined();
+    }
   });
 });
 ```
@@ -1062,8 +1157,10 @@ describe('Integration: Real API', () => {
   it('should fetch users from real API', async () => {
     const result = await api.get('/users').execute();
     
-    expect(result.error).toBeUndefined();
-    expect(Array.isArray(result.data)).toBe(true);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(Array.isArray(result.data)).toBe(true);
+    }
   });
 });
 ```
@@ -1083,30 +1180,38 @@ const api = IgniterCaller.create()
 
 // ✅ Handle errors explicitly
 const result = await api.get('/users').execute();
-if (result.error) {
+if (!result.ok) {
   console.error(result.error);
   throw result.error;
 }
 
+// ✅ Use IgniterCallerCoreAdapter for Igniter.js APIs
+import { IgniterCallerCoreAdapter } from '@igniter-js/caller/adapters';
+
+const igniterApi = IgniterCaller.create()
+  .withSchemas(apiCallerSchemas)
+  .withAdapter(IgniterCallerCoreAdapter.create())
+  .build();
+
 // ✅ Use schema validation for type safety
-const api = IgniterCaller.create()
+const typedApi = IgniterCaller.create()
   .withSchemas(schemas, { mode: 'strict' })
   .build();
 
 // ✅ Cache expensive requests
-const result = await api
+const cached = await typedApi
   .get('/expensive')
   .stale(300_000) // 5 minutes
   .execute();
 
 // ✅ Use retry for transient failures
-const result = await api
+const retried = await typedApi
   .get('/unreliable')
   .retry(3, { backoff: 'exponential' })
   .execute();
 
 // ✅ Provide fallbacks for optional data
-const result = await api
+const withFallback = await typedApi
   .get('/optional')
   .fallback(() => defaultValue)
   .execute();
@@ -1121,7 +1226,8 @@ builder.state.baseURL = 'https://api.example.com'; // ❌ Won't work
 
 // ❌ Don't ignore errors
 const result = await api.get('/users').execute();
-console.log(result.data); // ❌ Might be undefined
+if (!result.ok) throw result.error;
+console.log(result.data); // ✅ Safe after ok check
 
 // ❌ Don't skip validation in production
 const api = IgniterCaller.create()
@@ -1342,7 +1448,7 @@ import { api } from '@/lib/api';
 export default async function UsersPage() {
   const result = await api.get('/users').execute();
   
-  if (result.error) {
+  if (!result.ok) {
     throw new Error('Failed to fetch users');
   }
   
@@ -1358,32 +1464,59 @@ export default async function UsersPage() {
 
 ### React Client Integration (`@igniter-js/caller/client`)
 
-The package ships a dedicated React layer with an `IgniterCallerProvider`, `useQuery`/`useMutate` hooks, cache management, and typed client wrappers — similar to TanStack Query but fully integrated with the caller's type system.
+The React client is a **single-caller** layer with:
 
-```typescript
+- Reduce API from schema `tags` + `operationId` (`api.users.list.useQuery()`)
+- Path fallback (`api.get('/x').useQuery()`)
+- Typed **session** (`resolve` + strategy + optional Standard Schema)
+- Runtime **request** overlay (`api.request.set`)
+- Discriminated **`onEvent`** lifecycle (plus ergonomic shortcuts)
+- Cache with dedupe, GC, abort, structural sharing, and optional multi-tab persistence
+
+```tsx
+// lib/caller.ts
+import { z } from 'zod';
+import { IgniterCaller } from '@igniter-js/caller';
+import { useIgniterCaller } from '@igniter-js/caller/client';
+
+export const AppSessionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type AppSession = z.infer<typeof AppSessionSchema>;
+export type AppCaller = typeof apiManager;
+export const useAppCaller = () => useIgniterCaller<AppCaller, AppSession>();
+
+export const apiManager = IgniterCaller.create()
+  .withBaseUrl('https://api.example.com')
+  .withSchemas(/* … tags + operationId … */)
+  .build();
+```
+
+```tsx
 // providers/api.tsx
 'use client';
 
 import { IgniterCallerProvider } from '@igniter-js/caller/client';
-import { api, authApi } from '@/lib/api';
+import { apiManager, AppSessionSchema } from '@/lib/caller';
 
 export function APIProvider({ children }: { children: React.ReactNode }) {
   return (
     <IgniterCallerProvider
-      callers={{ api, authApi }}
-      configs={{
-        api: {
-          headers: { 'X-Client': 'web' },
-          query: { version: 'v1' },
-        },
-        authApi: {
-          headers: { 'X-Auth-Client': 'web' },
-          cookies: { session: document.cookie },
-        },
+      caller={apiManager}
+      session={{
+        strategy: 'ttl',
+        ttlMs: 30_000,
+        schema: AppSessionSchema,
+        resolve: async () => ({
+          headers: { Authorization: `Bearer ${await getToken()}` },
+          credentials: 'include',
+          data: await fetchSession(),
+        }),
       }}
-      onError={(error) => {
-        console.error('API Error:', error.message);
-      }}
+      persistence={{ enabled: true, storage: 'localStorage' }}
+      onEvent={(e) => console.debug(e)}
+      onQueryError={(e) => console.error(e.error)}
     >
       {children}
     </IgniterCallerProvider>
@@ -1391,101 +1524,70 @@ export function APIProvider({ children }: { children: React.ReactNode }) {
 }
 ```
 
-```typescript
-// hooks/use-users.ts
-import { useIgniterCaller } from '@igniter-js/caller/client';
+```tsx
+const api = useAppCaller();
 
-export function useUsers() {
-  const caller = useIgniterCaller();
+const { data: session, refresh, clear } = api.useSession();
 
-  // useQuery on GET — auto-fetches on mount, supports staleTime, refetchInterval
-  const usersQuery = caller('api').get('/users').useQuery({
-    staleTime: 30_000,
-    refetchOnWindowFocus: true,
-  });
+const list = api.users.list.useQuery({
+  query: { page: '1' },
+  staleTime: 30_000,
+  keepPreviousData: true,
+  select: (data) => data.length,
+});
 
-  // useMutate on POST — manual trigger with typed variables
-  const createUser = caller('api').post('/users').useMutate({
-    onSuccess: () => usersQuery.invalidate(),
-  });
+const create = api.users.create.useMutation({
+  onSuccess: () => api.users.list.invalidate(),
+});
 
-  const createUserMutation = caller('api').post('/users').useMutate({
-    onSuccess: (data) => console.log('Created:', data),
-    onError: (error) => console.error('Failed:', error.message),
-    onSettled: () => console.log('Mutation settled'),
-  });
+await api.users.list.query({ query: { page: '1' } });
+api.users.list.prefetch({ query: { page: '1' } });
 
-  return {
-    data: usersQuery.data,
-    isLoading: usersQuery.isLoading,
-    isFetching: usersQuery.isFetching,
-    isError: usersQuery.isError,
-    error: usersQuery.error,
-    refetch: usersQuery.refetch,
-    invalidate: usersQuery.invalidate,
-    createUser: createUserMutation.mutate,
-    isCreating: createUserMutation.isLoading,
-  };
-}
-```
+// Path fallback
+api.get('/legacy').useQuery();
+api.post('/legacy').useMutation();
 
-```typescript
-// app/users/page.tsx
-'use client';
-
-import { APIProvider } from '@/providers/api';
-import { useUsers } from '@/hooks/use-users';
-
-function UsersContent() {
-  const { data, isLoading, createUser, isCreating, invalidate } = useUsers();
-
-  if (isLoading) return <div>Loading users...</div>;
-
-  return (
-    <div>
-      <button
-        onClick={() => createUser({ body: { name: 'New User', email: 'user@test.com' } })}
-        disabled={isCreating}
-      >
-        Add User
-      </button>
-      <button onClick={() => invalidate()}>Refresh</button>
-      <ul>
-        {data?.map((user) => (
-          <li key={user.id}>{user.name}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-export default function UsersPage() {
-  return (
-    <APIProvider>
-      <UsersContent />
-    </APIProvider>
-  );
-}
+// Session / request / reset
+api.session.set({ headers: { Authorization: `Bearer ${token}` } });
+api.request.set({ headers: { 'X-Locale': 'pt-BR' } });
+api.reset({ scope: 'cache' });   // invalidate all queries
+api.reset({ scope: 'session' }); // clear session + re-resolve next call
+api.reset({ scope: 'request' }); // clear request overlay
+api.reset({ scope: 'all' });     // full client reset
 ```
 
 **Client Hook API:**
 
-| Hook | Method | Description |
-|------|--------|-------------|
-| `.useQuery(options?)` | GET, HEAD | Auto-fetch on mount, supports `staleTime`, `refetchInterval`, `refetchOnWindowFocus`, `enabled`, `initialData` |
-| `.useMutate(options?)` | POST, PUT, PATCH, DELETE | Manual trigger via `.mutate(variables?)`, supports `onSuccess`/`onError`/`onSettled`/`onLoading` |
+| API | Surface | Description |
+|-----|---------|-------------|
+| `.useQuery(options?)` | Query ops / GET/HEAD/OPTIONS | Auto-fetch, `staleTime`, `gcTime`, `select`, `keepPreviousData`, `placeholderData`, focus/interval refetch |
+| `.useSuspenseQuery(options?)` | Query ops | Suspense-compatible query |
+| `.useMutation(options?)` | Mutation ops / POST/PUT/PATCH/DELETE | Manual `mutate`/`mutateAsync`, optimistic `onMutate` |
+| `.useSession(options?)` | Client | Observe session `data` / `error` / `isLoading`; `set` / `refresh` / `clear` |
+| `.query()` / `.mutate()` | Inline | Imperative calls sharing Provider cache/session |
+| `.prefetch()` / `.invalidate()` | Query ops | Warm cache / invalidate observers |
 
-**Client Config API (`caller('key').config`):**
+**Provider `session.strategy`:**
 
-| Config Option | Type | Description |
-|--------------|------|-------------|
-| `headers` | `Record<string, string>` | Default headers for this caller |
-| `cookies` | `Record<string, string>` | Default cookies sent as `Cookie` header |
-| `query` | `Record<string, string \| number \| boolean>` | Default query params appended to every request |
-| `onQueryLoading` | `(loading: boolean) => void` | Global loading callback for queries |
-| `onQuerySuccess` | `(data: unknown) => void` | Global success callback for queries |
-| `onQueryError` | `(error: IgniterError) => void` | Global error callback for queries |
-| `onQuerySettled` | `(data: unknown, error: unknown) => void` | Global settled callback for queries |
+| Strategy | Behavior |
+|----------|----------|
+| `ttl` (default) | Resolve session on demand, cache for `ttlMs` (default 30s) |
+| `every-request` | Resolve on every request |
+| `mount` | Resolve once until `api.session.refresh()` / `reset({ scope: 'session' })` |
+
+**Merge order (call wins):** session transport → `api.request` overlay → per-call options.
+
+**Adapter parity:** build with `IgniterCallerCoreAdapter` so hook `data` / `error` match `execute()` (unwrapped payload + typed error codes). Without an adapter, hooks keep the wire schema shape.
+
+```ts
+import { IgniterCallerCoreAdapter } from '@igniter-js/caller/adapters';
+
+export const apiManager = IgniterCaller.create()
+  .withBaseUrl('https://api.example.com')
+  .withSchemas(/* … */)
+  .withAdapter(IgniterCallerCoreAdapter.create())
+  .build();
+```
 
 ### React with TanStack Query
 
@@ -1498,7 +1600,7 @@ function useUsers() {
     queryKey: ['users'],
     queryFn: async () => {
       const result = await api.get('/users').execute();
-      if (result.error) throw result.error;
+      if (!result.ok) throw result.error;
       return result.data;
     },
   });
@@ -1528,7 +1630,7 @@ const api = IgniterCaller.create()
 app.get('/proxy/users', async (req, res) => {
   const result = await api.get('/users').execute();
   
-  if (result.error) {
+  if (!result.ok) {
     return res.status(result.status || 500).json({
       error: result.error.message,
     });
