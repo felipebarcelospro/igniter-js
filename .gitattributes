@@ -1,0 +1,21 @@
+# Normalize line endings to LF in the repository.
+# Prevents CRLF conversions (git autocrlf) from breaking tests that assert
+# on "\n" (frontmatter parsing, snapshots, fixtures) on Windows checkouts.
+* text=auto eol=lf
+
+# Binary files must never be normalized
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.otf binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.lock binary
