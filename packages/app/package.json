@@ -1,0 +1,111 @@
+{
+  "name": "@igniter-js/app",
+  "version": "0.1.5",
+  "description": "Type-safe React application shell — routing, state, triggers, and forms",
+  "author": "Felipe Barcelos <felipebarcelospro@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/felipebarcelospro/igniter-js.git",
+    "directory": "packages/app"
+  },
+  "bugs": {
+    "url": "https://github.com/felipebarcelospro/igniter-js/issues"
+  },
+  "homepage": "https://igniterjs.com",
+  "keywords": [
+    "igniter",
+    "igniterjs",
+    "react",
+    "router",
+    "tanstack",
+    "routing",
+    "state",
+    "commands",
+    "forms",
+    "typescript",
+    "type-safe"
+  ],
+  "main": "dist/index.js",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "AGENTS.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    },
+    "./state": {
+      "types": "./dist/state/index.d.ts",
+      "import": "./dist/state/index.mjs",
+      "require": "./dist/state/index.js"
+    },
+    "./trigger": {
+      "types": "./dist/trigger/index.d.ts",
+      "import": "./dist/trigger/index.mjs",
+      "require": "./dist/trigger/index.js"
+    },
+    "./form": {
+      "types": "./dist/form/index.d.ts",
+      "import": "./dist/form/index.mjs",
+      "require": "./dist/form/index.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsup --watch",
+    "build": "tsup && npm run build:types",
+    "build:types": "tsc --emitDeclarationOnly --project tsconfig.build.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src --ext .ts,.tsx",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "lodash.isequal": "^4.5.0",
+    "use-sync-external-store": "^1.4.0"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": "^1.x",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^4.x"
+  },
+  "peerDependenciesMeta": {
+    "react-hook-form": {
+      "optional": true
+    },
+    "@hookform/resolvers": {
+      "optional": true
+    },
+    "@igniter-js/core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@hookform/resolvers": "^5.4.0",
+    "@igniter-js/typescript-config": "*",
+    "@tanstack/react-router": "^1.x",
+    "@testing-library/react": "^16.x",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^29.1.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-hook-form": "^7.81.0",
+    "tsup": "^8.3.5",
+    "typescript": "^5.6.3",
+    "vitest": "^2.x",
+    "zod": "^4.x"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
