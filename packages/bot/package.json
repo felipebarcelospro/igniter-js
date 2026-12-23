@@ -117,12 +117,13 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "clean": "rm -rf dist",
+    "check:package": "node scripts/check-package.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.types.json",
     "lint": "eslint src --ext .ts",
     "lint:fix": "eslint src --ext .ts --fix",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run clean && npm run build && npm run typecheck"
+    "prepublishOnly": "npm run clean && npm run build && npm run typecheck && npm run check:package"
   },
   "dependencies": {
     "zod": "^3.25.0 || ^4.0.0"
