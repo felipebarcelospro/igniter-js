@@ -1,585 +1,299 @@
 ---
 title: API Reference
-description: Complete API reference for @igniter-js/bot. Builder methods, Bot class, adapters, middlewares, plugins, types, and error codes.
+description: Reference of @igniter-js/bot. Builder and Bot methods, context, commands, content types, errors, sessions, plugins, and import paths.
 ---
 
 ## API Reference
 
-This page documents every public API surface of `@igniter-js/bot`. All methods, types, and exports are listed with their signatures and descriptions.
+Signatures are simplified for reading. Your editor shows the full types.
 
 ---
 
-## IgniterBotBuilder
+## Import Paths
 
-The main entry point for constructing bots.
+Everything is available from `@igniter-js/bot`. These paths load only one part:
 
-### Static Methods
+| Path | Contents |
+|------|----------|
+| `@igniter-js/bot/adapters` | `telegram`, `whatsapp`, `discord`, `zaileys`, `builtinAdapters` |
+| `@igniter-js/bot/adapters/nextjs` | `nextRouteHandlerAdapter` |
+| `@igniter-js/bot/adapters/tanstack-start` | `tanstackStartRouteHandlerAdapter` |
+| `@igniter-js/bot/middlewares` | `authMiddleware`, `roleMiddleware`, `rateLimitMiddleware`, `loggingMiddleware`, `commandLoggingMiddleware` and their presets |
+| `@igniter-js/bot/plugins` | `analyticsPlugin` |
+| `@igniter-js/bot/stores` | `memoryStore`, `MemorySessionStore` |
+| `@igniter-js/bot/types` | All types |
 
-#### `IgniterBot.create()`
+---
 
-Creates a new builder instance.
+## IgniterBot (Builder)
 
-```typescript
-static create(): IgniterBotBuilder
-```
+`IgniterBot.create()` starts a builder. Each `add*`, `usePlugin` and `withSessionStore` call returns a builder with updated types, so **keep the calls chained**.
 
-### Identity Methods
+### Configuration
 
-#### `withHandle(handle: string): this`
+| Method | Description |
+|--------|-------------|
+| `withHandle(handle)` | Handle used to detect mentions, such as `@mybot`. Also fills `id` and `name`. |
+| `withId(id)` | Replaces the `id` taken from the handle |
+| `withName(name)` | Replaces the `name` taken from the handle |
+| `withLogger(logger)` | Logger with `debug`, `info`, `warn` and `error` (console, Pino, Winston) |
+| `withSessionStore(store)` | Where sessions are kept. The type of the store types `ctx.session.data`. Default: memory. |
+| `withOptions(options)` | See [BotOptions](#botoptions) |
 
-Sets the bot handle (e.g., `@mybot`). Auto-generates `id` and `name` from the handle if not set explicitly.
+### Features
 
-```typescript
-withHandle(handle: string): this
-```
+| Method | Description | What it types |
+|--------|-------------|---------------|
+| `addAdapter(key, adapter)` | Adds one platform | `bot.adapter`, `bot.handle()` |
+| `addAdapters({ key: adapter })` | Adds several platforms | `bot.adapter`, `bot.handle()` |
+| `addCommand(name, command)` | Adds a command | `params`, from `args` |
+| `addCommands({ name: command })` | Adds several commands | `params` of each one |
+| `addCommandGroup(prefix, commands)` | Adds commands named `prefix_name` | `params` of each one |
+| `addMiddleware(middleware)` | Adds a middleware | Fields it returns, in `ctx` |
+| `addMiddlewares([middleware])` | Adds several middlewares | Fields they return, in `ctx` |
+| `usePlugin(plugin)` | Adds a plugin | Its adapters, commands and `ctx` fields |
 
-#### `withId(id: string): this`
+### Events
 
-Sets a unique bot identifier. Optional — derived from handle if not provided.
+| Method | Runs |
+|--------|------|
+| `onMessage((ctx) => …)` | On every message, including commands |
+| `onCommand((ctx) => …)` | Before each registered command |
+| `onError((ctx) => …)` | When a middleware, listener or command fails. The error is in `ctx.error`. |
+| `onStart(() => …)` | On `bot.start()` |
 
-```typescript
-withId(id: string): this
-```
+### `build()`
 
-#### `withName(name: string): this`
+Returns the [`Bot`](#bot). Throws when there is no adapter, or no handle in the builder or in every adapter.
 
-Sets a human-readable display name. Optional — derived from handle if not provided.
-
-```typescript
-withName(name: string): this
-```
-
-### Configuration Methods
-
-#### `withLogger(logger: BotLogger): this`
-
-Configures a structured logger for the bot and all adapters.
-
-```typescript
-withLogger(logger: BotLogger): this
-```
-
-The `BotLogger` interface:
-
-```typescript
-interface BotLogger {
-  debug?: (...args: any[]) => void
-  info?: (...args: any[]) => void
-  warn?: (...args: any[]) => void
-  error?: (...args: any[]) => void
-}
-```
-
-#### `withSessionStore(store: BotSessionStore): this`
-
-Configures session storage for conversational state.
+### BotOptions
 
 ```typescript
-withSessionStore(store: BotSessionStore): this
-```
-
-#### `withOptions(options: BotOptions): this`
-
-Sets advanced bot options.
-
-```typescript
-withOptions(options: BotOptions): this
-
 interface BotOptions {
-  timeout?: number                      // Timeout of each platform request in ms (default: 60000)
-  retries?: number                      // Retries when rate limited (default: 2)
-  autoRegisterCommands?: boolean        // Register commands on bot.start() (default: true)
-  errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
+  /** Timeout of each platform request in ms (default: 60000) */
+  timeout?: number
+  /** Retries when rate limited, waiting what the platform asks (default: 2) */
+  retries?: number
+  /** Register commands on the platforms on bot.start() (default: true) */
+  autoRegisterCommands?: boolean
+  /** Called with every error, like onError */
+  errorHandler?: (error: BotError, context?: BotContext) => unknown
 }
-```
-
-### Adapter Methods
-
-#### `addAdapter(key: string, adapter: IBotAdapter): IgniterBotBuilder`
-
-Adds a single platform adapter. Returns a new builder with updated generic types.
-
-```typescript
-addAdapter<K extends string, A extends IBotAdapter<any>>(
-  key: K,
-  adapter: A
-): IgniterBotBuilder<TAdapters & Record<K, A>, TCommands, TContext>
-```
-
-#### `addAdapters(adapters: Record<string, IBotAdapter>): IgniterBotBuilder`
-
-Adds multiple adapters at once.
-
-```typescript
-addAdapters<A extends Record<string, IBotAdapter<any>>>(
-  adapters: A
-): IgniterBotBuilder<TAdapters & A, TCommands, TContext>
-```
-
-### Command Methods
-
-#### `addCommand(name: string, command: BotCommand): IgniterBotBuilder`
-
-Registers a command. Returns a new builder with updated types.
-
-```typescript
-addCommand<K extends string, C extends BotCommand<TContext>>(
-  name: K,
-  command: C
-): IgniterBotBuilder<TAdapters, TCommands & Record<K, C>, TContext>
-```
-
-#### `addCommands(commands: Record<string, BotCommand>): IgniterBotBuilder`
-
-Registers multiple commands at once.
-
-```typescript
-addCommands<C extends Record<string, BotCommand<TContext>>>(
-  commands: C
-): IgniterBotBuilder<TAdapters, TCommands & C, TContext>
-```
-
-#### `addCommandGroup(prefix: string, commands: Record<string, BotCommand>): IgniterBotBuilder`
-
-Registers prefixed commands (e.g., `admin_ban`, `admin_kick`).
-
-```typescript
-addCommandGroup<C extends Record<string, BotCommand<TContext>>>(
-  prefix: string,
-  commands: C
-): IgniterBotBuilder<TAdapters, TCommands, TContext>
-```
-
-### Middleware Methods
-
-#### `addMiddleware(middleware: Middleware): IgniterBotBuilder`
-
-Adds a middleware to the pipeline.
-
-```typescript
-addMiddleware<TContextAdditions>(
-  middleware: Middleware<TContext, TContextAdditions>
-): IgniterBotBuilder<TAdapters, TCommands, TContext & Awaited<TContextAdditions>>
-```
-
-#### `addMiddlewares(middlewares: Middleware[]): this`
-
-Adds multiple middlewares at once.
-
-```typescript
-addMiddlewares(middlewares: Middleware<TContext, any>[]): this
-```
-
-### Plugin Methods
-
-#### `usePlugin(plugin: BotPlugin): this`
-
-Loads a plugin, registering all its commands, middlewares, adapters, and hooks.
-
-```typescript
-usePlugin(plugin: BotPlugin): this
-```
-
-### Event Listener Methods
-
-#### `onMessage(handler: BotEventHandler): this`
-
-Registers a message event listener.
-
-```typescript
-onMessage(handler: BotEventHandler<TContext>): this
-
-type BotEventHandler<TContext> = (ctx: TContext) => Promise<void> | void
-```
-
-#### `onError(handler: BotErrorHandler): this`
-
-Registers an error event listener.
-
-```typescript
-onError(handler: BotErrorHandler<TContext>): this
-
-type BotErrorHandler<TContext> = (
-  ctx: TContext & { error: BotError },
-) => Promise<void> | void
-```
-
-#### `onCommand(handler: BotEventHandler): this`
-
-Registers a listener that runs before every registered command.
-
-```typescript
-onCommand(handler: BotEventHandler<TContext>): this
-```
-
-#### `onStart(handler: BotStartHandler): this`
-
-Registers a startup hook.
-
-```typescript
-onStart(handler: BotStartHandler): this
-
-type BotStartHandler = () => Promise<void> | void
-```
-
-### Build Method
-
-#### `build(): Bot`
-
-Validates configuration and returns the immutable Bot instance.
-
-```typescript
-build(): Bot<TAdapters, Middleware<TContext, any>[], TCommands>
-```
-
-Throws if:
-- No adapters are registered
-- No handle is configured (neither global nor in any adapter)
-
----
-
-## Bot Class
-
-The runtime bot instance. Returned by `builder.build()`.
-
-### Properties
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `id` | `string` | Unique bot identifier |
-| `name` | `string` | Display name |
-| `botHandle` | `string \| undefined` | Global handle |
-
-### Methods
-
-#### `start(): Promise<void>`
-
-Initializes all adapters (registers webhooks, commands, etc.) and runs startup hooks.
-
-```typescript
-async start(): Promise<void>
-```
-
-#### `handle(provider: string, request: Request): Promise<Response>`
-
-Routes an incoming request to the appropriate adapter.
-
-```typescript
-async handle(provider: string, request: Request): Promise<Response>
-```
-
-Throws `BotError` with code `PROVIDER_NOT_FOUND` if the adapter isn't registered.
-
-#### `send(params: BotSendParams): Promise<void>`
-
-Sends an outbound message through a specific adapter.
-
-```typescript
-async send(params: BotSendParams): Promise<void>
-
-type BotSendParams<TConfig> = {
-  provider: string
-  channel: string
-  content: BotOutboundContent
-  options?: BotSendOptions
-  config: TConfig
-}
-```
-
-Throws `BotError` with code `CONTENT_TYPE_NOT_SUPPORTED` if the adapter doesn't support the content type.
-
-#### `on(event: BotEvent, callback: Function): void`
-
-Registers a runtime event listener.
-
-```typescript
-on(event: BotEvent, callback: (ctx: BotContext) => Promise<void>): void
-
-type BotEvent = 'start' | 'message' | 'error'
-```
-
-#### `registerCommand(name: string, command: BotCommand): this`
-
-Dynamically registers a command at runtime.
-
-```typescript
-registerCommand(name: string, command: BotCommand): this
-```
-
-#### `registerAdapter(key: string, adapter: IBotAdapter): this`
-
-Dynamically registers an adapter at runtime.
-
-```typescript
-registerAdapter<K extends string, A extends IBotAdapter<any>>(key: K, adapter: A): this
-```
-
-#### `use(middleware: Middleware): this`
-
-Dynamically adds a middleware at runtime.
-
-```typescript
-use(mw: Middleware<any, any>): this
-```
-
-#### `onPreProcess(hook: Function): this`
-
-Registers a hook that runs before the middleware pipeline (for session loading, context enrichment).
-
-```typescript
-onPreProcess(hook: (ctx: BotContext) => Promise<void> | void): this
-```
-
-#### `onPostProcess(hook: Function): this`
-
-Registers a hook that runs after successful processing.
-
-```typescript
-onPostProcess(hook: (ctx: BotContext) => Promise<void> | void): this
-```
-
-#### `emit(event: BotEvent, ctx: BotContext): Promise<void>`
-
-Manually emits an event to registered listeners.
-
-```typescript
-async emit(event: BotEvent, ctx: BotContext): Promise<void>
-```
-
-#### `getAdapter(provider: string): IBotAdapter | undefined`
-
-Returns the adapter for a specific provider.
-
-```typescript
-getAdapter(provider: string): IBotAdapter<any> | undefined
-```
-
-#### `getAdapters(): Record<string, IBotAdapter>`
-
-Returns all registered adapters.
-
-```typescript
-getAdapters(): Record<string, IBotAdapter<any>>
-```
-
-### Static Methods
-
-#### `Bot.adapter(config): AdapterFactory`
-
-Creates a typed adapter factory. Used internally by built-in adapters and for custom adapters.
-
-```typescript
-static adapter<TConfig extends ZodObject<any>>(config: {
-  name: string
-  parameters: TConfig
-  capabilities: BotAdapterCapabilities
-  verify?: (params: AdapterVerifyParams) => Promise<Response | null>
-  init: (params: AdapterInitParams) => Promise<void>
-  handle: (params: AdapterHandleParams) => Promise<Omit<BotContext, 'bot' | 'session' | ...> | null>
-  sendTyping?: (params: AdapterSendTypingParams) => Promise<void>
-  client?: (config, logger?) => AdapterClient
-  sendText?: (params: AdapterSendTextParams) => Promise<string | void>
-  sendImage?: (params: AdapterSendImageParams) => Promise<string | void>
-  // ... all send methods, editMessage, deleteMessage
-}): (config?: Partial<TypeOf<TConfig>>) => IBotAdapter<TConfig>
-```
-
-#### `Bot.command(command): BotCommand`
-
-Validates and returns a command definition.
-
-```typescript
-static command<TContext, TArgs = string[]>(
-  command: BotCommand<TContext, TArgs>
-): BotCommand<TContext, TArgs>
-```
-
-#### `Bot.middleware(middleware): Middleware`
-
-Validates and returns a middleware function.
-
-```typescript
-static middleware<TContext, TReturn>(
-  middleware: (ctx: TContext, next: () => Promise<void>) => Promise<TReturn>
-): (ctx: TContext, next: () => Promise<void>) => Promise<TReturn>
-```
-
-#### `Bot.create(config): Bot`
-
-Internal factory. **Deprecated:** Use `IgniterBot` builder instead.
-
-```typescript
-static create<TAdapters, TMiddlewares, TCommands>(config: {
-  id: string
-  name: string
-  handle?: string
-  adapters: TAdapters
-  middlewares?: TMiddlewares
-  commands?: TCommands
-  on?: Partial<Record<BotEvent, (ctx: BotContext) => Promise<void>>>
-  logger?: BotLogger
-  sessionStore?: BotSessionStore
-}): Bot<TAdapters, TMiddlewares, TCommands>
 ```
 
 ---
 
-## BotCommand Interface
+## Bot
 
-```typescript
-interface BotCommand<TContext = BotContext, TArgs = any> {
-  name: string
-  aliases?: string[]
-  description: string
-  /** Sent to the user when the arguments are invalid. */
-  help?: string
-  /** Validates and types the arguments. */
-  args?: ZodType<TArgs>
-  /** Receives the validated arguments, or `string[]` without `args`. */
-  handle: (ctx: TContext, params: TArgs) => unknown
-  /** Chosen by the first word after the command. */
-  subcommands?: Record<string, Omit<BotCommand<TContext>, 'name' | 'aliases'>>
-}
-```
+| Member | Description |
+|--------|-------------|
+| `start()` | Sets webhooks, registers commands and opens connections |
+| `stop()` | Runs the plugins' `onStop` hooks and closes connections |
+| `handle(key)` | Returns the `(request: Request) => Promise<Response>` handler of an adapter |
+| `send({ provider, channel, content, options? })` | Sends a message and resolves to its ID |
+| `adapter.<key>` | [Platform client](/docs/bots/adapters#platform-client) of an adapter |
+| `on(event, callback)` | Listens to `message`, `command`, `error` or `start` |
+| `emit(event, ctx)` | Emits an event to the listeners |
+| `use(middleware)` | Adds a middleware after `build()` |
+| `registerCommand(name, command)` | Adds a command after `build()` |
+| `registerAdapter(key, adapter)` | Adds an adapter after `build()`. Use the returned bot to keep its types. |
+| `onPreProcess((ctx) => …)` | Runs before the middlewares |
+| `onPostProcess((ctx) => …)` | Runs after a message is handled without errors |
+| `id`, `name`, `botHandle` | Identity of the bot |
 
-See [Commands](/docs/bots/commands) for how words are assigned to `args` and how subcommands are chosen.
+### Static Helpers
+
+| Method | Description |
+|--------|-------------|
+| `Bot.command(command)` | Validates and types a command declared in its own file |
+| `Bot.middleware(middleware)` | Validates and types a middleware declared in its own file |
+| `Bot.adapter(definition)` | Creates an adapter for another platform. See [Custom Adapters](/docs/bots/adapters#custom-adapters). |
 
 ---
 
-## BotContext Interface
+## BotContext
 
-```typescript
-interface BotContext {
-  event: BotEvent                               // 'start' | 'message' | 'error'
-  provider: string                               // 'telegram' | 'whatsapp' | 'discord'
+Received by every middleware, listener and command.
 
-  bot: {
-    id: string
-    name: string
-    send: (params: Omit<BotSendParams<any>, 'config'>) => Promise<string | undefined>
-    getAdapter?: (provider: string) => IBotAdapter | undefined
-    getAdapters?: () => Record<string, IBotAdapter>
-  }
+### Data
 
-  channel: {
-    id: string
-    name: string
-    isGroup: boolean
-    threadId?: string
-  }
+| Field | Type | Description |
+|-------|------|-------------|
+| `event` | `'message' \| 'command' \| 'error' \| 'start'` | Current event |
+| `provider` | `string` | Key of the adapter that received the message |
+| `channel` | `{ id, name, isGroup, threadId? }` | Chat. `threadId` is the topic of a Telegram forum. |
+| `message.id` | `string \| undefined` | Message ID |
+| `message.content` | `BotInboundContent \| undefined` | [Content](#received-content), told apart by `type` |
+| `message.attachments` | `BotAttachmentContent[] \| undefined` | Files of the message |
+| `message.author` | `{ id, name, username }` | Who wrote it |
+| `message.isMentioned` | `boolean` | Whether the bot was mentioned |
+| `message.replyTo` | `{ id, authorId?, text? } \| undefined` | Quoted message |
+| `session` | `BotSessionHelper` | [Session](#sessions) of this person in this chat |
+| `bot` | `{ id, name, send, react, getAdapter, getAdapters }` | Bot handling the message |
 
-  message: {
-    id?: string
-    content?: BotContent
-    attachments?: BotAttachmentContent[]
-    author: {
-      id: string
-      name: string
-      username: string
-    }
-    isMentioned: boolean
-    replyTo?: { id: string; authorId?: string; text?: string }
-  }
+### Replies
 
-  session: BotSessionHelper
+All of them resolve to the ID of the sent message, except `replyStream`, which resolves to the full text.
 
-  reply(content: BotOutboundContent | string, options?: BotSendOptions): Promise<string | undefined>
-  replyWithButtons(text: string, buttons: BotButton[], options?: BotSendOptions): Promise<string | undefined>
-  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
-  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<string | undefined>
-  editMessage?(messageId: string, content: BotOutboundContent): Promise<void>
-  deleteMessage?(messageId: string): Promise<void>
-  react?(emoji: string, messageId?: string): Promise<void>
-  sendTyping?(): Promise<void>
-  onFinish?(callback: (error?: unknown) => unknown): void
-}
-```
+| Method | Description |
+|--------|-------------|
+| `reply(textOrContent, options?)` | Markdown text or any [content](#sent-content) |
+| `replyStream(chunks, options?)` | Text still being generated, from any `AsyncIterable<string>` |
+| `replyRich(markdown, options?)` | Headings, tables and long texts (Telegram and Zaileys) |
+| `replyWithButtons(text, buttons, options?)` | A list of buttons, or a list of rows |
+| `replyWithImage(urlOrFile, caption?, options?)` | Image |
+| `replyWithVoice(urlOrFile, caption?, options?)` | Voice message |
+| `replyWithDocument(file, caption?, options?)` | File |
+
+### Actions
+
+These exist only when the platform supports them, so call them with `?.`:
+
+| Method | Description |
+|--------|-------------|
+| `sendTyping?.()` | Shows "typing" |
+| `editMessage?.(messageId, content)` | Edits a sent message |
+| `deleteMessage?.(messageId)` | Deletes a message |
+| `react?.(emoji, messageId?)` | Reacts to a message, by default the current one |
+| `onFinish?.((error?) => …)` | Runs after the listeners and the command finish or fail |
+
+### BotSendOptions
+
+| Option | Description |
+|--------|-------------|
+| `replyToMessageId` | Quotes a message |
+| `threadId` | Topic of a Telegram forum. Filled automatically when replying. |
+| `autoFormat` | Converts Markdown to the platform's format (default: `true`) |
+| `parseMode` | `'HTML' \| 'Markdown' \| 'MarkdownV2' \| 'Rich'`, for text already formatted (Telegram) |
+| `disableWebPagePreview` | Hides link previews |
+| `disableNotification` | Sends silently |
+| `protectContent` | Blocks forwarding (Telegram) |
+
+---
+
+## BotCommand
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `name` | `string` | Name without slash or spaces |
+| `description` | `string` | Shown in the platform's command list |
+| `handle` | `(ctx, params) => unknown` | Receives the validated `args`, or `string[]` without them |
+| `args` | Zod schema | Optional. Validates and types `params`. |
+| `help` | `string` | Optional. Sent when the arguments are invalid. |
+| `aliases` | `string[]` | Optional. Other names. |
+| `subcommands` | `Record<string, …>` | Optional. Chosen by the first word after the command. |
+
+See [Commands](/docs/bots/commands).
 
 ---
 
 ## Content Types
 
-### BotOutboundContent (Send)
+### Sent Content
+
+Accepted by `ctx.reply()` and `bot.send()`:
+
+| `type` | Fields |
+|--------|--------|
+| `text` | `content` |
+| `rich` | `markdown` or `html` |
+| `image`, `video` | `content` (URL), `file?`, `caption?` |
+| `audio`, `voice`, `sticker` | `content` (URL), `file?` |
+| `document` | `content` (URL) or `file`, `filename?`, `caption?` |
+| `location` | `latitude`, `longitude`, `name?`, `address?` |
+| `contact` | `phoneNumber`, `firstName`, `lastName?` |
+| `poll` | `question`, `options`, `correctOptionId?` (quiz), `isAnonymous?` |
+| `interactive` | `text`, `buttons?`, `inlineKeyboard?`, `menu?`, `quickReplies?`, `footer?` |
+| `reply` | `messageId`, `content` |
+
+### Received Content
+
+`ctx.message.content` has one of the types above, except `rich` and `reply`, or one of these:
+
+| `type` | Fields |
+|--------|--------|
+| `command` | `command`, `params` |
+| `callback` | `callbackId`, `data`: a pressed button |
+| `poll_answer` | `pollId`, `optionIds`: a vote in a poll |
+
+### BotButton
 
 ```typescript
-type BotOutboundContent =
-  | BotTextContent        // { type: 'text', content: string }
-  | BotImageContent       // { type: 'image', content: string, file?: File, caption?: string }
-  | BotVideoContent       // { type: 'video', content: string, file?: File, caption?: string }
-  | BotAudioContent       // { type: 'audio', content: string, file?: File }
-  | BotDocumentContent    // { type: 'document', content: string, file: File, filename?: string, caption?: string }
-  | BotStickerContent     // { type: 'sticker', content: string, file?: File }
-  | BotLocationContent    // { type: 'location', latitude: number, longitude: number, name?: string, address?: string }
-  | BotContactContent     // { type: 'contact', phoneNumber: string, firstName: string, lastName?: string }
-  | BotPollContent        // { type: 'poll', question: string, options: string[], ... }
-  | BotInteractiveContent // { type: 'interactive', text: string, buttons?: BotButton[], inlineKeyboard?: BotInlineKeyboardRow[] }
-  | BotReplyContent       // { type: 'reply', messageId: string, content: BotOutboundContent }
-```
-
-### BotSendOptions
-
-```typescript
-interface BotSendOptions {
-  replyToMessageId?: string
-  threadId?: string
-  disableWebPagePreview?: boolean
-  disableNotification?: boolean
-  parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2'
-  protectContent?: boolean
-  autoFormat?: boolean
+interface BotButton {
+  id: string
+  label: string
+  action: 'url' | 'callback' | 'phone' | 'location' | 'share' | 'copy'
+  data?: string | { url: string } | { phone: string }
+  emoji?: string
+  style?: 'primary' | 'success' | 'danger' // Telegram and Discord
 }
 ```
 
 ---
 
-## BotError
+## Errors
 
-```typescript
-class BotError extends Error {
-  code: BotErrorCode
-  meta?: Record<string, unknown>
+`BotError` has a `code`, optional `meta`, and the original error in `cause`:
 
-  constructor(code: BotErrorCode, message?: string, meta?: Record<string, unknown>)
-}
+| Code | Meaning |
+|------|---------|
+| `HANDLER_FAILED` | A middleware, listener or command failed. See `error.cause`. |
+| `INVALID_COMMAND_PARAMETERS` | The arguments do not match the command's `args` |
+| `COMMAND_NOT_FOUND` | No command with this name |
+| `CONTENT_TYPE_NOT_SUPPORTED` | The platform does not support this content |
+| `INVALID_CONTENT` | The content is incomplete or invalid |
+| `PROVIDER_NOT_FOUND` | No adapter with this key |
+| `CLIENT_NOT_PROVIDED` | The platform client is not available |
+| `ADAPTER_HANDLE_RETURNED_NULL` | The adapter returned no context |
 
-type BotErrorCode =
-  | 'CLIENT_NOT_PROVIDED'
-  | 'PROVIDER_NOT_FOUND'
-  | 'COMMAND_NOT_FOUND'
-  | 'INVALID_COMMAND_PARAMETERS'
-  | 'ADAPTER_HANDLE_RETURNED_NULL'
-  | 'CONTENT_TYPE_NOT_SUPPORTED'
-  | 'INVALID_CONTENT'
-```
+Requests refused by a platform throw `BotApiError`, with `status`, `response` and `retryAfter`.
 
 ---
 
-## Session Interfaces
-
-### BotSessionStore
+## Sessions
 
 ```typescript
-interface BotSessionStore {
-  get(userId: string, channelId: string): Promise<BotSession | null>
-  set(userId: string, channelId: string, session: BotSession): Promise<void>
+interface BotSession<TData = Record<string, any>> {
+  userId: string
+  channelId: string
+  data: Partial<TData>
+  createdAt: Date
+  updatedAt: Date
+  expiresAt?: Date
+}
+
+// ctx.session
+interface BotSessionHelper<TData = Record<string, any>> extends BotSession<TData> {
+  update(data: Partial<TData>): Promise<void> // merges and saves
+  save(): Promise<void>
+  delete(): Promise<void>
+}
+
+// Implement it to keep sessions in your database
+interface BotSessionStore<TData = any> {
+  get(userId: string, channelId: string): Promise<BotSession<TData> | null>
+  set(userId: string, channelId: string, session: BotSession<TData>): Promise<void>
   delete(userId: string, channelId: string): Promise<void>
   clear(userId: string): Promise<void>
 }
 ```
 
-### BotSessionHelper
+---
+
+## Middleware
 
 ```typescript
-interface BotSessionHelper extends BotSession {
-  save(): Promise<void>
-  delete(): Promise<void>
-  update(data: Partial<Record<string, any>>): Promise<void>
-}
+type Middleware<TContext = BotContext, TAdditions = TContext> = (
+  ctx: TContext,
+  next: () => Promise<void>,
+) => Promise<void | string | undefined | Partial<TAdditions>>
 ```
+
+Use `Middleware<BotContext, { user: User }>` for a middleware that adds `ctx.user`. See [Middlewares](/docs/bots/middlewares).
 
 ---
 
-## Plugin Interface
+## BotPlugin
 
 ```typescript
 interface BotPlugin {
@@ -590,10 +304,10 @@ interface BotPlugin {
   middlewares?: Middleware<any, any>[]
   adapters?: Record<string, IBotAdapter<any>>
   hooks?: {
-    onStart?: () => Promise<void> | void
-    onMessage?: (ctx: BotContext) => Promise<void> | void
-    onError?: (ctx: BotContext & { error: BotError }) => Promise<void> | void
-    onStop?: () => Promise<void> | void
+    onStart?: () => unknown
+    onMessage?: (ctx: BotContext) => unknown
+    onError?: (ctx: BotContext & { error: BotError }) => unknown
+    onStop?: () => unknown
   }
   config?: Record<string, any>
 }
@@ -601,39 +315,10 @@ interface BotPlugin {
 
 ---
 
-## Exports
-
-### Main Exports
-
-```typescript
-export { IgniterBot, IgniterBotBuilder } from './builder'
-export { Bot, BotError, BotErrorCodes } from './bot.provider'
-export { telegram } from './adapters/telegram'
-export { whatsapp } from './adapters/whatsapp'
-export { discord } from './adapters/discord'
-export { nextRouteHandlerAdapter } from './adapters/nextjs'
-export { tanstackStartRouteHandlerAdapter } from './adapters/tanstack-start'
-export { adapters } from './index' // Convenience: { telegram, whatsapp, discord }
-export { VERSION } from './index'
-
-// Middlewares
-export { authMiddleware, authPresets, roleMiddleware } from './middlewares/auth'
-export { rateLimitMiddleware, rateLimitPresets, memoryRateLimitStore } from './middlewares/rate-limit'
-export { loggingMiddleware, loggingPresets, commandLoggingMiddleware } from './middlewares/logging'
-
-// Plugins
-export { analyticsPlugin } from './plugins/analytics'
-
-// Stores
-export { memoryStore, MemorySessionStore } from './stores/memory'
-```
-
----
-
 ## Next Steps
 
 <Cards>
-  <Card title="Best Practices" description="Production patterns, security tips, and anti-patterns to avoid." href="/docs/bots/best-practices" />
-  <Card title="Troubleshooting" description="Common errors, debugging techniques, and solutions." href="/docs/bots/troubleshooting" />
-  <Card title="Real-World Examples" description="Complete production bot scenarios with code." href="/docs/bots/real-world" />
+  <Card title="Best Practices" description="Security, performance, and organization." href="/docs/bots/best-practices" />
+  <Card title="Troubleshooting" description="Common errors and how to solve them." href="/docs/bots/troubleshooting" />
+  <Card title="Real-World Examples" description="Complete bots to adapt to your case." href="/docs/bots/real-world" />
 </Cards>

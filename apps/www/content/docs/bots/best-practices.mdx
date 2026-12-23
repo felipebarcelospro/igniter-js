@@ -15,17 +15,16 @@ This page captures patterns that work well (and pitfalls to avoid) when building
 
 ```typescript
 // lib/bot.ts — Single source of truth for your bot
-import { IgniterBot, telegram, whatsapp, memoryStore } from '@igniter-js/bot';
-import { commands } from './commands';
-import { middlewares } from './middlewares';
-import { plugins } from './plugins';
+import { IgniterBot, telegram, memoryStore } from '@igniter-js/bot';
+import * as commands from '../commands';
+import { withUser } from '../middlewares/user';
 
 export const bot = IgniterBot.create()
   .withHandle('@mybot')
   .withSessionStore(memoryStore())
-  .addAdapters({ telegram: telegram({ token: env.TELEGRAM_TOKEN }) })
+  .addAdapters({ telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }) })
+  .addMiddleware(withUser) // before the commands that use its fields
   .addCommands(commands)
-  .addMiddlewares(middlewares)
   .build();
 ```
 
@@ -49,29 +48,29 @@ export const startCommand = Bot.command({
   },
 });
 
+```
+
+```typescript
 // commands/index.ts
 export { startCommand } from './start';
 export { helpCommand } from './help';
 export { searchCommand } from './search';
-
-// lib/bot.ts
-import * as commands from './commands';
-builder.addCommands(commands);
 ```
 
 ### ✅ Do: Isolate Business Logic from Command Handlers
 
 ```typescript
-import { Bot } from '@igniter-js/bot';
-import { z } from 'zod';
-
 // services/search.service.ts — Pure business logic, testable
 export async function searchCatalog(query: string, category?: string) {
   // Database queries, API calls, etc.
   return results;
 }
+```
 
-// commands/search.ts — Thin handler, delegates to service
+```typescript
+// commands/search.ts — Thin handler, delegates to the service
+import { z } from 'zod';
+import { Bot } from '@igniter-js/bot';
 import { searchCatalog } from '../services/search.service';
 
 export const searchCommand = Bot.command({
@@ -79,13 +78,9 @@ export const searchCommand = Bot.command({
   aliases: ['find'],
   description: 'Search the catalog',
   help: 'Use /search <query>',
-  async handle(ctx, params) {
-    const query = z.string().min(2).safeParse(params[0]);
-    if (!query.success) {
-      await ctx.reply('Use /search <query>.');
-      return;
-    }
-    const results = await searchCatalog(query.data);
+  args: z.object({ query: z.string().min(2) }),
+  async handle(ctx, { query }) {
+    const results = await searchCatalog(query);
     await ctx.reply(formatResults(results)); // Separate formatting
   },
 });
@@ -98,25 +93,21 @@ export const searchCommand = Bot.command({
 ### ✅ Do: Order Middlewares by Criticality
 
 ```
-1. Logging (outside timing)
+1. Logging
 2. Rate limiting (protect resources)
 3. Authentication (block unauthorized)
 4. Context enrichment (load user data)
 5. Business logic middlewares
 ```
 
-### ❌ Don't: Place Auth After Business Logic
+### ✅ Do: Put Rate Limiting Before Auth
 
-```
-// BAD: Rate limiting won't apply to unauthorized users
-builder
-  .addMiddleware(authMiddleware({ ... }))     // 1st
-  .addMiddleware(rateLimitMiddleware({ ... })) // 2nd — useless if auth blocks
+Otherwise, people without access can send as many messages as they want:
 
-// GOOD: Rate limit first
+```typescript
 builder
-  .addMiddleware(rateLimitMiddleware({ ... }))  // 1st: always runs
-  .addMiddleware(authMiddleware({ ... }))       // 2nd
+  .addMiddleware(rateLimitMiddleware({ maxRequests: 10, windowMs: 60_000 }))
+  .addMiddleware(authMiddleware({ allowedUsers: ['user_1'] }));
 ```
 
 ---
@@ -129,8 +120,8 @@ builder
 // GOOD: Merge — other session data is preserved
 await ctx.session.update({ step: 'checkout' });
 
-// BAD: Direct mutation might not save
-ctx.session.data.step = 'checkout'; // May not persist
+// BAD: not saved until ctx.session.save()
+ctx.session.data.step = 'checkout';
 ```
 
 ### ✅ Do: Clear Sessions When Flows Complete
@@ -232,16 +223,15 @@ telegram({ token: '123456:ABC' })
 ### ✅ Do: Verify Webhook Signatures
 
 ```typescript
-// Discord adapter does this automatically if publicKey is set
-discord({
-  token: '...',
-  publicKey: process.env.DISCORD_PUBLIC_KEY!,
-})
+// Without these values, anyone who finds the URL can send fake messages
+discord({ publicKey: process.env.DISCORD_PUBLIC_KEY! });
+whatsapp({ appSecret: process.env.WHATSAPP_APP_SECRET! });
+telegram({ webhook: { url: '...', secret: process.env.TELEGRAM_WEBHOOK_SECRET! } });
 ```
 
-### ❌ Don't: Trust `ctx.message.author.id` Without Verification
+### ✅ Do: Authorize by `author.id`, Not by `username`
 
-The adapter parses this from the platform — it's trustworthy for platform IDs, but don't use it directly for authorization without additional checks (database lookup, subscription status).
+People can change their username. The `id` is stable, and you can trust it once signatures are verified.
 
 ---
 
@@ -253,7 +243,7 @@ The adapter parses this from the platform — it's trustworthy for platform IDs,
 // GOOD: Created once on import, reused across requests
 export const bot = IgniterBot.create() /* ... */ .build();
 
-// BAD: Created per-request (serverless cold start only)
+// BAD: created on every request
 export function getBot() {
   return IgniterBot.create() /* ... */ .build();
 }
@@ -263,7 +253,7 @@ export function getBot() {
 
 ```typescript
 // Enrich context once, use everywhere
-builder.addMiddleware(async (ctx, next) => {
+builder.addMiddleware(async (ctx) => {
   const [user, preferences, permissions] = await Promise.all([
     db.users.findById(ctx.message.author.id),
     db.preferences.get(ctx.message.author.id),
@@ -285,7 +275,7 @@ builder.addMiddleware(async (ctx, next) => {
 // GOOD: Fire-and-forget or queue
 builder.addMiddleware(async (ctx, next) => {
   // Don't await non-critical operations
-  analytics.track('message.received', { ... });
+  void analytics.track('message.received', { provider: ctx.provider });
   await next();
 });
 ```
@@ -296,19 +286,18 @@ builder.addMiddleware(async (ctx, next) => {
 
 ### ✅ Do: Test Commands in Isolation
 
+A command only needs the parts of `ctx` it uses:
+
 ```typescript
-import { Bot } from '@igniter-js/bot';
+import { expect, test, vi } from 'vitest';
+import { startCommand } from '../commands/start';
 
-test('start command returns welcome message', async () => {
-  const ctx = createMockContext({
-    provider: 'telegram',
-    author: { id: 'user_1', name: 'Test', username: 'test' },
-  });
-  let replyText = '';
-  ctx.reply = async (text) => { replyText = text; };
+test('start command welcomes the user', async () => {
+  const ctx = { reply: vi.fn() };
 
-  await startCommand.handle(ctx, []);
-  expect(replyText).toContain('Welcome');
+  await startCommand.handle(ctx as any, []);
+
+  expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining('Welcome'));
 });
 ```
 
@@ -329,9 +318,9 @@ const bot = IgniterBot.create()
 - [ ] **Global error handler** via `onError()`
 - [ ] **Rate limiting** configured for your expected traffic
 - [ ] **Persistent session store** — implement a shared store (for example, Redis or Prisma); the package only includes the in-memory store
-- [ ] **Webhook signature verification** enabled (Discord)
+- [ ] **Webhook signatures** enabled: Telegram `webhook.secret`, WhatsApp `appSecret`, Discord `publicKey`
 - [ ] **Logging middleware** with `includeContent: false` (privacy)
-- [ ] **Bot initialized at module level** (not per-request)
+- [ ] **Bot created at module level**, with [`bot.start()`](/docs/bots/framework-integration#where-to-call-botstart) once per deploy
 - [ ] **Commands extracted** into separate files for maintainability
 - [ ] **Business logic isolated** from command handlers
 - [ ] **Webhook URLs configured** in platform dashboards

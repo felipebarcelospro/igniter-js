@@ -24,13 +24,13 @@ Build sophisticated chatbots for **Telegram**, **WhatsApp**, **Discord**, and cu
 Building chatbots across multiple platforms shouldn't mean learning a different API for each one. @igniter-js/bot gives you:
 
 - ✅ **Unified API** — One builder, one context, one middleware pipeline. Telegram, WhatsApp, and Discord feel the same.
-- ✅ **Type safety** — Zod-backed validation with full TypeScript inference. Catch errors at compile time, not runtime.
+- ✅ **Type safety** — Arguments, session data, middleware fields and platform clients are inferred, without writing types.
 - ✅ **Middleware pipeline** — Express-like middleware for auth, rate-limiting, logging, and custom policies.
 - ✅ **Session support** — Stateful conversation flows with pluggable stores (Memory, Redis-ready interface).
 - ✅ **Capabilities-aware** — Adapters declare what they support. The framework validates before execution.
 - ✅ **Framework-ready** — Dedicated route adapters for Next.js and TanStack Start.
 - ✅ **Extensible** — Build custom adapters, middlewares, plugins, and session stores.
-- ✅ **Tree-shakeable** — Zero runtime overhead for unused features.
+- ✅ **AI-ready** — `ctx.replyStream()` sends an LLM answer while it is written.
 
 ---
 
@@ -68,16 +68,18 @@ import type { BotContext, BotCommand } from '@igniter-js/bot/types'
 
 ## 🚀 Quick Start
 
-Create your first bot in under 60 seconds:
+**1. Create the bot:**
 
 ```typescript
+// lib/bot.ts
 import { IgniterBot, telegram } from '@igniter-js/bot'
 
-const bot = IgniterBot
+export const bot = IgniterBot
   .create()
   .withHandle('@mybot')
   .addAdapter('telegram', telegram({
     token: process.env.TELEGRAM_TOKEN!,
+    webhook: { url: process.env.TELEGRAM_WEBHOOK_URL! }, // public HTTPS address of the route below
   }))
   .addCommand('start', {
     name: 'start',
@@ -89,14 +91,22 @@ const bot = IgniterBot
     }
   })
   .build()
+```
 
-// Initialize adapters (register webhooks, commands)
+**2. Receive the messages** in any framework that uses `Request` and `Response`, such as Next.js:
+
+```typescript
+// app/api/telegram/route.ts
+import { bot } from '@/lib/bot'
+
+export const POST = bot.handle('telegram')
+```
+
+**3. Start it** once per deploy, to set the webhook and register the commands
+([where to call it](#starting-and-stopping)):
+
+```typescript
 await bot.start()
-
-// Use in a Next.js API route
-export async function POST(req: Request) {
-  return bot.handle('telegram')(req)
-}
 ```
 
 ✅ **Success check:** Your bot now responds to `/start` on Telegram.
@@ -127,7 +137,7 @@ export async function POST(req: Request) {
 │           └────────┬─────────┘                          │
 │                    ▼                                     │
 │           ┌──────────────────┐                          │
-│           │ Command Handler  │  /start, /help, /admin   │
+│           │ onMessage + Cmds │  /start, /help, /admin   │
 │           └────────┬─────────┘                          │
 │                    ▼                                     │
 │           ┌──────────────────┐                          │
@@ -142,7 +152,7 @@ export async function POST(req: Request) {
 |---------|-------------|
 | **Builder** | Fluent API for configuring your bot (adapters, commands, middlewares, plugins) |
 | **Adapter** | Platform-specific implementation (Telegram Bot API, WhatsApp Cloud API, Discord API) |
-| **Middleware** | Function `(ctx, next) => Promise<void>` that processes every request |
+| **Middleware** | Function `(ctx, next)` that runs before listeners and commands; it can block the message or add fields to `ctx` |
 | **Command** | Named handler triggered by `/command` messages, with optional Zod validation |
 | **Session** | Per-user, per-channel state persisted across messages |
 | **Plugin** | Reusable package of commands, middlewares, adapters, and hooks |
@@ -186,8 +196,8 @@ const bot = IgniterBot
 // Multiple adapters at once
 .addAdapters({
   telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-  whatsapp: whatsapp({ token: process.env.WHATSAPP_TOKEN!, phone: process.env.WHATSAPP_PHONE! }),
-  discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APP_ID! })
+  whatsapp: whatsapp({ token: process.env.WHATSAPP_BOT_TOKEN!, phone: process.env.WHATSAPP_PHONE_NUMBER_ID! }),
+  discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APPLICATION_ID! })
 })
 
 // Override handle for a specific platform
@@ -282,11 +292,12 @@ converted. If validation fails, the user receives the command's `help` text and 
 
 ```typescript
 .onMessage(async (ctx) => {
-  console.log(`Message from ${ctx.message.author.username}`)
+  // Every message, including commands and pressed buttons
+  if (ctx.message.content?.type === 'text') console.log(ctx.message.content.content)
 })
 
 .onError(async (ctx) => {
-  console.error('Bot error:', (ctx as any).error?.message)
+  console.error(ctx.error.code, ctx.error.message, ctx.error.cause)
 })
 
 .onStart(async () => {
@@ -295,7 +306,7 @@ converted. If validation fails, the user receives the command's `help` text and 
 
 // Runs before every registered command
 .onCommand(async (ctx) => {
-  console.log('Command executed')
+  console.log('Command:', ctx.message.content.command)
 })
 ```
 
@@ -310,10 +321,51 @@ const bot = IgniterBot
   .create()
   // ... configuration ...
   .build()  // Returns a Bot instance
-
-// Start all adapters
-await bot.start()
 ```
+
+### Starting and Stopping
+
+`bot.start()` sets the Telegram webhook, registers the commands and connects Zaileys. Call it when a long-running
+server starts, in `instrumentation.ts` on Next.js, or in a script after each deploy on serverless platforms. Do not call
+it on every request.
+
+`bot.stop()` closes the connections. Call it before the process ends:
+
+```typescript
+process.once('SIGTERM', async () => {
+  await bot.stop()
+  process.exit(0)
+})
+```
+
+### Type Inference
+
+Each call teaches the next ones, so add the session store, middlewares and plugins **before** the handlers that use them:
+
+```typescript
+const bot = IgniterBot
+  .create()
+  .withHandle('@mybot')
+  .withSessionStore(memoryStore<{ step: 'name' | 'done' }>())
+  .addAdapter('telegram', telegram())
+  .addMiddleware(async () => ({ user: { id: '1', plan: 'pro' } }))
+  .addCommand('remind', {
+    name: 'remind',
+    description: 'Create a reminder',
+    args: z.object({ minutes: z.number(), text: z.string() }),
+    async handle(ctx, { minutes, text }) {
+      minutes               // number, from args
+      ctx.user.plan         // string, from the middleware
+      ctx.session.data.step // 'name' | 'done' | undefined, from the store
+    },
+  })
+  .build()
+
+bot.handle('telegram') // only registered adapters are accepted
+bot.adapter.telegram   // client of the platform
+```
+
+Keep the calls chained: `addCommand()` returns a new builder, so the command is lost if you ignore what it returns.
 
 ---
 
@@ -321,13 +373,13 @@ await bot.start()
 
 ### Telegram
 
-Full-featured Telegram Bot API adapter with webhook and long-polling support:
+Telegram Bot API adapter. Messages arrive by webhook, so set `webhook.url`; without it, the bot only sends messages.
 
 ```typescript
 import { telegram } from '@igniter-js/bot/adapters'
 
-// Minimal — uses global bot handle
-telegram({ token: 'your_bot_token' })
+// Reads TELEGRAM_TOKEN, TELEGRAM_WEBHOOK_URL and TELEGRAM_WEBHOOK_SECRET
+telegram()
 
 // With webhook
 telegram({
@@ -351,7 +403,7 @@ telegram({
 - ✅ Inline buttons (`url`, `callback`, `copy`, `share`), menus and quick replies
 - ✅ Forum topics: replies stay in the topic of the message
 - ✅ Edit and delete messages
-- ✅ Webhooks and long polling
+- ✅ Webhooks (no long polling)
 - ✅ Slash commands (including `/command@your_bot` in groups)
 - ✅ Live streaming previews with `ctx.replyStream()` (private chats)
 - **Limits:** 4,096 chars, 50 MB files, 8 buttons per message
@@ -363,8 +415,8 @@ WhatsApp Cloud API adapter (Meta Business):
 ```typescript
 import { whatsapp } from '@igniter-js/bot/adapters'
 
-// Minimal — uses global bot handle
-whatsapp({ token: 'your_token', phone: 'phone_number_id' })
+// Reads WHATSAPP_BOT_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN and WHATSAPP_APP_SECRET
+whatsapp()
 
 // Override handle (WhatsApp uses keywords, not @handles)
 whatsapp({
@@ -403,7 +455,12 @@ numbers; the same person may also get a new session if their phone stops being s
 
 A **non-webhook** adapter using [zaileys](https://github.com/zeative/zaileys), a type-safe
 Baileys wrapper. Connects via persistent WebSocket — no Meta Business account required.
-Works with personal WhatsApp numbers.
+Works with personal WhatsApp numbers. It is unofficial: Meta does not support it and may block the number.
+It needs a long-running server.
+
+```bash
+npm install zaileys
+```
 
 ```typescript
 import { zaileys } from '@igniter-js/bot/adapters'
@@ -463,6 +520,7 @@ Each instance connects to a different WhatsApp number.
 
 ```typescript
 const bot = IgniterBot.create()
+  .withHandle('mybot')
   .addAdapters({
     support: zaileys({ sessionId: 'support-desk', authType: 'qr' }),
     sales: zaileys({ sessionId: 'sales-team', authType: 'pairing', phoneNumber: '628987654321' }),
@@ -478,6 +536,9 @@ Discord Interactions API adapter with slash commands:
 
 ```typescript
 import { discord } from '@igniter-js/bot/adapters'
+
+// Reads DISCORD_TOKEN, DISCORD_APPLICATION_ID and DISCORD_PUBLIC_KEY
+discord()
 
 discord({
   token: 'your_token',
@@ -506,7 +567,7 @@ Every adapter exposes its raw platform client via `bot.adapter.<name>` with full
 type inference. Use this for any platform-specific functionality beyond messaging:
 
 ```typescript
-// WhatsApp (Zaileys) — full Baileys-based Client
+// WhatsApp (Zaileys) — the complete zaileys Client
 bot.adapter.whatsapp.on('qr', ({ qrString }) => { /* send to frontend */ })
 await bot.adapter.whatsapp.group.create('My Group', ['628xxx@s.whatsapp.net'])
 await bot.adapter.whatsapp.newsletter.create('Channel')
@@ -515,13 +576,13 @@ await bot.adapter.whatsapp.broadcast(recipients, (b) => b.text('Hi!'))
 
 // Telegram — HTTP client for direct Bot API calls
 await bot.adapter.telegram.post('/sendMessage', { chat_id: 123, text: 'Hi' })
-const me = await bot.adapter.telegram.get('/getMe')
+const me = await bot.adapter.telegram.get<{ result: { username: string } }>('/getMe') // without a type, it is `any`
 ```
 
 ### Creating Custom Adapters
 
 ```typescript
-import { Bot, BotError, BotErrorCodes } from '@igniter-js/bot'
+import { Bot } from '@igniter-js/bot'
 import { z } from 'zod'
 
 const myAdapter = Bot.adapter({
@@ -541,12 +602,13 @@ const myAdapter = Bot.adapter({
       mentions: false, groups: false, channels: false, users: false, files: false },
     limits: { maxMessageLength: 2000, maxFileSize: 5 * 1024 * 1024, maxButtonsPerMessage: 0 },
   },
-  async init({ client, config, commands, logger }) {
+  async init({ logger }) {
     logger?.info?.('Adapter initialized')
   },
-  async handle({ request, config, logger, client }) {
+  async handle({ request }) {
     const body = await request.json()
     return {
+      deliveryId: body.messageId, // repeated deliveries are ignored
       event: 'message',
       provider: 'my-platform',
       channel: { id: body.channelId, name: body.channelId, isGroup: false },
@@ -558,9 +620,14 @@ const myAdapter = Bot.adapter({
       },
     }
   },
-  async sendText({ client, channel, text, options, config, logger }) {
-    if (!client) throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED)
-    await client.post('/send', { channel, text })
+  // Return the ID of the sent message
+  async sendText({ channel, text, config }) {
+    const response = await fetch('https://api.example.com/send', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel, text }),
+    })
+    return (await response.json()).id
   },
 })
 ```
@@ -674,7 +741,7 @@ Commands and `onMessage` always run after the whole chain, so they get every fie
 
 ## 🔌 Plugins
 
-Plugins package commands, middlewares, and hooks into reusable modules:
+Plugins package commands, middlewares, adapters, and hooks into reusable modules:
 
 ```typescript
 import { analyticsPlugin } from '@igniter-js/bot/plugins'
@@ -697,7 +764,7 @@ The analytics plugin automatically registers a `/stats` command showing message 
 ```typescript
 import type { BotPlugin } from '@igniter-js/bot'
 
-const welcomePlugin: BotPlugin = {
+const welcomePlugin = {
   name: 'welcome',
   version: '1.0.0',
   description: 'Sends welcome message to new members',
@@ -728,10 +795,14 @@ const welcomePlugin: BotPlugin = {
   hooks: {
     onStart: async () => console.log('Welcome plugin ready'),
   }
-}
+} satisfies BotPlugin
+```
 
+```typescript
 .usePlugin(welcomePlugin)
 ```
+
+Use `satisfies BotPlugin` instead of `: BotPlugin`, so the bot learns the types of its adapters, commands and `ctx` fields.
 
 ---
 
@@ -779,26 +850,18 @@ await ctx.replyWithImage('https://example.com/photo.jpg', 'Check this out!')
 await ctx.replyWithDocument(fileObject, 'Important document')
 
 // React to a message with emoji
-await ctx.react('👍')               // reacts to current message
-await ctx.react('❤️', 'msg-456')    // reacts to specific message
+await ctx.react?.('👍')             // reacts to current message
+await ctx.react?.('❤️', 'msg-456')  // reacts to specific message
 
 // Every reply returns the ID of the sent message, ready to be edited (if the adapter supports it)
 const id = await ctx.reply('Working on it...')
-if (id && ctx.editMessage) {
-  await ctx.editMessage(id, { type: 'text', content: 'Done!' })
-}
+if (id) await ctx.editMessage?.(id, { type: 'text', content: 'Done!' })
 
-// Delete a message (if adapter supports it)
-if (ctx.deleteMessage) {
-  await ctx.deleteMessage('message_id')
-}
+// Delete a message
+if (id) await ctx.deleteMessage?.(id)
 
 // Show typing indicator
-if (ctx.sendTyping) {
-  await ctx.sendTyping()
-  // Simulate processing...
-  await ctx.reply('Here is your answer!')
-}
+await ctx.sendTyping?.()
 ```
 
 **Pressed buttons** arrive as a message with `callback` content on every platform. `content.data` holds the
@@ -827,15 +890,15 @@ IgniterBot.create().withSessionStore(memoryStore<{ step: 'name' | 'email'; name:
 ```
 
 ```typescript
-// Access session data
-const step = ctx.session.data.step || 0
+// Read
+const step = ctx.session.data.step
 
-// Update and persist
-ctx.session.data.step = step + 1
+// Merge and save
+await ctx.session.update({ step: 'email' })
+
+// Or change it and save yourself
+ctx.session.data.step = 'email'
 await ctx.session.save()
-
-// Partial update (merge)
-await ctx.session.update({ lastCommand: 'start' })
 
 // Delete session
 await ctx.session.delete()
@@ -852,7 +915,7 @@ Adapters declare their capabilities. Check support before using features:
   name: 'sendphoto',
   description: 'Send a photo',
   async handle(ctx) {
-    const adapter = ctx.bot.getAdapter?.(ctx.provider)
+    const adapter = ctx.bot.getAdapter(ctx.provider)
 
     if (!adapter?.capabilities.content.image) {
       await ctx.reply('❌ This platform does not support images.')
@@ -893,32 +956,40 @@ export const POST = handlers.POST
 ### TanStack Start
 
 ```typescript
-// app/routes/api/bots/$botId/$adapter.ts
+// src/routes/api/bots/$botId/$adapter.ts
+import { createFileRoute } from '@tanstack/react-router'
 import { tanstackStartRouteHandlerAdapter } from '@igniter-js/bot/adapters/tanstack-start'
 
-const handlers = tanstackStartRouteHandlerAdapter({
-  'my-bot': bot,
+export const Route = createFileRoute('/api/bots/$botId/$adapter')({
+  server: { handlers: tanstackStartRouteHandlerAdapter({ 'my-bot': bot }) },
 })
-
-export const handler = handlers
 ```
 
-### Express / Fastify / Hono
-
-Use the raw handler directly:
+### Hono
 
 ```typescript
-// Express
-app.post('/api/telegram', async (req, res) => {
-  const response = await bot.handle('telegram')(req)
+app.all('/api/telegram', (c) => bot.handle('telegram')(c.req.raw))
+```
+
+### Express
+
+Discord and WhatsApp sign the exact bytes of the request, so keep the raw body:
+
+```typescript
+app.all('/api/:adapter', express.raw({ type: '*/*' }), async (req, res) => {
+  const adapter = req.params.adapter as keyof typeof bot.adapter // unknown names receive a 404
+  const response = await bot.handle(adapter)(
+    new Request(`${req.protocol}://${req.get('host')}${req.originalUrl}`, {
+      method: req.method,
+      headers: req.headers as Record<string, string>,
+      body: req.method === 'POST' ? req.body : undefined,
+    }),
+  )
   res.status(response.status).send(await response.text())
 })
-
-// Hono
-app.post('/api/telegram', async (c) => {
-  return bot.handle('telegram')(c.req.raw)
-})
 ```
+
+See the [guide](https://igniterjs.com/docs/bots/framework-integration) for Fastify, Bun and Node.js.
 
 ---
 
@@ -927,55 +998,36 @@ app.post('/api/telegram', async (c) => {
 ### Testing Commands
 
 ```typescript
-import { describe, it, expect, vi } from 'vitest'
+import { it, expect, vi } from 'vitest'
+import { Bot } from '@igniter-js/bot'
 
-function createMockContext(overrides?: Partial<BotContext>): BotContext {
+// Only the parts your handlers use
+function createMockContext(overrides: Record<string, unknown> = {}) {
   return {
     event: 'message',
     provider: 'telegram',
-    bot: {
-      id: 'test-bot',
-      name: 'Test Bot',
-      send: vi.fn(),
-      getAdapter: () => undefined,
-      getAdapters: () => ({}),
-    },
     channel: { id: 'ch1', name: 'test-chat', isGroup: false },
     message: {
       id: 'msg1',
-      content: { type: 'text', content: '/start', raw: '/start' },
+      content: { type: 'command', command: 'start', params: [], raw: '/start' },
       author: { id: 'u1', name: 'Tester', username: 'tester' },
       isMentioned: false,
     },
-    session: {
-      userId: 'u1',
-      channelId: 'ch1',
-      data: {},
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      save: vi.fn(),
-      delete: vi.fn(),
-      update: vi.fn(),
-    },
+    session: { data: {}, save: vi.fn(), delete: vi.fn(), update: vi.fn() },
     reply: vi.fn(),
-    replyWithButtons: vi.fn(),
-    replyWithImage: vi.fn(),
-    replyWithDocument: vi.fn(),
     ...overrides,
-  }
+  } as any
 }
+
+const startCommand = Bot.command({
+  name: 'start',
+  description: 'Start',
+  handle: (ctx) => ctx.reply('Welcome!'),
+})
 
 it('start command replies with welcome', async () => {
   const ctx = createMockContext()
-  const command = {
-    name: 'start',
-    aliases: [],
-    description: 'Start',
-    help: 'Use /start',
-    async handle(ctx) { await ctx.reply('Welcome!') }
-  }
-
-  await command.handle(ctx)
+  await startCommand.handle(ctx, [])
   expect(ctx.reply).toHaveBeenCalledWith('Welcome!')
 })
 ```
@@ -1025,7 +1077,7 @@ const supportBot = IgniterBot
   .withHandle('@support_bot')
   .addAdapters({
     telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-    whatsapp: whatsapp({ token: process.env.WHATSAPP_TOKEN!, phone: process.env.WHATSAPP_PHONE! }),
+    whatsapp: whatsapp({ token: process.env.WHATSAPP_BOT_TOKEN!, phone: process.env.WHATSAPP_PHONE_NUMBER_ID! }),
   })
   .withSessionStore(memoryStore({ cleanupIntervalMs: 300000 }))
   .addMiddleware(loggingPresets.production())
@@ -1048,18 +1100,20 @@ const supportBot = IgniterBot
 ### 2. E-commerce Bot with Cart
 
 ```typescript
+type Product = { id: string; name: string; price: number }
+
 const shopBot = IgniterBot
   .create()
   .withHandle('@shop_bot')
   .addAdapter('telegram', telegram({ token: process.env.TELEGRAM_TOKEN! }))
-  .withSessionStore(memoryStore())
+  .withSessionStore(memoryStore<{ cart: Product[] }>())
   .addMiddleware(rateLimitMiddleware({ maxRequests: 20, windowMs: 60000 }))
   .addCommand('catalog', {
     name: 'catalog',
     description: 'Browse products',
     help: 'Use /catalog to see products',
     async handle(ctx) {
-      const products = await getProducts()
+      const products: Product[] = await getProducts()
       await ctx.replyWithButtons('🛍 Our Products:', products.map(p => ({
         id: p.id,
         label: `${p.name} — $${p.price}`,
@@ -1068,19 +1122,28 @@ const shopBot = IgniterBot
       })))
     }
   })
+  // Pressed buttons arrive here
+  .onMessage(async (ctx) => {
+    const { content } = ctx.message
+    if (content?.type !== 'callback' || !content.data.startsWith('product:')) return
+
+    const product: Product = await getProduct(content.data.slice('product:'.length))
+    await ctx.session.update({ cart: [...(ctx.session.data.cart ?? []), product] })
+    await ctx.reply(`Added ${product.name}. Use /cart to see your cart.`)
+  })
   .addCommand('cart', {
     name: 'cart',
     description: 'View your cart',
     help: 'Use /cart to see items',
     async handle(ctx) {
-      const cart = ctx.session.data.cart || []
+      const cart = ctx.session.data.cart ?? []
       if (cart.length === 0) {
         await ctx.reply('Your cart is empty.')
         return
       }
-      const total = cart.reduce((s: number, i: any) => s + i.price, 0)
+      const total = cart.reduce((sum, item) => sum + item.price, 0)
       await ctx.reply(
-        `🛒 Cart (${cart.length} items):\n${cart.map((i: any) => `- ${i.name}: $${i.price}`).join('\n')}\n\nTotal: $${total}`
+        `🛒 Cart (${cart.length} items):\n${cart.map((item) => `- ${item.name}: $${item.price}`).join('\n')}\n\nTotal: $${total}`
       )
     }
   })
@@ -1089,7 +1152,7 @@ const shopBot = IgniterBot
     description: 'Complete your order',
     help: 'Use /checkout to pay',
     async handle(ctx) {
-      const cart = ctx.session.data.cart || []
+      const cart = ctx.session.data.cart ?? []
       if (cart.length === 0) {
         await ctx.reply('Nothing to checkout!')
         return
@@ -1097,7 +1160,7 @@ const shopBot = IgniterBot
       const orderId = await createOrder(ctx.message.author.id, cart)
       ctx.session.data.cart = []
       await ctx.session.save()
-      await ctx.reply(`✅ Order #${orderId} placed! Total: $${cart.reduce((s: number, i: any) => s + i.price, 0)}`)
+      await ctx.reply(`✅ Order #${orderId} placed! Total: $${cart.reduce((sum, item) => sum + item.price, 0)}`)
     }
   })
   .build()
@@ -1111,7 +1174,7 @@ const modBot = IgniterBot
   .withHandle('@mod_bot')
   .addAdapter('discord', discord({
     token: process.env.DISCORD_TOKEN!,
-    applicationId: process.env.DISCORD_APP_ID!,
+    applicationId: process.env.DISCORD_APPLICATION_ID!,
     publicKey: process.env.DISCORD_PUBLIC_KEY!,
   }))
   .addMiddleware(authMiddleware({
@@ -1124,7 +1187,7 @@ const modBot = IgniterBot
   .addCommand('warn', {
     name: 'warn',
     description: 'Warn a user',
-    help: 'Use /warn @user <reason>',
+    help: 'Use /warn <user> <reason>',
     args: z.object({ userId: z.string(), reason: z.string() }),
     async handle(ctx, args) {
       await addWarning(args.userId, args.reason, ctx.message.author.id)
@@ -1151,10 +1214,10 @@ const surveyBot = IgniterBot
   .create()
   .withHandle('@survey_bot')
   .addAdapter('whatsapp', whatsapp({
-    token: process.env.WHATSAPP_TOKEN!,
-    phone: process.env.WHATSAPP_PHONE!,
+    token: process.env.WHATSAPP_BOT_TOKEN!,
+    phone: process.env.WHATSAPP_PHONE_NUMBER_ID!,
   }))
-  .withSessionStore(memoryStore())
+  .withSessionStore(memoryStore<{ step: 'rating' | 'feedback'; rating: number }>())
   .addCommand('survey', {
     name: 'survey',
     description: 'Start a survey',
@@ -1196,33 +1259,26 @@ const notifyBot = IgniterBot
   .withHandle('@notify_bot')
   .addAdapters({
     telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-    whatsapp: whatsapp({ token: process.env.WHATSAPP_TOKEN!, phone: process.env.WHATSAPP_PHONE! }),
-    discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APP_ID! }),
+    whatsapp: whatsapp({ token: process.env.WHATSAPP_BOT_TOKEN!, phone: process.env.WHATSAPP_PHONE_NUMBER_ID! }),
+    discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APPLICATION_ID! }),
   })
   .addMiddleware(authPresets.adminsOnly([process.env.ADMIN_ID!]))
   .addCommand('broadcast', {
     name: 'broadcast',
-    description: 'Send message to all platforms',
+    description: 'Send a message to every subscriber',
     help: 'Use /broadcast <message>',
     args: z.object({ message: z.string().min(1) }),
     async handle(ctx, args) {
-      const adapters = ctx.bot.getAdapters?.() || {}
-      const results: string[] = []
+      // Save ctx.provider and ctx.channel.id when someone subscribes: IDs are different on each platform
+      const subscribers = await getSubscribers()
+      const results = await Promise.allSettled(
+        subscribers.map(({ provider, channel }) =>
+          ctx.bot.send({ provider, channel, content: { type: 'text', content: `📢 ${args.message}` } }),
+        ),
+      )
 
-      for (const [key] of Object.entries(adapters)) {
-        try {
-          await ctx.bot.send({
-            provider: key,
-            channel: ctx.channel.id,
-            content: { type: 'text', content: `📢 Broadcast: ${args.message}` }
-          })
-          results.push(`✅ ${key}`)
-        } catch (e) {
-          results.push(`❌ ${key}: ${(e as Error).message}`)
-        }
-      }
-
-      await ctx.reply(`Broadcast results:\n${results.join('\n')}`)
+      const sent = results.filter((result) => result.status === 'fulfilled').length
+      await ctx.reply(`Sent to ${sent} of ${subscribers.length} subscribers.`)
     }
   })
   .build()
@@ -1262,11 +1318,11 @@ const notifyBot = IgniterBot
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `start()` | `(): Promise<void>` | Initialize all adapters |
-| `adapter` | `get adapter(): Record<string, Client>` | Access raw platform clients (typed) |
+| `adapter` | `{ [key]: Client }` | Access raw platform clients (typed) |
 | `stop()` | `(): Promise<void>` | Run plugin `onStop` hooks and close connections |
-| `handle(provider)` | `(provider: string): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
+| `handle(key)` | `(key: registered adapter): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
 | `send(params)` | `(params: BotSendParams): Promise<string \| undefined>` | Send a message and get its ID |
-| `registerAdapter(key, adapter)` | `(key: string, adapter: IBotAdapter): this` | Add adapter at runtime |
+| `registerAdapter(key, adapter)` | `(key: K, adapter: A): Bot<extended>` | Add adapter at runtime. Use the returned bot to keep its types |
 | `registerCommand(name, cmd)` | `(name: string, cmd: BotCommand): this` | Add command at runtime |
 | `use(middleware)` | `(middleware: Middleware): this` | Add middleware at runtime |
 | `on(event, callback)` | `(event: BotEvent, callback): void` | Subscribe to event |
@@ -1289,7 +1345,7 @@ interface BotOptions {
   timeout?: number                          // Timeout of each platform request in ms (default: 60000)
   retries?: number                          // Retries when rate limited, waiting what the platform asks (default: 2)
   autoRegisterCommands?: boolean            // Register commands on bot.start() (default: true)
-  errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
+  errorHandler?: (error: BotError, context?: BotContext) => unknown
 }
 ```
 
@@ -1324,7 +1380,6 @@ const bot = IgniterBot
   .build()
 
 // ✅ Use organized imports for clarity
-import { telegram } from '@igniter-js/bot/adapters'
 import { rateLimitMiddleware } from '@igniter-js/bot/middlewares'
 
 // ✅ Use Zod schemas for type-safe command arguments
@@ -1349,8 +1404,9 @@ await ctx.session.save()
 ### Don'ts
 
 ```typescript
-// ❌ Don't call .start() before .build()
-await bot.start()  // Error if called on builder
+// ❌ Don't ignore what the builder returns
+builder.addCommand('ping', ping)              // lost
+const next = builder.addCommand('ping', ping) // ✅
 
 // ❌ Don't repeat handle in every adapter if they share one
 .addAdapter('telegram', telegram({ token: '...', handle: '@bot' }))
@@ -1379,8 +1435,9 @@ ctx.session.data.cart = newCart  // Won't persist without save()
 
 | Problem | Likely Cause | Solution |
 |---------|-------------|----------|
-| Bot doesn't respond | Webhook not configured | Check `webhook.url` in adapter config. Ensure the URL is publicly accessible. |
-| `PROVIDER_NOT_FOUND` error | Adapter key mismatch | Verify `bot.handle('telegram')` matches the key used in `.addAdapter('telegram', ...)` |
+| Bot doesn't respond | Webhook not configured | Set `webhook.url`, call `bot.start()`, and check that the URL is public. |
+| `'ctx.user' is possibly 'undefined'` | Middleware field read in another middleware or in `onError` | It may not exist there yet: use `ctx.user?.id`. In commands and `onMessage` it is always present. |
+| `404` on the webhook, or `PROVIDER_NOT_FOUND` | Adapter key mismatch | Verify `bot.handle('telegram')` matches the key used in `.addAdapter('telegram', ...)` |
 | `CLIENT_NOT_PROVIDED` error | Missing adapter client | Ensure you passed required credentials (token, phone, etc.) and the client factory is defined |
 | `CONTENT_TYPE_NOT_SUPPORTED` | Unsupported content type | Check `adapter.capabilities.content` before sending. Use `ctx.reply('text fallback')` instead of `ctx.replyWithImage(...)` on unsupported platforms |
 | `COMMAND_NOT_FOUND` | Command not registered | Verify command name matches (case-insensitive). Check for typos in `.addCommand()` or that the plugin was loaded. |
@@ -1388,7 +1445,7 @@ ctx.session.data.cart = newCart  // Won't persist without save()
 | Rate limit not working across restarts | Using default in-memory store | Switch to a persistent store (Redis, database). The `MemoryRateLimitStore` is ephemeral. |
 | Type inference breaks | Middleware chain type mismatch | Add middlewares, plugins and the session store **before** the handlers that use them, and keep the builder calls chained. Declare plugins with `satisfies BotPlugin` instead of `: BotPlugin`. |
 | Webhook verification fails (WhatsApp) | Missing or wrong `verifyToken` | Use the same token in the Meta dashboard and in the adapter config. |
-| Webhook verification fails (Discord) | Missing or wrong `publicKey` | Pass `publicKey` in Discord adapter config. Discord requires Ed25519 signature verification. |
+| Webhook verification fails (Discord) | Wrong `publicKey`, or the body was parsed | Check `publicKey`, and pass the raw body to the handler (see [Express](#express)). |
 | Build fails with missing exports | Wrong import path | Use exact subpath exports: `@igniter-js/bot/adapters`, `@igniter-js/bot/middlewares`, etc. |
 
 ---

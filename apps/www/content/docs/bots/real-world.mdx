@@ -23,16 +23,16 @@ A support bot that routes inquiries across Telegram, WhatsApp, and Discord with 
 ```typescript
 // lib/bot.ts
 import { IgniterBot, telegram, whatsapp, discord, memoryStore } from '@igniter-js/bot';
-import { supportCommands } from './commands/support';
-import { supportMiddleware } from './middleware/support';
+import { supportCommands } from '../commands/support';
+import { supportMiddleware } from '../middleware/support';
 
 export const supportBot = IgniterBot.create()
   .withHandle('@support_bot')
   .withSessionStore(memoryStore())
   .addAdapters({
     telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-    whatsapp: whatsapp({ token: process.env.WHATSAPP_TOKEN!, phone: process.env.WHATSAPP_PHONE! }),
-    discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APP_ID! }),
+    whatsapp: whatsapp({ token: process.env.WHATSAPP_BOT_TOKEN!, phone: process.env.WHATSAPP_PHONE_NUMBER_ID! }),
+    discord: discord({ token: process.env.DISCORD_TOKEN!, applicationId: process.env.DISCORD_APPLICATION_ID!, publicKey: process.env.DISCORD_PUBLIC_KEY! }),
   })
   .addMiddlewares([supportMiddleware])
   .addCommands(supportCommands)
@@ -40,12 +40,11 @@ export const supportBot = IgniterBot.create()
     await ctx.reply('Our support system encountered an error. A human agent will assist you shortly.');
   })
   .build();
-
-await supportBot.start();
 ```
 
 ```typescript
 // commands/support.ts
+import { z } from 'zod';
 import { Bot } from '@igniter-js/bot';
 
 export const supportCommands = {
@@ -68,12 +67,8 @@ export const supportCommands = {
     aliases: ['report', 'issue'],
     description: 'Create a support ticket',
     help: 'Use /ticket <description> to report an issue',
-    async handle(ctx, params) {
-      const description = params.join(' ').trim();
-      if (!description) {
-        await ctx.reply('Use /ticket <description>.');
-        return;
-      }
+    args: z.object({ description: z.string() }),
+    async handle(ctx, { description }) {
       const ticketId = await createSupportTicket({
         userId: ctx.message.author.id,
         platform: ctx.provider,
@@ -83,7 +78,7 @@ export const supportCommands = {
       await ctx.session.update({ activeTicket: ticketId });
       await ctx.reply(
         `✅ Ticket **#${ticketId}** created!\n\n` +
-        `We'll respond within 24 hours. Reply to this message to add more details.`,
+        `We'll respond within 24 hours. Send more messages here to add details.`,
       );
     },
   }),
@@ -113,7 +108,9 @@ export const supportCommands = {
 
 ```typescript
 // middleware/support.ts
-export const supportMiddleware = async (ctx, next) => {
+import { Bot } from '@igniter-js/bot';
+
+export const supportMiddleware = Bot.middleware(async (ctx, next) => {
   // If there's an active ticket, append messages to it
   const activeTicket = ctx.session.data.activeTicket;
 
@@ -128,7 +125,7 @@ export const supportMiddleware = async (ctx, next) => {
   }
 
   await next();
-};
+});
 ```
 
 ---
@@ -142,7 +139,6 @@ A shopping bot with product search, cart management, and order tracking across p
 - Shopping cart with session persistence
 - Order placement and tracking
 - Interactive product browsing with buttons
-- Multi-currency pricing
 
 ```typescript
 // commands/shop.ts
@@ -155,31 +151,27 @@ export const shopCommands = {
     aliases: ['find', 'browse'],
     description: 'Search products',
     help: 'Use /search <query> to find products',
-    async handle(ctx, params) {
-      const parsed = z.string().min(2).safeParse(params.join(' '));
-      if (!parsed.success) {
-        await ctx.reply('Use /search <query> to find products.');
-        return;
-      }
-      await ctx.sendTyping!();
+    args: z.object({ query: z.string().min(2) }),
+    async handle(ctx, { query }) {
+      await ctx.sendTyping?.();
 
-      const products = await searchProducts(parsed.data);
+      const products = await searchProducts(query);
 
       if (products.length === 0) {
-        await ctx.reply(`No products found for "${parsed.data}".`);
+        await ctx.reply(`No products found for "${query}".`);
         return;
       }
 
       await ctx.session.update({ searchResults: products.slice(0, 10) });
 
       await ctx.replyWithButtons(
-        `🔍 **${products.length}** results for "${parsed.data}":\n\n` +
+        `🔍 **${products.length}** results for "${query}":\n\n` +
         products.slice(0, 5).map((p, i) => `${i + 1}. **${p.name}** — $${p.price}`).join('\n'),
         products.slice(0, 5).map((p, i) => ({
           id: `add_${p.id}`,
           label: `🛒 Add ${p.name}`,
           action: 'callback' as const,
-          data: p.id,
+          data: `add:${p.id}`,
         })),
       );
     },
@@ -208,7 +200,7 @@ export const shopCommands = {
         `\n\n**Total: $${total.toFixed(2)}**`,
         [
           { id: 'checkout', label: '💳 Checkout', action: 'callback', data: 'checkout' },
-          { id: 'clear', label: '🗑 Clear Cart', action: 'callback', data: 'clear_cart' },
+          { id: 'clear', label: '🗑 Clear Cart', action: 'callback', data: 'clear' },
         ],
       );
     },
@@ -247,13 +239,9 @@ export const shopCommands = {
     aliases: ['track-order'],
     description: 'Track an order',
     help: 'Use /track <order_id> to check status',
-    async handle(ctx, params) {
-      const orderId = z.string().min(1).safeParse(params[0]);
-      if (!orderId.success) {
-        await ctx.reply('Use /track <order_id> to check status.');
-        return;
-      }
-      const order = await getOrder(orderId.data);
+    args: z.object({ orderId: z.string() }),
+    async handle(ctx, { orderId }) {
+      const order = await getOrder(orderId);
 
       if (!order) {
         await ctx.reply('Order not found. Check the ID and try again.');
@@ -278,28 +266,58 @@ export const shopCommands = {
 };
 ```
 
+The buttons arrive in `onMessage`, as `callback` content with their `data`:
+
+```typescript
+// lib/bot.ts
+import { IgniterBot, telegram, memoryStore } from '@igniter-js/bot';
+import { shopCommands } from '../commands/shop';
+
+export const shopBot = IgniterBot.create()
+  .withHandle('@shop_bot')
+  .withSessionStore(memoryStore())
+  .addAdapter('telegram', telegram())
+  .addCommands(shopCommands)
+  .onMessage(async (ctx) => {
+    const { content } = ctx.message;
+    if (content?.type !== 'callback') return;
+
+    const cart = ctx.session.data.cart ?? [];
+
+    if (content.data.startsWith('add:')) {
+      const product = await getProduct(content.data.slice('add:'.length));
+      await ctx.session.update({ cart: [...cart, { ...product, quantity: 1 }] });
+      await ctx.reply(`🛒 ${product.name} added. Use /cart to see your cart.`);
+    } else if (content.data === 'clear') {
+      await ctx.session.update({ cart: [] });
+      await ctx.reply('Your cart is empty.');
+    } else if (content.data === 'checkout') {
+      await ctx.reply('Use /checkout to place your order.');
+    }
+  })
+  .build();
+```
+
 ---
 
 ## 3. Community Moderation Bot
 
-A Discord-first moderation bot with admin commands, welcome messages, and automated moderation.
+A Discord moderation bot whose commands only work for moderators.
 
 ### Features
-- Admin command group with role-based access
-- Welcome messages for new members
-- Message logging
-- Auto-moderation (banned words, spam detection)
-- `/stats` for server analytics
+- Command group with role-based access
+- Arguments validated by Zod, shown as options in Discord
 
 ```typescript
 // lib/bot.ts
-import { IgniterBot, discord, authMiddleware, roleMiddleware } from '@igniter-js/bot';
+import { z } from 'zod';
+import { IgniterBot, discord, roleMiddleware } from '@igniter-js/bot';
 
 const bot = IgniterBot.create()
   .withHandle('@mod_bot')
   .addAdapter('discord', discord({
     token: process.env.DISCORD_TOKEN!,
-    applicationId: process.env.DISCORD_APP_ID!,
+    applicationId: process.env.DISCORD_APPLICATION_ID!,
     publicKey: process.env.DISCORD_PUBLIC_KEY!,
   }))
   .addMiddleware(roleMiddleware({
@@ -316,10 +334,8 @@ const bot = IgniterBot.create()
       aliases: [],
       description: 'Ban a user',
       help: 'Use /mod_ban <user_id> [reason]',
-      async handle(ctx, params) {
-        const [userId, ...reasonParts] = params;
-        const reason = reasonParts.join(' ');
-        if (!userId) { await ctx.reply('Use /mod_ban <user_id> [reason].'); return; }
+      args: z.object({ userId: z.string(), reason: z.string().optional() }),
+      async handle(ctx, { userId, reason }) {
         await banUser(userId, reason);
         await ctx.reply(`🚫 User ${userId} banned. Reason: ${reason || 'No reason provided'}`);
       },
@@ -329,9 +345,8 @@ const bot = IgniterBot.create()
       aliases: [],
       description: 'Kick a user',
       help: 'Use /mod_kick <user_id>',
-      async handle(ctx, params) {
-        const [userId] = params;
-        if (!userId) { await ctx.reply('Use /mod_kick <user_id>.'); return; }
+      args: z.object({ userId: z.string() }),
+      async handle(ctx, { userId }) {
         await kickUser(userId);
         await ctx.reply(`👢 User ${userId} kicked.`);
       },
@@ -341,10 +356,8 @@ const bot = IgniterBot.create()
       aliases: [],
       description: 'Warn a user',
       help: 'Use /mod_warn <user_id> <reason>',
-      async handle(ctx, params) {
-        const [userId, ...reasonParts] = params;
-        const reason = reasonParts.join(' ');
-        if (!userId || !reason) { await ctx.reply('Use /mod_warn <user_id> <reason>.'); return; }
+      args: z.object({ userId: z.string(), reason: z.string() }),
+      async handle(ctx, { userId, reason }) {
         const warning = await addWarning(userId, reason);
         await ctx.reply(`⚠️ User ${userId} warned (${warning.count}/3). Reason: ${reason}`);
       },
@@ -354,11 +367,10 @@ const bot = IgniterBot.create()
       aliases: ['purge'],
       description: 'Clear messages',
       help: 'Use /mod_clear <count>',
-      async handle(ctx, params) {
-        const count = z.coerce.number().int().positive().safeParse(params[0]);
-        if (!count.success) { await ctx.reply('Use /mod_clear <count>.'); return; }
-        await clearMessages(ctx.channel.id, count.data);
-        await ctx.reply(`🧹 Cleared ${count.data} messages.`);
+      args: z.object({ count: z.number().int().min(1).max(100) }),
+      async handle(ctx, { count }) {
+        await clearMessages(ctx.channel.id, count);
+        await ctx.reply(`🧹 Cleared ${count} messages.`);
       },
     },
   })
@@ -372,143 +384,62 @@ const bot = IgniterBot.create()
 A step-by-step onboarding bot that guides new users through setup.
 
 ### Features
-- Multi-step guided flow
-- Persistent session progress
-- Input validation at each step
-- Skip and reset capabilities
-- Progress tracking
+- Multi-step flow with typed progress
+- Validation at each step
+- Confirmation with buttons
 
 ```typescript
-// commands/onboarding.ts
-export const onboardingCommands = {
-  start: Bot.command({
+// lib/bot.ts
+import { IgniterBot, memoryStore, telegram } from '@igniter-js/bot';
+
+type Setup = { step: 'company' | 'teamSize' | 'confirm'; company: string; teamSize: number };
+
+export const onboardingBot = IgniterBot.create()
+  .withHandle('@acme_bot')
+  .withSessionStore(memoryStore<Setup>())
+  .addAdapter('telegram', telegram())
+  .addCommand('start', {
     name: 'start',
-    aliases: ['onboard', 'setup'],
-    description: 'Start onboarding',
-    help: 'Use /start to begin setting up your account',
-    async handle(ctx) {
-      await ctx.session.update({
-        step: 1,
-        data: { startedAt: new Date().toISOString() },
-      });
-      await ctx.reply(
-        '🚀 **Welcome to Acme SaaS!**\n\n' +
-        'I\'ll guide you through setup in 4 quick steps.\n\n' +
-        '**Step 1/4:** What is your company name?',
-      );
-    },
-  }),
-
-  skip: Bot.command({
-    name: 'skip',
-    aliases: [],
-    description: 'Skip current step',
-    help: 'Use /skip to skip the current onboarding step',
-    async handle(ctx) {
-      const step = ctx.session.data.step;
-      if (!step) {
-        await ctx.reply('No onboarding in progress. Use /start to begin.');
-        return;
-      }
-      await ctx.session.update({ step: step + 1 });
-      await sendStepPrompt(ctx, step + 1);
-    },
-  }),
-
-  reset: Bot.command({
-    name: 'reset',
     aliases: ['restart'],
-    description: 'Restart onboarding',
-    help: 'Use /reset to restart the onboarding process',
+    description: 'Set up your account',
     async handle(ctx) {
-      await ctx.session.delete();
-      await ctx.reply('🔄 Onboarding reset. Use /start to begin again.');
+      await ctx.session.update({ step: 'company', company: undefined, teamSize: undefined });
+      await ctx.reply('🚀 **Welcome to Acme!**\n\n**Step 1/3:** What is your company name?');
     },
-  }),
-};
+  })
+  .onMessage(async (ctx) => {
+    const { content } = ctx.message;
+    const { step, company, teamSize } = ctx.session.data;
 
-// middleware/onboarding-flow.ts
-export const onboardingFlowMiddleware = async (ctx, next) => {
-  const step = ctx.session.data.step;
+    if (step === 'company' && content?.type === 'text') {
+      await ctx.session.update({ step: 'teamSize', company: content.content });
+      await ctx.reply('**Step 2/3:** How many people will use Acme?');
+      return;
+    }
 
-  // Only intercept non-command text messages during onboarding
-  if (!step || ctx.message.content?.type === 'command') {
-    return next();
-  }
-
-  const text = ctx.message.content?.type === 'text' ? ctx.message.content.content : '';
-
-  switch (step) {
-    case 1: // Company name
-      if (!text.trim()) {
-        await ctx.reply('Please enter a valid company name.');
+    if (step === 'teamSize' && content?.type === 'text') {
+      const size = Number(content.content);
+      if (!Number.isInteger(size) || size < 1) {
+        await ctx.reply('Please enter a number, such as 5 or 25.');
         return;
       }
-      await ctx.session.update({
-        step: 2,
-        data: { ...ctx.session.data, companyName: text },
-      });
-      await ctx.reply(
-        '✅ Company: **' + text + '**\n\n' +
-        '**Step 2/4:** What industry are you in?\n\n' +
-        'Options: Tech, Retail, Healthcare, Finance, Education, Other',
-      );
-      return;
 
-    case 2: // Industry
-      const validIndustries = ['tech', 'retail', 'healthcare', 'finance', 'education', 'other'];
-      if (!validIndustries.includes(text.toLowerCase())) {
-        await ctx.reply('Please choose from: Tech, Retail, Healthcare, Finance, Education, Other');
-        return;
-      }
-      await ctx.session.update({
-        step: 3,
-        data: { ...ctx.session.data, industry: text },
-      });
-      await ctx.reply(
-        '✅ Industry: **' + text + '**\n\n' +
-        '**Step 3/4:** How many team members will use Acme?',
-      );
+      await ctx.session.update({ step: 'confirm', teamSize: size });
+      await ctx.replyWithButtons(`**Step 3/3:** ${company}, ${size} people. Is this right?`, [
+        { id: 'confirm', label: '✅ Complete setup', action: 'callback', style: 'success' },
+        { id: 'cancel', label: 'Cancel', action: 'callback' },
+      ]);
       return;
+    }
 
-    case 3: // Team size
-      const size = parseInt(text);
-      if (isNaN(size) || size < 1) {
-        await ctx.reply('Please enter a valid number (e.g., 5, 25, 100).');
-        return;
-      }
-      await ctx.session.update({
-        step: 4,
-        data: { ...ctx.session.data, teamSize: size },
-      });
-      await ctx.replyWithButtons(
-        '✅ Team size: **' + size + '** members\n\n' +
-        '**Step 4/4:** Ready to complete setup?\n\n' +
-        `Company: **${ctx.session.data.companyName}**\n` +
-        `Industry: **${ctx.session.data.industry}**\n` +
-        `Team: **${ctx.session.data.teamSize}** members`,
-        [
-          { id: 'confirm', label: '✅ Complete Setup', action: 'callback', data: 'confirm_onboarding' },
-          { id: 'restart', label: '🔄 Start Over', action: 'callback', data: 'restart_onboarding' },
-        ],
-      );
-      return;
-
-    case 4:
-      await ctx.reply('Please use the buttons above to confirm or restart.');
-      return;
-  }
-};
-
-async function sendStepPrompt(ctx, step) {
-  const prompts = {
-    1: '**Step 1/4:** What is your company name?',
-    2: '**Step 2/4:** What industry are you in?',
-    3: '**Step 3/4:** How many team members?',
-    4: '**Step 4/4:** Confirm your setup with the buttons below.',
-  };
-  await ctx.reply(prompts[step] || 'Onboarding complete!');
-}
+    // A button without `data` sends its id
+    if (step === 'confirm' && content?.type === 'callback') {
+      if (content.data === 'confirm') await createAccount({ company, teamSize });
+      await ctx.session.delete();
+      await ctx.reply(content.data === 'confirm' ? '🎉 All set!' : 'Cancelled. Use /start to begin again.');
+    }
+  })
+  .build();
 ```
 
 ---
@@ -590,10 +521,10 @@ const bot = IgniterBot.create()
   .withHandle('@platform_bot')
   .addAdapters({
     telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-    whatsapp: whatsapp({ token: process.env.WHATSAPP_TOKEN!, phone: process.env.WHATSAPP_PHONE! }),
+    whatsapp: whatsapp({ token: process.env.WHATSAPP_BOT_TOKEN!, phone: process.env.WHATSAPP_PHONE_NUMBER_ID! }),
   })
-  .addMiddleware(async (ctx, next) => {
-    // Resolve tenant from user mapping
+  .addMiddleware(async (ctx) => {
+    // Returning without next() and without fields blocks the message
     const tenant = await tenantResolver.resolve(ctx.message.author.id, ctx.provider);
     if (!tenant) {
       await ctx.reply('Your account is not associated with any organization.');
@@ -601,10 +532,10 @@ const bot = IgniterBot.create()
     }
     return { tenant };
   })
-  .addMiddleware(async (ctx, next) => {
-    // Switch database context
-    const db = await getTenantDatabase(ctx.tenant.id);
-    return { db };
+  .addMiddleware(async (ctx) => {
+    // `tenant` is optional here: the types cannot know the previous middleware blocks without it
+    if (!ctx.tenant) return;
+    return { db: await getTenantDatabase(ctx.tenant.id) };
   })
   .build();
 ```

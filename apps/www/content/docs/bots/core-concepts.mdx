@@ -29,10 +29,14 @@ IgniterBot.create()
   → .onError()           // Error handling
   → .onStart()           // Startup hooks
   → .onCommand()         // Runs before every registered command
-  → .build()             // Materialize into immutable Bot instance
+  → .build()             // Creates the Bot
 ```
 
-After `.build()`, the `Bot` instance is **immutable**. All configuration happens through the builder. The bot instance can still dynamically register commands, adapters, and middlewares at runtime using `registerCommand()`, `registerAdapter()`, and `use()`.
+Keep the calls **chained**: each one returns a builder with updated types, and calling `builder.addCommand()` without using what it returns loses the command.
+
+Add the session store, middlewares and plugins **before** the commands that use them, so their types reach the handlers.
+
+After `.build()`, you can still add features with `registerCommand()`, `registerAdapter()`, and `use()`.
 
 ### Identity: Handle, ID, and Name
 
@@ -60,23 +64,33 @@ IgniterBot.create()
   The handle is used for **mention detection** in group chats. If a global handle is set, all adapters use it. Each adapter can also override the handle in its config.
 </Callout>
 
-### Type-Safe Generics
+### Types Flow Through the Chain
 
-The builder tracks your configuration in its generic parameters:
+You rarely need to write a type. Each call teaches the next ones:
 
 ```typescript
-const b1 = IgniterBot.create()
-  .addAdapter('telegram', tgAdapter)
-// b1: IgniterBotBuilder<{ telegram: TelegramAdapter }, {}, BotContext>
+import { z } from 'zod';
+import { IgniterBot, memoryStore, telegram } from '@igniter-js/bot';
 
-const b2 = b1.addCommand('start', startCmd)
-// b2: IgniterBotBuilder<{ telegram: ... }, { start: BotCommand }, BotContext>
+const bot = IgniterBot.create()
+  .withHandle('@mybot')
+  .withSessionStore(memoryStore<{ step: 'name' | 'done' }>())
+  .addAdapter('telegram', telegram())
+  .addMiddleware(async () => ({ user: { id: '1', plan: 'pro' } }))
+  .addCommand('remind', {
+    name: 'remind',
+    description: 'Create a reminder',
+    args: z.object({ minutes: z.number(), text: z.string() }),
+    async handle(ctx, { minutes, text }) {
+      minutes;               // number, from args
+      ctx.user.plan;         // string, from the middleware
+      ctx.session.data.step; // 'name' | 'done' | undefined, from the store
+    },
+  })
+  .build();
 
-const b3 = b2.addMiddleware(authMiddleware)
-// b3: IgniterBotBuilder<{ telegram: ... }, { start: ... }, BotContext & AuthContextAdditions>
+bot.handle('telegram'); // only the registered adapters are accepted
 ```
-
-This means TypeScript knows exactly which adapters and commands are available throughout the entire builder chain.
 
 ---
 
@@ -128,7 +142,7 @@ const capabilities = {
   },
   features: {
     webhooks: true,    // Supports webhooks
-    longPolling: true,  // Telegram capability flag; the package does not start a poller
+    longPolling: false, // Receives messages without webhooks
     commands: true,    // Has native command support
     mentions: true,    // Supports @mentions
     groups: true,      // Supports group chats
@@ -152,61 +166,68 @@ If you try to send a poll on WhatsApp (which doesn't support polls), the framewo
 
 The `BotContext` is the normalized representation of every incoming interaction. It's passed to every middleware, command handler, and event listener.
 
+| Field | What it has |
+|-------|-------------|
+| `ctx.provider` | Key of the adapter that received the message |
+| `ctx.channel` | `id`, `name`, and `isGroup` of the chat |
+| `ctx.message` | `id`, `content`, `author`, `attachments`, `isMentioned`, and `replyTo` |
+| `ctx.session` | State of this person in this chat. See [Sessions](/docs/bots/sessions). |
+| `ctx.bot` | `send()` for other chats, and `getAdapter()` |
+
+### Reading the Message
+
+`content.type` tells what arrived, and TypeScript narrows the other fields:
+
 ```typescript
-interface BotContext {
-  // Event type: 'start' | 'message' | 'error'
-  event: BotEvent
+builder.onMessage(async (ctx) => {
+  const { content } = ctx.message;
 
-  // Platform identifier: 'telegram' | 'whatsapp' | 'discord'
-  provider: string
+  if (content?.type === 'text') console.log(content.content);
+  if (content?.type === 'callback') console.log('Pressed button:', content.data);
+  if (content?.type === 'location') console.log(content.latitude, content.longitude);
+});
+```
 
-  // Bot instance and send capability
-  bot: {
-    id: string
-    name: string
-    send: (params) => Promise<void>
-    getAdapter?: (provider: string) => IBotAdapter | undefined
-    getAdapters?: () => Record<string, IBotAdapter>
-  }
+### Replying
 
-  // Channel / chat information
-  channel: {
-    id: string
-    name: string
-    isGroup: boolean
-  }
+```typescript
+await ctx.reply('**Markdown** works on every platform');
+await ctx.replyWithImage('https://example.com/photo.jpg', 'Caption');
+await ctx.replyWithButtons('Confirm?', [
+  { id: 'yes', label: 'Yes', action: 'callback', data: 'confirm' },
+  { id: 'site', label: 'Website', action: 'url', data: 'https://example.com' },
+]);
+```
 
-  // Message details
-  message: {
-    id?: string
-    content?: BotContent
-    attachments?: BotAttachmentContent[]
-    author: {
-      id: string
-      name: string
-      username: string
-    }
-    isMentioned: boolean
-  }
+A pressed button arrives as a message with `callback` content on every platform.
 
-  // Session helper for conversational state
-  session: BotSessionHelper
+Each reply returns the message ID, so you can change it later:
 
-  // Convenience reply methods
-  reply(content: string | BotOutboundContent, options?: BotSendOptions): Promise<void>
-  replyWithButtons(text: string, buttons: BotButton[], options?: BotSendOptions): Promise<void>
-  replyWithImage(image: string | File, caption?: string, options?: BotSendOptions): Promise<void>
-  replyWithDocument(file: File, caption?: string, options?: BotSendOptions): Promise<void>
-  editMessage?(messageId: string, content: BotOutboundContent): Promise<void>
-  deleteMessage?(messageId: string): Promise<void>
-  react?(emoji: string, messageId?: string): Promise<void>
-  sendTyping?(): Promise<void>
-}
+```typescript
+const id = await ctx.reply('Working on it...');
+if (id) await ctx.editMessage?.(id, { type: 'text', content: 'Done!' });
 ```
 
 <Callout type="info">
-  Methods like `editMessage`, `deleteMessage`, `react`, and `sendTyping` are optional — they're only available when the current adapter supports those actions.
+  `editMessage`, `deleteMessage`, `react`, and `sendTyping` exist only on platforms that support them. Call them with `?.`.
 </Callout>
+
+### AI Answers
+
+`ctx.replyStream()` accepts any `AsyncIterable<string>`. Private Telegram chats show the text while it is written, and the other chats show "typing" until the answer is ready:
+
+```typescript
+import { streamText } from 'ai';
+
+builder.onMessage(async (ctx) => {
+  if (ctx.message.content?.type !== 'text') return;
+
+  const { textStream } = streamText({ model, prompt: ctx.message.content.content });
+  const answer = await ctx.replyStream(textStream); // the full text
+});
+```
+
+See the [API Reference](/docs/bots/api-reference#botcontext) for every field and method.
 
 ---
 
@@ -223,69 +244,35 @@ graph LR
     M4 --> H[Command Handler / Event Listener]
 ```
 
-### Middleware Signature
+Listeners and commands run after the whole chain, so `await next()` does not wait for them.
 
 ```typescript
-type Middleware<TContextIn, TContextOut> = (
-  ctx: TContextIn,
-  next: () => Promise<void>,
-) => Promise<void | Partial<TContextOut>>
+builder
+  // Add fields to the context
+  .addMiddleware(async (ctx) => {
+    const user = await db.users.findById(ctx.message.author.id);
+    return { user };
+  })
+  // Block a message
+  .addMiddleware(async (ctx, next) => {
+    if (ctx.message.author.id === 'blocked_user') return; // no next(): it stops here
+    await next();
+  })
+  // Run code after the command finishes
+  .addMiddleware(async (ctx, next) => {
+    const start = Date.now();
+    ctx.onFinish?.(() => console.log(`Took ${Date.now() - start}ms`));
+    await next();
+  });
 ```
 
-A middleware can:
-1. **Enrich the context** by returning an object — merged into the context for downstream handlers
-2. **Block the request** by not calling `next()`
-3. **Perform side effects** before and after `next()`
-4. **Handle errors** with try/catch around `next()`
-
-```typescript
-// Context enrichment
-builder.addMiddleware(async (ctx, next) => {
-  const user = await db.users.findById(ctx.message.author.id);
-  await next();
-  return { user }; // available in downstream context
-});
-
-// Request blocking
-builder.addMiddleware(async (ctx, next) => {
-  if (ctx.message.author.id === 'blocked_user') {
-    await ctx.reply('You are blocked.');
-    return; // No next() → pipeline stops
-  }
-  await next();
-});
-
-// Timing middleware
-builder.addMiddleware(async (ctx, next) => {
-  const start = Date.now();
-  await next();
-  console.log(`Request took ${Date.now() - start}ms`);
-});
-```
+See [Middlewares](/docs/bots/middlewares) for the built-in ones and all the rules.
 
 ---
 
 ## Plugins
 
 Plugins package commands, middlewares, adapters, and lifecycle hooks into reusable, shareable modules.
-
-```typescript
-interface BotPlugin {
-  name: string
-  version: string
-  description?: string
-  commands?: Record<string, BotCommand>
-  middlewares?: Middleware[]
-  adapters?: Record<string, IBotAdapter>
-  hooks?: {
-    onStart?: () => Promise<void> | void
-    onMessage?: (ctx: BotContext) => Promise<void> | void
-    onError?: (ctx: BotContext & { error: BotError }) => Promise<void> | void
-    onStop?: () => Promise<void> | void
-  }
-  config?: Record<string, any>
-}
-```
 
 When a plugin is loaded via `.usePlugin()`, the builder automatically merges its commands, middlewares, adapters, and hooks into the bot configuration. This means you can build a plugin once and reuse it across multiple bots.
 
@@ -300,22 +287,9 @@ Sessions persist conversational state across messages. The framework provides:
 - A `BotSessionHelper` attached to `ctx.session` for easy access in handlers
 
 ```typescript
-// Session shape
-interface BotSession {
-  userId: string
-  channelId: string
-  data: Record<string, any>      // Your application state
-  createdAt: Date
-  updatedAt: Date
-  expiresAt?: Date                // Auto-cleanup on expiration
-}
-
-// Helper methods on ctx.session
-interface BotSessionHelper extends BotSession {
-  save(): Promise<void>                                    // Persist changes
-  delete(): Promise<void>                                  // Remove session
-  update(data: Partial<Record<string, any>>): Promise<void> // Merge data
-}
+await ctx.session.update({ step: 'email' }); // merge and save
+ctx.session.data.step;                       // read
+await ctx.session.delete();                  // clear when the flow ends
 ```
 
 ---
@@ -326,9 +300,10 @@ The bot emits events that you can listen to:
 
 | Event | Trigger | Context Fields |
 |-------|---------|---------------|
-| `message` | Every incoming message | Full `BotContext` |
+| `message` | Every incoming message, including commands | Full `BotContext` |
 | `start` | Bot initialization (`.start()`) | No message data |
-| `error` | Any handler throws | `BotContext` + `error: BotError` |
+| `command` | Before each registered command | Full `BotContext` |
+| `error` | A middleware, listener or command fails | `BotContext` + `error: BotError` |
 
 ```typescript
 // Via builder
@@ -345,41 +320,23 @@ bot.on('error', async (ctx) => { /* ... */ })
 
 ## Error Handling
 
-The framework uses a custom `BotError` class with error codes:
-
-```typescript
-const BotErrorCodes = {
-  CLIENT_NOT_PROVIDED: 'CLIENT_NOT_PROVIDED',
-  PROVIDER_NOT_FOUND: 'PROVIDER_NOT_FOUND',
-  COMMAND_NOT_FOUND: 'COMMAND_NOT_FOUND',
-  INVALID_COMMAND_PARAMETERS: 'INVALID_COMMAND_PARAMETERS',
-  ADAPTER_HANDLE_RETURNED_NULL: 'ADAPTER_HANDLE_RETURNED_NULL',
-  CONTENT_TYPE_NOT_SUPPORTED: 'CONTENT_TYPE_NOT_SUPPORTED',
-  INVALID_CONTENT: 'INVALID_CONTENT',
-}
-
-class BotError extends Error {
-  code: BotErrorCode
-  meta?: Record<string, unknown>
-}
-```
-
-Errors can be caught in middleware, event listeners, or the global error handler:
+A failure in a middleware, listener or command reaches `onError` as a `BotError`, with a `code` and the original error in `cause`:
 
 ```typescript
 builder.onError(async (ctx) => {
-  const botError = ctx.error as BotError;
-  console.error(`[${botError.code}] ${botError.message}`, botError.meta);
+  console.error(`[${ctx.error.code}] ${ctx.error.message}`, ctx.error.cause);
   await ctx.reply('Something went wrong. Our team has been notified.');
 });
 ```
+
+Without `onError` or `errorHandler`, `bot.handle()` rejects, so the platform sends the message again. See the [error codes](/docs/bots/api-reference#errors).
 
 ---
 
 ## Next Steps
 
 <Cards>
-  <Card title="Commands" description="Register aliases and flat command groups; validate raw input in handlers." href="/docs/bots/commands" />
+  <Card title="Commands" description="Aliases, typed arguments, subcommands, and groups." href="/docs/bots/commands" />
   <Card title="Adapters" description="Deep dive into Telegram, WhatsApp, and Discord adapters." href="/docs/bots/adapters" />
   <Card title="Middlewares" description="Auth, rate-limiting, logging, and custom middleware patterns." href="/docs/bots/middlewares" />
 </Cards>

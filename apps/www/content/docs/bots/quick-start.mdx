@@ -47,14 +47,18 @@ Create a `.env.local` file:
 ```bash
 # Telegram
 TELEGRAM_TOKEN=123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
+TELEGRAM_WEBHOOK_URL=https://your-domain.com/api/bot/telegram/assistant_bot
+TELEGRAM_WEBHOOK_SECRET=any-long-random-text
 
 # WhatsApp (Cloud API)
-WHATSAPP_TOKEN=EAAx...
-WHATSAPP_PHONE=1234567890
+WHATSAPP_BOT_TOKEN=EAAx...
+WHATSAPP_PHONE_NUMBER_ID=1234567890
+WHATSAPP_VERIFY_TOKEN=any-text-you-choose
+WHATSAPP_APP_SECRET=abc123...
 
 # Discord
 DISCORD_TOKEN=MTIz...
-DISCORD_APP_ID=123456789012345678
+DISCORD_APPLICATION_ID=123456789012345678
 DISCORD_PUBLIC_KEY=abc123...
 ```
 
@@ -69,6 +73,7 @@ DISCORD_PUBLIC_KEY=abc123...
 Create `lib/bot.ts`:
 
 ```typescript
+import { z } from 'zod';
 import {
   IgniterBot,
   telegram,
@@ -86,7 +91,7 @@ export const bot = IgniterBot
   .withHandle('@assistant_bot')
 
   // Session storage for conversational state
-  .withSessionStore(memoryStore())
+  .withSessionStore(memoryStore<{ visitCount: number }>())
 
   // Structured logging (Pino, Winston, or console)
   .withLogger({
@@ -97,17 +102,11 @@ export const bot = IgniterBot
   })
 
   // All platforms at once
+  // They read the variables of step 2. You can also pass them as options.
   .addAdapters({
-    telegram: telegram({ token: process.env.TELEGRAM_TOKEN! }),
-    whatsapp: whatsapp({
-      token: process.env.WHATSAPP_TOKEN!,
-      phone: process.env.WHATSAPP_PHONE!,
-    }),
-    discord: discord({
-      token: process.env.DISCORD_TOKEN!,
-      applicationId: process.env.DISCORD_APP_ID!,
-      publicKey: process.env.DISCORD_PUBLIC_KEY!,
-    }),
+    telegram: telegram(),
+    whatsapp: whatsapp(),
+    discord: discord(),
   })
 
   // Middleware — runs for every message
@@ -162,28 +161,18 @@ export const bot = IgniterBot
     aliases: ['say', 'repeat'],
     description: 'Echo back your message',
     help: 'Use /echo <text> to repeat your message',
-    async handle(ctx) {
-      const message = ctx.message.content;
-      const text = message?.type === 'command'
-        ? message.params.join(' ')
-        : 'Nothing to echo!';
-
-      if (!text.trim()) {
-        await ctx.reply('Please provide some text. Example: `/echo Hello World`');
-        return;
-      }
-
+    args: z.object({ text: z.string() }), // validated and typed; `help` is sent when missing
+    async handle(ctx, { text }) {
       await ctx.reply(`🔊 ${text}`);
     },
   })
   .addCommand('ping', {
     name: 'ping',
     aliases: [],
-    description: 'Check bot latency',
+    description: 'Check if the bot is online',
     help: 'Use /ping to check if the bot is responsive',
     async handle(ctx) {
-      const start = Date.now();
-      await ctx.reply(`🏓 Pong! \`${Date.now() - start}ms\``);
+      await ctx.reply('🏓 Pong!');
     },
   })
   .addCommand('image', {
@@ -193,8 +182,8 @@ export const bot = IgniterBot
     help: 'Use /image to receive a sample image',
     async handle(ctx) {
       await ctx.replyWithImage(
-        'https://placekitten.com/400/300',
-        'Here is a random kitten! 🐱',
+        'https://picsum.photos/400/300',
+        'Here is a random photo!',
       );
     },
   })
@@ -207,7 +196,7 @@ export const bot = IgniterBot
       await ctx.replyWithButtons('Choose an option:', [
         { id: 'btn_1', label: 'Option A', action: 'callback', data: 'selected_a' },
         { id: 'btn_2', label: 'Option B', action: 'callback', data: 'selected_b' },
-        { id: 'btn_3', label: 'Visit Website', action: 'url', data: { url: 'https://example.com' } },
+        { id: 'btn_3', label: 'Visit Website', action: 'url', data: 'https://example.com' },
       ]);
     },
   })
@@ -217,7 +206,7 @@ export const bot = IgniterBot
     description: 'Test session persistence',
     help: 'Use /session to see your conversation state',
     async handle(ctx) {
-      const count = (ctx.session.data.visitCount || 0) + 1;
+      const count = (ctx.session.data.visitCount ?? 0) + 1;
       await ctx.session.update({ visitCount: count });
       await ctx.reply(
         `📊 You've used the /session command **${count}** time(s) in this chat.`,
@@ -227,8 +216,11 @@ export const bot = IgniterBot
 
   // Event handlers
   .onMessage(async (ctx) => {
-    // Called for every non-command message
-    console.log(`[message] ${ctx.provider} | ${ctx.message.author.name}`);
+    // Called for every message, including commands and pressed buttons
+    const { content } = ctx.message;
+    if (content?.type === 'callback') {
+      await ctx.reply(`You chose: ${content.data}`);
+    }
   })
   .onError(async (ctx) => {
     // Called when an error occurs in any handler
@@ -248,12 +240,7 @@ export const bot = IgniterBot
 
   // Build it!
   .build();
-
-// Start adapters (registers webhooks, commands, etc.)
-await bot.start();
 ```
-
-✅ **Your bot is now initialized.** The `.start()` call registers webhooks (Telegram), syncs commands (Discord), and runs startup hooks.
 
 ---
 
@@ -265,7 +252,7 @@ Create a route that bridges incoming webhook requests to your bot:
 
 ```typescript
 // app/api/bot/[adapter]/[botId]/route.ts
-import { nextRouteHandlerAdapter } from '@igniter-js/bot';
+import { nextRouteHandlerAdapter } from '@igniter-js/bot/adapters/nextjs';
 import { bot } from '@/lib/bot';
 
 export const { GET, POST } = nextRouteHandlerAdapter({
@@ -275,19 +262,37 @@ export const { GET, POST } = nextRouteHandlerAdapter({
 
 The adapter expects these dynamic segments:
 - `[adapter]` — `telegram`, `whatsapp`, or `discord`
-- `[botId]` — matches the bot's `id` (derived from handle: `assistant_bot`)
+- `[botId]` — the key used above: `assistant_bot`
+
+### Start the Bot
+
+`bot.start()` sets the Telegram webhook and registers the commands. In Next.js, call it when the server starts:
+
+```typescript
+// instrumentation.ts
+export async function register() {
+  if (process.env.NEXT_RUNTIME !== 'nodejs') return;
+
+  const { bot } = await import('@/lib/bot');
+  await bot.start();
+}
+```
+
+<Callout type="info">
+  On serverless platforms, run it in a script after each deploy instead. See [Where to Call `bot.start()`](/docs/bots/framework-integration#where-to-call-botstart).
+</Callout>
 
 ### Test Locally
 
 For local development with Telegram, use a tunneling service:
 
 ```bash
-# Install ngrok or localtunnel
-npx localtunnel --port 3000 --subdomain my-bot-dev
-
-# Then set your Telegram webhook URL to:
-# https://my-bot-dev.loca.lt/api/bot/telegram/assistant_bot
+ngrok http 3000
 ```
+
+Set `TELEGRAM_WEBHOOK_URL` to the public address followed by `/api/bot/telegram/assistant_bot`, and restart the server.
+
+For WhatsApp and Discord, paste the matching URL in each platform's dashboard. See [Webhook URLs](/docs/bots/framework-integration#webhook-urls).
 
 ---
 
@@ -340,7 +345,7 @@ npx localtunnel --port 3000 --subdomain my-bot-dev
 Your bot is running with:
 
 - ✅ **3 platforms** (Telegram, WhatsApp, Discord)
-- ✅ **6 commands** with help text and aliases
+- ✅ **7 commands** with help text and aliases
 - ✅ **Logging middleware** with structured output
 - ✅ **Rate limiting** with configurable limits
 - ✅ **Session persistence** with in-memory store
@@ -348,7 +353,7 @@ Your bot is running with:
 - ✅ **Error handling** with graceful recovery
 
 <Cards>
-  <Card title="Commands" description="Register aliases and flat command groups; validate raw input in handlers." href="/docs/bots/commands" />
+  <Card title="Commands" description="Aliases, typed arguments, subcommands, and groups." href="/docs/bots/commands" />
   <Card title="Adapters" description="Deep dive into each platform's capabilities, config, and best practices." href="/docs/bots/adapters" />
   <Card title="Middlewares" description="Learn auth, rate-limiting, logging patterns, and custom middleware." href="/docs/bots/middlewares" />
   <Card title="Sessions" description="Persistent state with the built-in memory store or a custom Redis, Prisma, or other store." href="/docs/bots/sessions" />

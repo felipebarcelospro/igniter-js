@@ -42,7 +42,7 @@ description: Install and configure @igniter-js/bot for your runtime. Choose the 
 
 ## Choosing Adapters
 
-Bot comes with three first-party adapters. Install only the platforms you need — the package is tree-shakeable.
+Bot comes with four adapters. Use only the ones you need.
 
 ### Telegram
 
@@ -55,9 +55,9 @@ const tgAdapter = telegram({
   token: process.env.TELEGRAM_TOKEN!,
   handle: '@your_bot', // Optional: overrides global handle
   webhook: {
-    url: 'https://your-domain.com/api/bot/telegram',
+    url: 'https://your-domain.com/api/bot/telegram/your_bot',
     secret: process.env.TELEGRAM_WEBHOOK_SECRET!, // Optional: validates webhook authenticity
-    dropPendingUpdates: true, // Clear pending updates on restart (default: true)
+    dropPendingUpdates: true, // Discard messages received while offline (default: true)
   },
 });
 ```
@@ -75,13 +75,33 @@ const tgAdapter = telegram({
 import { whatsapp } from '@igniter-js/bot';
 
 const waAdapter = whatsapp({
-  token: process.env.WHATSAPP_TOKEN!,
-  phone: process.env.WHATSAPP_PHONE!, // Phone number ID from Meta Business
+  token: process.env.WHATSAPP_BOT_TOKEN!,
+  phone: process.env.WHATSAPP_PHONE_NUMBER_ID!, // Phone number ID, not the phone number
+  verifyToken: process.env.WHATSAPP_VERIFY_TOKEN!, // Same value typed in the Meta dashboard
+  appSecret: process.env.WHATSAPP_APP_SECRET!, // Rejects forged webhooks
 });
 ```
 
 <Callout type="warn">
-  WhatsApp Cloud API requires a Meta Business account and a verified phone number. The `init` method is a no-op — webhook setup is managed through the Meta Developer dashboard.
+  The Cloud API requires a Meta Business account. Set the webhook URL in the Meta dashboard.
+</Callout>
+
+### WhatsApp (Zaileys)
+
+**Best for:** Regular WhatsApp numbers, groups, and channels, without a Meta Business account
+
+```bash
+npm install zaileys
+```
+
+```typescript
+import { zaileys } from '@igniter-js/bot';
+
+const zapAdapter = zaileys({ sessionId: 'my-bot' }); // prints a QR code to scan with the phone
+```
+
+<Callout type="warn">
+  This is an unofficial connection, not supported by Meta, which may block the number. It needs a long-running server.
 </Callout>
 
 ### Discord
@@ -93,7 +113,7 @@ import { discord } from '@igniter-js/bot';
 
 const dcAdapter = discord({
   token: process.env.DISCORD_TOKEN!,
-  applicationId: process.env.DISCORD_APP_ID!,
+  applicationId: process.env.DISCORD_APPLICATION_ID!,
   publicKey: process.env.DISCORD_PUBLIC_KEY!, // Required for interaction verification
 });
 ```
@@ -104,88 +124,53 @@ const dcAdapter = discord({
 
 ### Adapter Capability Comparison
 
-| Feature | Telegram | WhatsApp | Discord |
-|---------|----------|----------|---------|
-| Text messages | ✅ | ✅ | ✅ |
-| Images | ✅ | ✅ | ✅ |
-| Video | ✅ | ✅ | ✅ |
-| Audio | ✅ | ✅ | ✅ |
-| Documents | ✅ | ✅ | ✅ |
-| Stickers | ✅ | ✅ | ❌ |
-| Location | ✅ | ✅ | ❌ |
-| Contacts | ✅ | ✅ | ❌ |
-| Polls | ✅ | ❌ | ✅ |
-| Interactive buttons | ✅ | ✅ (max 3, or a list of 10) | ✅ (max 5/row) |
-| Edit messages | ✅ | ❌ | ✅ |
-| Delete messages | ✅ | ❌ | ✅ |
-| Reactions | ✅ | ✅ | ✅ |
-| Threads | ✅ (forum topics) | ❌ | ✅ |
-| Webhooks | ✅ | ✅ | ✅ |
-| Long polling | Declared capability; no built-in poller | ❌ | ❌ |
-| Slash commands | ❌ (bot commands) | ❌ | ✅ |
-| Groups | ✅ | ✅ | ✅ (servers) |
-| Max message length | 4,096 chars | 4,096 chars | 2,000 chars |
-| Max file size | 50 MB | 100 MB | 20 MB |
+| Feature | Telegram | WhatsApp (Cloud) | WhatsApp (Zaileys) | Discord |
+|---------|----------|------------------|--------------------|---------|
+| Text, images, video, audio, documents | ✅ | ✅ | ✅ | ✅ |
+| Voice messages | ✅ | ✅ | ✅ | ❌ |
+| Stickers, location, contacts | ✅ | ✅ | ✅ | ❌ |
+| Polls | ✅ | ❌ | ✅ | ✅ |
+| Buttons | ✅ | ✅ (3, or a list of 10) | ✅ | ✅ (5 per row) |
+| Edit and delete messages | ✅ | ❌ | ✅ | ✅ |
+| Reactions | ✅ | ✅ | ✅ | ✅ |
+| Live streaming (`replyStream`) | ✅ (private chats) | Sends at the end | Sends at the end | Sends at the end |
+| Topics | ✅ (forums) | ❌ | ❌ | ❌ |
+| Receives by | Webhook | Webhook | Own connection | Webhook |
+| Native command list | ✅ | ❌ | ❌ | ✅ |
+| Max message length | 4,096 | 4,096 | 65,536 | 2,000 |
+| Max file size | 50 MB | 100 MB | 100 MB | 20 MB |
+
+Longer texts are split automatically.
 
 ---
 
-## Framework Integration Packages
+## Connect to Your Framework
 
-### Next.js App Router
-
-The `nextRouteHandlerAdapter` creates a ready-to-use route handler:
-
-```typescript
-// app/api/bot/[adapter]/[botId]/route.ts
-import { nextRouteHandlerAdapter } from '@igniter-js/bot';
-
-export const { GET, POST } = nextRouteHandlerAdapter(bots);
-```
-
-The adapter expects dynamic route segments `[adapter]` and `[botId]`. It automatically handles webhook verification (GET) and message processing (POST).
-
-### TanStack Start
-
-The `tanstackStartRouteHandlerAdapter` follows the same pattern:
-
-```typescript
-// app/routes/api/bot/$adapter/$botId.ts
-import { tanstackStartRouteHandlerAdapter } from '@igniter-js/bot';
-
-export const { GET, POST } = tanstackStartRouteHandlerAdapter(bots);
-```
-
-### Express / Fastify / Hono / Any HTTP Framework
-
-Bot adapters work with any framework through the standard `Request`/`Response` API:
-
-```typescript
-// Express example
-app.post('/api/bot/:adapter', async (req, res) => {
-  const webResponse = await bot.handle(req.params.adapter, toWebRequest(req));
-  res.status(webResponse.status);
-  // Forward headers and body...
-});
-```
-
-See the [Framework Integration](/docs/bots/framework-integration) guide for complete examples with Express, Fastify, Hono, and more.
+Next.js and TanStack Start have ready-made route handlers. Any other framework works with `bot.handle('telegram')(request)`, which takes a standard `Request` and returns a `Response`. See [Framework Integration](/docs/bots/framework-integration).
 
 ---
 
 ## Environment Variables Reference
 
-Bot adapters read from environment variables as defaults. You only need to pass config values explicitly when the env vars differ.
+Each adapter reads these variables when you do not pass the matching option.
 
 | Variable | Used By | Description |
 |----------|---------|-------------|
 | `TELEGRAM_TOKEN` | Telegram | Bot API token |
 | `TELEGRAM_WEBHOOK_URL` | Telegram | Webhook endpoint URL |
 | `TELEGRAM_WEBHOOK_SECRET` | Telegram | Webhook secret token |
-| `WHATSAPP_TOKEN` | WhatsApp | Cloud API access token |
-| `WHATSAPP_PHONE` | WhatsApp | Phone number ID |
+| `WHATSAPP_BOT_TOKEN` | WhatsApp | Cloud API access token |
+| `WHATSAPP_PHONE_NUMBER_ID` | WhatsApp | Phone number ID |
+| `WHATSAPP_VERIFY_TOKEN` | WhatsApp | Webhook verification token |
+| `WHATSAPP_APP_SECRET` | WhatsApp | App secret, used to check signatures |
+| `WHATSAPP_BOT_HANDLE` | WhatsApp | Word that mentions the bot in groups |
+| `ZAILEYS_PHONE_NUMBER` | Zaileys | Phone number, for login by pairing code |
+| `ZAILEYS_BOT_HANDLE` | Zaileys | Word that mentions the bot in groups |
 | `DISCORD_TOKEN` | Discord | Bot token |
-| `DISCORD_APP_ID` | Discord | Application ID |
-| `DISCORD_PUBLIC_KEY` | Discord | Public key for signature verification |
+| `DISCORD_APPLICATION_ID` | Discord | Application ID |
+| `DISCORD_PUBLIC_KEY` | Discord | Public key, used to check signatures |
+
+With these variables set, the adapters need no options: `telegram()`, `whatsapp()`, `discord()`.
 
 ---
 

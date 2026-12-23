@@ -90,10 +90,10 @@ interface BotSession<TData = Record<string, any>> {
 The `ctx.session` object extends `BotSession` with convenience methods:
 
 ```typescript
-interface BotSessionHelper extends BotSession {
+interface BotSessionHelper<TData = Record<string, any>> extends BotSession<TData> {
   save(): Promise<void>
   delete(): Promise<void>
-  update(data: Partial<Record<string, any>>): Promise<void>
+  update(data: Partial<TData>): Promise<void>
 }
 ```
 
@@ -108,75 +108,59 @@ interface BotSessionHelper extends BotSession {
 
 ## Multi-Step Workflow Example
 
-A complete onboarding flow using sessions:
+A complete onboarding flow. The command starts it, and `onMessage` receives the answers:
 
 ```typescript
-builder.addCommand('onboard', {
-  name: 'onboard',
-  aliases: ['setup'],
-  description: 'Start onboarding',
-  help: 'Use /onboard to begin setup',
-  async handle(ctx) {
-    await ctx.session.update({ step: 'name', data: {} });
-    await ctx.reply('Step 1/3: What is your name?');
-  },
-});
+import { IgniterBot, memoryStore, telegram } from '@igniter-js/bot';
 
-builder.addMiddleware(async (ctx, next) => {
-  const step = ctx.session.data.step;
+type Onboarding = { step: 'name' | 'email' | 'confirm'; name: string; email: string };
 
-  if (!step || ctx.message.content?.type === 'command') {
-    return next();
-  }
+export const bot = IgniterBot.create()
+  .withHandle('@onboarding_bot')
+  .withSessionStore(memoryStore<Onboarding>())
+  .addAdapter('telegram', telegram())
+  .addCommand('onboard', {
+    name: 'onboard',
+    description: 'Start onboarding',
+    async handle(ctx) {
+      await ctx.session.update({ step: 'name' });
+      await ctx.reply('Step 1/3: What is your name?');
+    },
+  })
+  .addCommand('confirm', {
+    name: 'confirm',
+    description: 'Save your information',
+    async handle(ctx) {
+      const { step, name, email } = ctx.session.data;
+      if (step !== 'confirm' || !name || !email) {
+        await ctx.reply('Nothing to confirm. Use /onboard to start.');
+        return;
+      }
 
-  const text = ctx.message.content?.type === 'text'
-    ? ctx.message.content.content
-    : '';
+      await saveUser({ name, email });
+      await ctx.session.delete();
+      await ctx.reply('✅ Your profile has been saved!');
+    },
+  })
+  .onMessage(async (ctx) => {
+    const { content } = ctx.message;
+    if (content?.type !== 'text') return; // commands are not answers
 
-  switch (step) {
-    case 'name':
-      await ctx.session.update({
-        step: 'email',
-        data: { ...ctx.session.data, name: text },
-      });
-      await ctx.reply(`Nice to meet you, ${text}! Step 2/3: What is your email?`);
-      return; // Don't process commands during onboarding
+    switch (ctx.session.data.step) {
+      case 'name':
+        await ctx.session.update({ step: 'email', name: content.content });
+        await ctx.reply(`Nice to meet you, ${content.content}! Step 2/3: What is your email?`);
+        break;
 
-    case 'email':
-      await ctx.session.update({
-        step: 'confirm',
-        data: { ...ctx.session.data, email: text },
-      });
-      const data = ctx.session.data;
-      await ctx.reply(
-        `Step 3/3: Please confirm:\n\n` +
-        `Name: **${data.name}**\n` +
-        `Email: **${text}**\n\n` +
-        `Type /confirm to save or /cancel to discard.`,
-      );
-      return;
-
-    default:
-      return next();
-  }
-});
-
-builder.addCommand('confirm', {
-  name: 'confirm',
-  aliases: ['yes', 'ok'],
-  description: 'Confirm onboarding data',
-  help: 'Use /confirm to save your information',
-  async handle(ctx) {
-    if (ctx.session.data.step !== 'confirm') {
-      await ctx.reply('No pending confirmation. Use /onboard to start.');
-      return;
+      case 'email':
+        await ctx.session.update({ step: 'confirm', email: content.content });
+        await ctx.reply(
+          `Step 3/3: Name: **${ctx.session.data.name}**, email: **${content.content}**.\n\nUse /confirm to save.`,
+        );
+        break;
     }
-
-    await saveUser(ctx.session.data);
-    await ctx.session.delete();
-    await ctx.reply('✅ Your profile has been saved! Welcome aboard.');
-  },
-});
+  })
+  .build();
 ```
 
 ---

@@ -11,20 +11,16 @@ Middlewares execute in sequence for every incoming message. They can **enrich th
 
 ## Middleware Contract
 
-```typescript
-type Middleware<TContextIn, TContextOut> = (
-  ctx: TContextIn,
-  next: () => Promise<void>,
-) => Promise<void | Partial<TContextOut>>;
-```
+A middleware is a function `(ctx, next) => Promise`:
 
 | Action | How |
 |--------|-----|
 | **Pass control** | Call `await next()` |
 | **Block request** | Don't call `next()` — pipeline stops here |
-| **Enrich context** | Return an object — merged into context for downstream handlers |
-| **Side effects** | Do work before and/or after `next()` |
-| **Error handling** | Wrap `next()` in try/catch |
+| **Add fields to `ctx`** | Return an object, with or without calling `next()` |
+| **Run code after the command** | Use `ctx.onFinish()` |
+
+Listeners and commands run after the whole chain, so `await next()` waits only for the next middlewares, not for the command.
 
 ---
 
@@ -171,7 +167,7 @@ builder.addMiddleware(rateLimitMiddleware({
 For production, use a shared store like Redis:
 
 ```typescript
-import { RateLimitStore } from '@igniter-js/bot';
+import type { RateLimitStore } from '@igniter-js/bot';
 
 class RedisRateLimitStore implements RateLimitStore {
   constructor(private redis: Redis) {}
@@ -182,7 +178,7 @@ class RedisRateLimitStore implements RateLimitStore {
 
   async increment(key: string, windowMs: number): Promise<number> {
     const count = await this.redis.incr(key);
-    await this.redis.pexpire(key, windowMs);
+    if (count === 1) await this.redis.pexpire(key, windowMs); // the window starts at the first request
     return count;
   }
 
@@ -311,11 +307,16 @@ builder.addMiddleware(commandLoggingMiddleware({
 Add properties to the context for downstream handlers:
 
 ```typescript
-builder.addMiddleware(async (ctx, next) => {
-  const user = await db.users.findById(ctx.message.author.id);
-  await next();
-  return { user }; // ctx.user is available, and typed, in the handlers added after it
-});
+builder
+  .addMiddleware(async (ctx) => {
+    const user = await db.users.findById(ctx.message.author.id);
+    return { user };
+  })
+  .addCommand('me', {
+    name: 'me',
+    description: 'Show your profile',
+    handle: (ctx) => ctx.reply(`You are ${ctx.user.name}`), // typed
+  });
 ```
 
 Commands and `onMessage` always run after the whole chain, so they get every field. In two places the fields are typed as optional, because they may be missing:
@@ -323,20 +324,28 @@ Commands and `onMessage` always run after the whole chain, so they get every fie
 - A later middleware, when the previous one calls `next()` before returning. Return without calling `next()` to make the field available to it, and read it with `ctx.user?.id`.
 - `onError`, when the error happened before the field was added.
 
+To reuse a middleware, declare it with `Bot.middleware()`, which keeps the types:
+
+```typescript
+import { Bot } from '@igniter-js/bot';
+
+export const withUser = Bot.middleware(async (ctx, _next) => {
+  return { user: await db.users.findById(ctx.message.author.id) };
+});
+```
+
 ### Timing & Performance
 
 ```typescript
 builder.addMiddleware(async (ctx, next) => {
   const start = performance.now();
-  try {
-    await next();
-  } finally {
-    const ms = performance.now() - start;
-    metrics.histogram('bot.request.duration', ms, {
+  ctx.onFinish?.((error) => {
+    metrics.histogram('bot.request.duration', performance.now() - start, {
       provider: ctx.provider,
-      command: ctx.message.content?.type === 'command' ? ctx.message.content.command : 'message',
+      failed: Boolean(error),
     });
-  }
+  });
+  await next();
 });
 ```
 
@@ -355,21 +364,17 @@ builder.addMiddleware(async (ctx, next) => {
 });
 ```
 
-### Error Boundary
+### Handling Errors
+
+A `try/catch` around `next()` does not see errors of the command, which runs later. Use `onError`:
 
 ```typescript
-builder.addMiddleware(async (ctx, next) => {
-  try {
-    await next();
-  } catch (error) {
-    await errorTracking.captureException(error, {
-      userId: ctx.message.author.id,
-      provider: ctx.provider,
-      command: ctx.message.content?.type === 'command' ? ctx.message.content.command : undefined,
-    });
-    await ctx.reply('⚠️ An unexpected error occurred. Our team has been notified.');
-    // Don't re-throw — gracefully handled
-  }
+builder.onError(async (ctx) => {
+  await errorTracking.captureException(ctx.error.cause ?? ctx.error, {
+    userId: ctx.message.author.id,
+    provider: ctx.provider,
+  });
+  await ctx.reply('⚠️ An unexpected error occurred. Our team has been notified.');
 });
 ```
 
@@ -380,11 +385,12 @@ builder.addMiddleware(async (ctx, next) => {
 The order you add middlewares determines the execution order:
 
 ```
-1. Logging middleware      → Logs before/after everything
+1. Logging middleware      → Log every message
 2. Rate limit middleware   → Check limits early
 3. Auth middleware         → Block unauthorized users
 4. Custom enrichment       → Load user/profile data
-5. Command handler         → Execute the command
+5. onMessage listeners     → After the whole chain
+6. Command handler         → Execute the command
 ```
 
 ```typescript
@@ -392,10 +398,8 @@ builder
   .addMiddleware(loggingPresets.production())     // 1st: log everything
   .addMiddleware(rateLimitPresets.moderate())      // 2nd: check rate limits
   .addMiddleware(authPresets.whitelist(['...']))   // 3rd: auth check
-  .addMiddleware(async (ctx, next) => {            // 4th: enrich context
-    const user = await loadUser(ctx.message.author.id);
-    await next();
-    return { user };
+  .addMiddleware(async (ctx) => {                  // 4th: enrich context
+    return { user: await loadUser(ctx.message.author.id) };
   });
 ```
 

@@ -20,10 +20,10 @@ interface BotPlugin {
   middlewares?: Middleware<any, any>[]         // Middlewares to add
   adapters?: Record<string, IBotAdapter<any>> // Adapters to register
   hooks?: {
-    onStart?: () => Promise<void> | void
-    onMessage?: (ctx: BotContext) => Promise<void> | void
-    onError?: (ctx: BotContext & { error: BotError }) => Promise<void> | void
-    onStop?: () => Promise<void> | void
+    onStart?: () => unknown
+    onMessage?: (ctx: BotContext) => unknown
+    onError?: (ctx: BotContext & { error: BotError }) => unknown
+    onStop?: () => unknown
   }
   config?: Record<string, any>      // Plugin-specific configuration
 }
@@ -35,7 +35,9 @@ When a plugin is loaded via `.usePlugin()`, the builder automatically:
 3. Registers all plugin adapters
 4. Attaches all lifecycle hooks to the bot
 
-Declare plugins with `satisfies BotPlugin` instead of `: BotPlugin` to keep the types of their adapters, commands and middleware fields in the bot that uses them.
+<Callout type="info">
+  End the plugin with `satisfies BotPlugin` instead of annotating it with `: BotPlugin`. This keeps the types of its adapters, commands and `ctx` fields in the bot that uses it.
+</Callout>
 
 ---
 
@@ -53,6 +55,8 @@ import { analyticsPlugin } from '@igniter-js/bot';
 
 ```typescript
 const bot = IgniterBot.create()
+  .withHandle('@mybot')
+  .addAdapter('telegram', telegram())
   .usePlugin(analyticsPlugin())
   .build();
 ```
@@ -79,6 +83,8 @@ import { PostHog } from 'posthog-node';
 const posthog = new PostHog(process.env.POSTHOG_API_KEY!);
 
 const bot = IgniterBot.create()
+  .withHandle('@mybot')
+  .addAdapter('telegram', telegram())
   .usePlugin(analyticsPlugin({
     trackEvent: async (event, properties) => {
       await posthog.capture({
@@ -128,7 +134,7 @@ import type { BotPlugin } from '@igniter-js/bot';
 export function welcomePlugin(options?: {
   message?: string;
   trackNewUsers?: boolean;
-}): BotPlugin {
+}) {
   const { message = 'Welcome to the bot! 👋', trackNewUsers = true } = options || {};
 
   const seenUsers = new Set<string>();
@@ -154,7 +160,7 @@ export function welcomePlugin(options?: {
         await next();
       },
     ],
-  };
+  } satisfies BotPlugin;
 }
 ```
 
@@ -164,6 +170,8 @@ Use it:
 import { welcomePlugin } from './plugins/welcome';
 
 const bot = IgniterBot.create()
+  .withHandle('@mybot')
+  .addAdapter('telegram', telegram())
   .usePlugin(welcomePlugin({
     message: '🎉 Welcome to our community! Type /help to get started.',
     trackNewUsers: true,
@@ -182,7 +190,9 @@ import type { BotPlugin } from '@igniter-js/bot';
 export function schedulerPlugin(options: {
   intervalMs: number;
   task: () => Promise<void>;
-}): BotPlugin {
+}) {
+  let timer: NodeJS.Timeout | undefined;
+
   return {
     name: 'scheduler',
     version: '1.0.0',
@@ -190,7 +200,7 @@ export function schedulerPlugin(options: {
 
     hooks: {
       onStart: () => {
-        setInterval(async () => {
+        timer = setInterval(async () => {
           try {
             await options.task();
           } catch (error) {
@@ -198,8 +208,9 @@ export function schedulerPlugin(options: {
           }
         }, options.intervalMs);
       },
+      onStop: () => clearInterval(timer),
     },
-  };
+  } satisfies BotPlugin;
 }
 ```
 
@@ -213,17 +224,16 @@ import type { BotPlugin, BotContext } from '@igniter-js/bot';
 
 export function multiTenantPlugin(options: {
   getTenant: (userId: string) => Promise<string>;
-}): BotPlugin {
+}) {
   return {
     name: 'multi-tenant',
     version: '1.0.0',
     description: 'Adds multi-tenant context to bot interactions',
 
     middlewares: [
-      async (ctx, next) => {
+      async (ctx: BotContext) => {
         const tenantId = await options.getTenant(ctx.message.author.id);
-        await next();
-        return { tenantId }; // Available in downstream handlers
+        return { tenantId }; // ctx.tenantId is typed in the bot that uses the plugin
       },
     ],
 
@@ -234,27 +244,13 @@ export function multiTenantPlugin(options: {
         description: 'Show current tenant',
         help: 'Use /tenant to see your current workspace',
         async handle(ctx) {
-          const tenantId = (ctx as any).tenantId || 'unknown';
+          const tenantId = await options.getTenant(ctx.message.author.id);
           await ctx.reply(`🏢 Current workspace: **${tenantId}**`);
         },
       },
     },
-  };
+  } satisfies BotPlugin;
 }
-```
-
----
-
-## Plugin Factories
-
-Plugins can be factories that accept configuration:
-
-```typescript
-type BotPluginFactory<TConfig = any> = (config?: TConfig) => BotPlugin;
-
-// Usage
-const plugin = myPlugin({ apiKey: '...', environment: 'production' });
-builder.usePlugin(plugin);
 ```
 
 ---
@@ -265,16 +261,18 @@ Plugins are loaded in order and their middlewares are appended to the pipeline:
 
 ```typescript
 const bot = IgniterBot.create()
+  .withHandle('@mybot')
+  .addAdapter('telegram', telegram())
   .usePlugin(welcomePlugin({ message: 'Hello!' }))    // 1st
   .usePlugin(analyticsPlugin({ trackMessages: true })) // 2nd
   .usePlugin(multiTenantPlugin({ getTenant }))         // 3rd
   .build();
 
-// Middleware order: welcome → analytics → multi-tenant → your custom middlewares → commands
+// Middleware order: welcome → analytics → multi-tenant
 ```
 
 <Callout type="info">
-  Plugin middlewares are appended **before** `.build()` returns, but **after** any middlewares already added via `.addMiddleware()`. If order matters, add your middlewares after loading plugins.
+  Middlewares run in the order they are added, whether they come from `usePlugin()` or `addMiddleware()`.
 </Callout>
 
 ---

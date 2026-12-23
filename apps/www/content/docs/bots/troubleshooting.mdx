@@ -52,20 +52,18 @@ IgniterBot.create().addAdapter('telegram', telegram({
 
 ## Runtime Errors
 
-### PROVIDER_NOT_FOUND
+### 404 on the Webhook, or PROVIDER_NOT_FOUND
 
-**Symptom:** `BotError: Provider 'xxx' not found`
+**Symptom:** The webhook answers `404`, or `bot.send()` throws `PROVIDER_NOT_FOUND`.
 
-**Cause:** An incoming request targets an adapter that wasn't registered, or the route's dynamic segment doesn't match.
+**Cause:** The name in the URL or in `provider` is not the key of a registered adapter.
 
 **Fix:**
 1. Check that the adapter key in your route matches the key used in `addAdapter()`:
    ```typescript
-   // bot setup
-   .addAdapter('telegram', tg)
+   builder.addAdapter('telegram', telegram()); // the key
 
-   // route — must match
-   app.all('/api/bot/telegram', ...) // 'telegram' must match
+   bot.handle('telegram'); // the same key
    ```
 2. If using `nextRouteHandlerAdapter`, ensure the `[adapter]` segment matches:
    ```
@@ -98,18 +96,16 @@ IgniterBot.create().addAdapter('telegram', telegram({
 **Cause:** Attempting to send a content type that the adapter's capabilities don't include.
 
 **Fix:**
-1. Check the [adapter capability table](/docs/bots/adapters#adapter-capability-comparison)
+1. Check the [adapter capability table](/docs/bots/installation#adapter-capability-comparison)
 2. Use conditional logic:
    ```typescript
    async handle(ctx) {
-     if (ctx.provider === 'whatsapp') {
-       await ctx.reply('Polls are not available on WhatsApp. Reply with your choice: A, B, or C.');
+     const adapter = ctx.bot.getAdapter(ctx.provider);
+
+     if (adapter?.capabilities.content.poll) {
+       await ctx.reply({ type: 'poll', question: 'Which one?', options: ['A', 'B', 'C'] });
      } else {
-       await ctx.bot.send({
-         provider: ctx.provider,
-         channel: ctx.channel.id,
-         content: { type: 'poll', question: '...', options: ['A', 'B', 'C'] },
-       });
+       await ctx.reply('Which one? Answer A, B, or C.');
      }
    }
    ```
@@ -139,12 +135,22 @@ builder.addCommand('ban', {
 
 ## Webhook Issues
 
+### The Webhook Request Never Finishes
+
+**Cause:** `bot.handle()` receives only the adapter, and returns the function that receives the request:
+
+```typescript
+return bot.handle('telegram')(request); // ✅
+```
+
+---
+
 ### Telegram: Webhook Not Receiving Updates
 
 **Symptoms:** Bot is running but doesn't respond to messages.
 
 **Checklist:**
-1. **Verify webhook URL is publicly accessible:**
+1. **Set `webhook.url` and call `bot.start()`** — without both, Telegram does not know where to send messages. Then check that the URL is public:
    ```bash
    curl https://your-domain.com/api/bot/telegram/assistant_bot
    ```
@@ -169,8 +175,8 @@ builder.addCommand('ban', {
 
 **Checklist:**
 1. **Verify `publicKey` is correct** — copy it from the Discord Developer Portal (General Information).
-2. **Enable `X-Signature-Ed25519` header forwarding** in your proxy/reverse proxy configuration.
-3. **Check that the raw request body is being forwarded** — some middleware (body parsers) may modify the body before the adapter reads it.
+2. **Forward the `X-Signature-Ed25519` and `X-Signature-Timestamp` headers** if you use a proxy.
+3. **Check that the raw request body is being forwarded** — body parsers change it and break the signature. See [Express](/docs/bots/framework-integration#express). WhatsApp has the same rule when `appSecret` is set.
 
 ---
 
@@ -184,8 +190,7 @@ builder.addCommand('ban', {
    whatsapp({ phone: '1234567890' }) // Just the number, no + or spaces
    ```
 2. **Check the message template status** — some message types require pre-approved templates.
-3. **Verify the recipient has opted in** — WhatsApp requires users to message first.
-4. **Check rate limits** — WhatsApp Cloud API has strict rate limits (80 messages/second for business accounts).
+3. **Check the 24-hour window** — after 24 hours without a message from the person, only approved templates are delivered.
 
 ---
 
@@ -201,7 +206,7 @@ builder.addCommand('ban', {
    // ✅ Works
    await ctx.session.update({ step: 'checkout' });
 
-   // ❌ May not persist
+   // ❌ Not saved until ctx.session.save()
    ctx.session.data.step = 'checkout';
    ```
 2. **Check that the session store is configured:**
@@ -262,32 +267,38 @@ builder.addCommand('ban', {
 **Fix:** Middleware enrichment flows through the builder's generic types:
 
 ```typescript
-// The builder tracks middleware return types
+import { IgniterBot, telegram } from '@igniter-js/bot';
+
+// Add the middleware before the handlers that use its fields
 const bot = IgniterBot.create()
-  .addMiddleware(async (ctx, next) => {
-    await next();
-    return { user: { id: '123' } }; // returned
-  })
+  .withHandle('@mybot')
+  .addAdapter('telegram', telegram())
+  .addMiddleware(async () => ({ user: { id: '123' } }))
   .addCommand('profile', {
     name: 'profile',
     description: 'Show your profile',
     async handle(ctx) {
-      ctx.user.id; // ✅ TypeScript knows about this
+      await ctx.reply(ctx.user.id); // ✅ typed
     },
   })
   .build();
 ```
 
-If you're accessing enriched context in a separate file, cast as needed:
+For a command in a separate file, say which fields it needs:
 
 ```typescript
-type EnrichedContext = BotContext & { user: { id: string } };
+import { Bot, type BotContext } from '@igniter-js/bot';
 
-async handle(ctx) {
-  const enriched = ctx as EnrichedContext;
-  console.log(enriched.user.id);
-}
+export const profileCommand = Bot.command({
+  name: 'profile',
+  description: 'Show your profile',
+  handle: (ctx: BotContext & { user: { id: string } }) => ctx.reply(ctx.user.id),
+});
 ```
+
+### "'ctx.user' is possibly 'undefined'"
+
+In another middleware, in `bot.use()` and in `onError`, the fields added by middlewares may not exist yet, so they are optional there. Use `ctx.user?.id`. In commands and `onMessage` they are always present. See [Custom Middleware](/docs/bots/middlewares#custom-middleware).
 
 ---
 
@@ -303,19 +314,13 @@ builder.addMiddleware(loggingPresets.debug());
 
 This logs every message, command, error, and metric with full detail.
 
-### Check Adapter Status
-
-```typescript
-console.log('Registered adapters:', Object.keys(bot.getAdapters()));
-console.log('Telegram adapter:', bot.getAdapter('telegram'));
-```
-
 ### Test Webhook Manually
 
 ```bash
-# Simulate a Telegram message (use actual token and chat ID)
+# Simulate a Telegram message. Use a real chat ID, and send your webhook secret if you set one.
 curl -X POST "https://your-domain.com/api/bot/telegram/assistant_bot" \
   -H "Content-Type: application/json" \
+  -H "X-Telegram-Bot-Api-Secret-Token: $TELEGRAM_WEBHOOK_SECRET" \
   -d '{"update_id": 1, "message": {"message_id": 1, "from": {"id": 123, "is_bot": false, "first_name": "Test"}, "chat": {"id": 123, "type": "private"}, "date": 1234567890, "text": "/start"}}'
 ```
 

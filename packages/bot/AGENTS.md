@@ -216,6 +216,7 @@ src/
     session.ts           # Session management types
     plugins.ts           # Plugin system types
     builder.ts           # Builder-specific types
+    inference.ts         # Types carried through the builder chain
     utils.interface.ts   # Utility type helpers (Input, Prettify, Path, FieldType, etc)
     index.ts             # Type barrel
 
@@ -239,6 +240,7 @@ src/
       discord.helpers.ts    # Parsing utilities
       discord.schemas.ts    # Zod schemas for Discord config
       index.ts              # Exports adapter factory
+    zaileys/                # WhatsApp by persistent connection (see 7.6)
     nextjs/
       index.ts              # Next.js route handler adapter
     tanstack-start/
@@ -504,7 +506,7 @@ interface IBotAdapter<TConfig extends ZodObject<any>> {
 
   init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
   handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<
-    Omit<BotContext, 'bot' | 'session' | 'reply' | 'replyWithButtons' | 'replyWithImage' | 'replyWithDocument' | 'sendTyping'> | null
+    BotInboundContext | BotInboundContext[] | Response | null
   >
 
   // ===== OPTIONAL METHODS =====
@@ -687,7 +689,7 @@ export const myAdapter = Bot.adapter({
 | Pin messages | ✅ | ❌ | ❌ | ❌ |
 | Streaming drafts | ✅ | ❌ | ❌ | ❌ |
 | Webhooks | ✅ | ✅ | ✅ | ❌ (WebSocket) |
-| Long polling | ✅ | ❌ | ❌ | ❌ |
+| Long polling | ❌ (flag declared, no poller) | ❌ | ❌ | ❌ |
 | Slash commands | ✅ | ❌ | ✅ | ❌ |
 | Groups | ✅ | ✅ | ✅ | ✅ |
 | Channels | ✅ | ❌ | ❌ | ✅ (WhatsApp newsletters) |
@@ -747,12 +749,12 @@ are no webhooks to process.
 **`BotContext`** — The primary context object passed through the middleware pipeline and to command handlers:
 ```typescript
 interface BotContext {
-  event: BotEvent                              // 'start' | 'message' | 'error'
+  event: BotEvent                              // 'start' | 'message' | 'command' | 'error'
   provider: string                              // e.g., 'telegram', 'whatsapp'
   bot: {
     id: string                                  // Bot unique identifier
     name: string                                // Bot display name
-    send: (params) => Promise<void>             // Send messages
+    send: (params) => Promise<string | undefined> // Resolves to the message ID
     getAdapter?: (provider: string) => IBotAdapter<any> | undefined
     getAdapters?: () => Record<string, IBotAdapter<any>>
   }
@@ -760,18 +762,21 @@ interface BotContext {
     id: string
     name: string
     isGroup: boolean
+    threadId?: string                            // Telegram forum topic
   }
   message: {
     id?: string
-    content?: BotContent                        // Parsed content
+    content?: BotInboundContent                 // Parsed content, narrowed by `type`
     attachments?: BotAttachmentContent[]
     author: { id: string; name: string; username: string }
     isMentioned: boolean
+    replyTo?: { id: string; authorId?: string; text?: string }
   }
   session: BotSessionHelper                     // Session accessor
 
   // Helper methods (injected by createContextHelpers)
-  reply(content, options?): Promise<void>
+  // Replies resolve to the sent message ID
+  reply(content, options?): Promise<string | undefined>
   replyStream(chunks, options?): Promise<string>       // AsyncIterable<string>, live preview on Telegram
   replyRich(markdown, options?): Promise<void>         // Rich Messages (headings, tables, 32K chars)
   replyWithButtons(text, buttons, options?): Promise<void>
@@ -780,8 +785,9 @@ interface BotContext {
   replyWithDocument(file, caption?, options?): Promise<void>
   editMessage?(messageId, content): Promise<void>
   deleteMessage?(messageId): Promise<void>
-  react?(emoji, messageId?): Promise<void>             // Now functional on Telegram
+  react?(emoji, messageId?): Promise<void>
   sendTyping?(): Promise<void>
+  onFinish?(callback): void                            // After listeners and command, also on failure
 }
 ```
 
@@ -791,10 +797,10 @@ interface BotCommand<TContext = BotContext, TArgs = any> {
   name: string                    // Command name (no slash)
   aliases?: string[]              // Alternative names
   description: string             // Short description
-  help: string                    // Help text
+  help?: string                   // Sent when the arguments are invalid
   args?: ZodType<TArgs>           // Zod schema for validation
-  handle: (ctx: TContext, params: TArgs) => Promise<void>
-  subcommands?: Record<string, Omit<BotCommand<TContext>, 'name' | 'aliases'>>
+  handle: (ctx, params) => unknown // params: output of `args`, or string[]
+  subcommands?: { [name]: BotSubcommand } // each one infers params from its own `args`
 }
 ```
 
@@ -803,8 +809,10 @@ interface BotCommand<TContext = BotContext, TArgs = any> {
 type Middleware<TContextIn = BotContext, TContextOut = TContextIn> = (
   ctx: TContextIn,
   next: () => Promise<void>
-) => Promise<void | Partial<TContextOut>>
+) => Promise<void | string | undefined | Partial<TContextOut>>
 ```
+
+The builder reads the added fields from what the middleware returns (`BotMiddlewareInput`).
 
 ### 8.1.1 Content Types & Send Options
 
@@ -831,6 +839,7 @@ type BotOutboundContent = BotTextContent | BotRichContent | BotImageContent |
 ```typescript
 interface BotSendOptions {
   replyToMessageId?: string
+  threadId?: string             // Filled automatically when replying
   disableWebPagePreview?: boolean
   disableNotification?: boolean
   parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2' | 'Rich'
@@ -844,26 +853,26 @@ interface BotSendOptions {
 ### 8.2 Session Types
 
 ```typescript
-interface BotSession {
+interface BotSession<TData = Record<string, any>> {
   userId: string
   channelId: string
-  data: Record<string, any>
+  data: Partial<TData>          // Typed by the store: memoryStore<TData>()
   createdAt: Date
   updatedAt: Date
   expiresAt?: Date
 }
 
-interface BotSessionStore {
-  get(userId: string, channelId: string): Promise<BotSession | null>
-  set(userId: string, channelId: string, session: BotSession): Promise<void>
+interface BotSessionStore<TData = any> {
+  get(userId: string, channelId: string): Promise<BotSession<TData> | null>
+  set(userId: string, channelId: string, session: BotSession<TData>): Promise<void>
   delete(userId: string, channelId: string): Promise<void>
   clear(userId: string): Promise<void>
 }
 
-interface BotSessionHelper extends BotSession {
+interface BotSessionHelper<TData> extends BotSession<TData> {
   save(): Promise<void>
   delete(): Promise<void>
-  update(data: Partial<Record<string, any>>): Promise<void>
+  update(data: Partial<TData>): Promise<void>
 }
 ```
 
@@ -878,10 +887,10 @@ interface BotPlugin {
   middlewares?: Middleware<any, any>[]
   adapters?: Record<string, IBotAdapter<any>>
   hooks?: {
-    onStart?: () => Promise<void> | void
-    onMessage?: (ctx: BotContext) => Promise<void> | void
-    onError?: (ctx: BotContext & { error: BotError }) => Promise<void> | void
-    onStop?: () => Promise<void> | void
+    onStart?: () => unknown
+    onMessage?: (ctx: BotContext) => unknown
+    onError?: (ctx: BotContext & { error: BotError }) => unknown
+    onStop?: () => unknown
   }
   config?: Record<string, any>
 }
@@ -894,7 +903,7 @@ interface BotOptions {
   timeout?: number
   retries?: number
   autoRegisterCommands?: boolean
-  errorHandler?: (error: BotError, context?: BotContext) => void | Promise<void>
+  errorHandler?: (error: BotError, context?: BotContext) => unknown
 }
 
 interface BotBuilderConfig {
@@ -1011,7 +1020,7 @@ adapter.handle(request, config, logger, botHandle)
 bot.process(context)  [internal]
   ↓
   0. Session loaded, context helpers added
-  1. Pre-process hooks (ctx → enriched ctx)
+  1. Pre-process hooks
   2. Middleware pipeline (stops everything if one returns nothing without calling next())
   3. Event listeners (message)
   4. Command: `command` listeners, args validation, handler
@@ -1133,11 +1142,9 @@ export const POST = handlers.POST
 // app/routes/api/bots/$botId/$adapter.ts
 import { tanstackStartRouteHandlerAdapter } from '@igniter-js/bot/adapters/tanstack-start'
 
-const handlers = tanstackStartRouteHandlerAdapter({
-  'my-bot': bot,
+export const Route = createFileRoute('/api/bots/$botId/$adapter')({
+  server: { handlers: tanstackStartRouteHandlerAdapter({ 'my-bot': bot }) },
 })
-
-export const handler = handlers
 ```
 
 **Route Pattern:** `/api/bots/$botId/$adapter`
@@ -1254,28 +1261,28 @@ All builds target `ES2022` with both ESM (`.mjs`) and CJS (`.cjs`) outputs via t
 ```
 dist/
   index.mjs          # ESM main entry
-  index.js           # CJS main entry
-  index.d.ts         # Type declarations
+  index.cjs          # CJS main entry
+  index.d.ts, index.d.cts
   adapters/
     index.mjs
-    index.js
+    index.cjs
     index.d.ts
     telegram/
       index.mjs
-      index.js
+      index.cjs
       index.d.ts
     whatsapp/...
     discord/...
     nextjs/...
     tanstack-start/...
   middlewares/
-    index.mjs, index.js, index.d.ts
+    index.mjs, index.cjs, index.d.ts
   plugins/
-    index.mjs, index.js, index.d.ts
+    index.mjs, index.cjs, index.d.ts
   stores/
-    index.mjs, index.js, index.d.ts
+    index.mjs, index.cjs, index.d.ts
   types/
-    index.mjs, index.js, index.d.ts
+    index.mjs, index.cjs, index.d.ts
 ```
 
 ---
@@ -1288,11 +1295,11 @@ dist/
 2. Implement files: `*.adapter.ts`, `*.client.ts`, `*.helpers.ts`, `*.schemas.ts`, `index.ts`
 3. Add export to `src/adapters/index.ts`
 4. Add export to `src/index.ts`
-5. Add tsup entry in `package.json`
-6. Add exports map in `package.json`
+5. Add tsup entry in `tsup.config.ts`
+6. Check that the `./adapters/*` export resolves it
 7. Declare capabilities including new fields: `rich`, `streaming`
 8. Update this AGENTS.md (Sections 3, 4, 7.5, 8.1.1)
-9. Update README.md with adapter details
+9. Update README.md and `apps/www/content/docs/bots` with adapter details, and add type tests
 
 ### 17.2 When Adding a New Middleware
 
@@ -1314,11 +1321,17 @@ dist/
 
 ```bash
 cd packages/bot
-pnpm typecheck        # Verify no type errors, including tests/types.test.ts
-pnpm lint             # ESLint checks
-pnpm test             # Run test suite
-pnpm build            # Verify build succeeds
+npm run typecheck     # Source and tests/types.test.ts
+npm run lint          # ESLint (.eslintrc.json)
+npm run test          # Test suite
+npm run build         # ESM, CJS and types
 ```
+
+Docs examples must use only the public API. Usual mistakes: `bot.handle(key)(request)` takes the request in a second call, `await next()` does not wait for commands (use `ctx.onFinish()`), webhook signatures need the raw body, and environment variables must match the adapter schemas.
+
+### 17.5 Publishing
+
+`publishConfig.tag` is `alpha`, so publish stable versions with `npm publish --tag latest`.
 
 ---
 

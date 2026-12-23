@@ -1,17 +1,17 @@
 ---
 title: Platform Adapters
-description: Configure and use Telegram, WhatsApp, and Discord adapters. Capability comparison, configuration reference, and platform-specific features.
+description: Configure the Telegram, WhatsApp Cloud API, Zaileys, and Discord adapters, use the platform clients, and create your own adapter.
 ---
 
 ## Platform Adapters
 
-Adapters translate between platform-specific APIs and the normalized `BotContext`. This page covers the three first-party adapters in detail.
+Adapters translate between platform-specific APIs and the normalized `BotContext`. Compare them in the [capability table](/docs/bots/installation#adapter-capability-comparison).
 
 ---
 
 ## Telegram Adapter
 
-The Telegram adapter supports configured webhooks, bot-command registration, inline keyboards, and the message types listed in its capability table. The package does not start a long-polling loop.
+Receives messages by webhook. It supports media, inline buttons, polls, quizzes, reactions, forum topics, and live streaming.
 
 ### Configuration
 
@@ -22,9 +22,9 @@ const tg = telegram({
   token: '123456:ABC-DEF...',
   handle: '@your_bot', // Optional: overrides global handle
   webhook: {
-    url: 'https://your-domain.com/api/bot/telegram',
+    url: 'https://your-domain.com/api/bot/telegram/your_bot',
     secret: 'my-webhook-secret', // Optional: validates webhook authenticity
-    dropPendingUpdates: true,     // Clear pending updates on restart (default: true)
+    dropPendingUpdates: true,     // Discard messages received while offline (default: true)
   },
 });
 ```
@@ -44,22 +44,21 @@ When `webhook.url` is configured, the Telegram adapter does the following during
 2. Registers bot commands via `setMyCommands`
 3. Sets the new webhook with the configured URL and secret
 
-If `webhook.url` is missing, initialization returns before deleting an existing webhook or registering commands. Configure a webhook to receive updates; the package does not start long polling.
+Without `webhook.url`, none of this happens: the bot can send messages, but does not receive any. There is no long polling.
 
 ### Inline Keyboards
 
-Telegram supports both inline keyboards (within messages) and reply keyboards (below input):
+A list of lists controls the rows, and `style` colors the button:
 
 ```typescript
-// Inline keyboard (buttons inside the message)
 async handle(ctx) {
   await ctx.replyWithButtons('Choose an option:', [
     [
-      { id: 'buy', label: '🛒 Buy Now', action: 'url', data: { url: 'https://shop.com' } },
-      { id: 'info', label: 'ℹ️ More Info', action: 'callback', data: 'more_info' },
+      { id: 'buy', label: '🛒 Buy Now', action: 'url', data: 'https://shop.com' },
+      { id: 'info', label: 'ℹ️ More Info', action: 'callback', data: 'more_info', style: 'primary' },
     ],
     [
-      { id: 'share', label: '📤 Share', action: 'share', data: '' },
+      { id: 'coupon', label: 'Copy coupon', action: 'copy', data: 'SAVE10' },
     ],
   ]);
 }
@@ -77,31 +76,16 @@ await ctx.reply('Hello!');
 await ctx.replyWithImage('https://example.com/photo.jpg', 'Check this out!');
 
 // Document
-await ctx.replyWithDocument(file, 'report.pdf');
+await ctx.replyWithDocument(file, 'Monthly report');
 
 // Location
-await ctx.bot.send({
-  provider: 'telegram',
-  channel: ctx.channel.id,
-  content: {
-    type: 'location',
-    latitude: 40.7128,
-    longitude: -74.0060,
-    name: 'New York City',
-  },
-});
+await ctx.reply({ type: 'location', latitude: 40.7128, longitude: -74.006, name: 'New York City' });
 
 // Poll
-await ctx.bot.send({
-  provider: 'telegram',
-  channel: ctx.channel.id,
-  content: {
-    type: 'poll',
-    question: 'What is your favorite language?',
-    options: ['TypeScript', 'Rust', 'Go', 'Python'],
-    isAnonymous: true,
-  },
-});
+await ctx.reply({ type: 'poll', question: 'Favorite language?', options: ['TypeScript', 'Rust', 'Go'] });
+
+// Quiz
+await ctx.reply({ type: 'poll', question: '2 + 2?', options: ['3', '4'], correctOptionId: 1 });
 
 // Interactive with inline keyboard
 await ctx.replyWithButtons('Confirm?', [
@@ -114,18 +98,18 @@ await ctx.replyWithButtons('Confirm?', [
 
 ```typescript
 // Edit message
-await ctx.editMessage!('12345', { type: 'text', content: 'Updated!' });
+const id = await ctx.reply('Working on it...');
+if (id) await ctx.editMessage?.(id, { type: 'text', content: 'Updated!' });
 
 // Delete message
-await ctx.deleteMessage!('12345');
+if (id) await ctx.deleteMessage?.(id);
+
+// React to the current message
+await ctx.react?.('👍');
 
 // Typing indicator
-await ctx.sendTyping!();
+await ctx.sendTyping?.();
 ```
-
-<Callout type="info">
-  Telegram reactions are available on supported Bot API versions. The adapter exposes `ctx.react()` when the platform adapter declares reaction support.
-</Callout>
 
 ---
 
@@ -141,21 +125,28 @@ import { whatsapp } from '@igniter-js/bot';
 const wa = whatsapp({
   token: 'EAAx...',            // Cloud API access token
   phone: '1234567890',         // Phone number ID
+  verifyToken: 'my-token',     // Same value typed in the Meta dashboard
+  appSecret: 'abc123...',      // Rejects forged webhooks
 });
 ```
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `token` | `string` | ✅ | WhatsApp Cloud API access token |
-| `phone` | `string` | ✅ | WhatsApp Business phone number ID |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `token` | `string` | ✅ | `WHATSAPP_BOT_TOKEN` env | Access token |
+| `phone` | `string` | ✅ | `WHATSAPP_PHONE_NUMBER_ID` env | Phone number ID, not the phone number |
+| `verifyToken` | `string` | To verify the webhook | `WHATSAPP_VERIFY_TOKEN` env | Text you choose and also type in the Meta dashboard |
+| `appSecret` | `string` | In production | `WHATSAPP_APP_SECRET` env | Checks that webhooks come from Meta |
+| `handle` | `string` | ❌ | `WHATSAPP_BOT_HANDLE` env, or the bot handle | Word that mentions the bot in groups |
 
 <Callout type="warn">
-  WhatsApp webhook setup is managed through the **Meta Developer Dashboard**, not the adapter's `init()` method. The `init()` call is a no-op that logs a confirmation message.
+  Set the webhook URL in the **Meta dashboard**. The route must accept `GET` (verification) and `POST` (messages).
 </Callout>
 
-### Interactive Buttons (max 3)
+People with a WhatsApp username can hide their phone. In that case `ctx.message.author.id` is an ID created by Meta, such as `US.1349...`, so do not assume it is a phone number.
 
-WhatsApp limits interactive messages to 3 buttons:
+### Buttons
+
+Up to 3 buttons are shown as buttons, and 4 to 10 become a list:
 
 ```typescript
 async handle(ctx) {
@@ -167,17 +158,15 @@ async handle(ctx) {
 }
 ```
 
-The adapter automatically converts buttons to the WhatsApp interactive message format.
-
 ### Media Handling
 
-WhatsApp requires media URLs. The adapter handles File objects by converting them to data URLs:
+Send a public URL, or a `File`, which is uploaded for you:
 
 ```typescript
-// URL (preferred for production)
+// URL
 await ctx.replyWithImage('https://cdn.example.com/product.jpg', 'New arrival!');
 
-// File object (converted to data URL — works for small files)
+// File
 const file = new File([buffer], 'receipt.pdf', { type: 'application/pdf' });
 await ctx.replyWithDocument(file, 'Your receipt');
 ```
@@ -185,16 +174,60 @@ await ctx.replyWithDocument(file, 'Your receipt');
 ### Platform Limitations
 
 WhatsApp does **not** support:
-- Editing or deleting messages via the Cloud API
+- Editing or deleting messages
 - Polls
-- Traditional slash commands (commands are parsed from message text by the framework)
-- Message pinning
+- A native command list (typing `/start` still works)
+
+---
+
+## WhatsApp with Zaileys
+
+Connects a regular WhatsApp number, without a Meta Business account, using [zaileys](https://github.com/zeative/zaileys) 4.18 or newer.
+
+<Callout type="warn">
+  This is an unofficial connection, not supported by Meta, which may block the number. It needs a long-running server.
+</Callout>
+
+```bash
+npm install zaileys
+```
+
+```typescript
+import { IgniterBot, zaileys } from '@igniter-js/bot';
+
+const bot = IgniterBot.create()
+  .withHandle('mybot')
+  .addAdapter('whatsapp', zaileys({ sessionId: 'my-bot' }))
+  .onMessage(async (ctx) => {
+    await ctx.sendTyping?.();
+    await ctx.reply('Hello!');
+  })
+  .build();
+
+await bot.start(); // prints a QR code: WhatsApp → Linked Devices → Link a Device
+```
+
+There is no route to create. The login is kept in `./.zaileys/auth/<sessionId>/`, so keep that folder between deploys.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `sessionId` | `string` | `'igniter-bot'` | Name of the saved login. Use one per number. |
+| `authType` | `'qr' \| 'pairing'` | `'qr'` | Login by QR code or by a code typed on the phone |
+| `phoneNumber` | `string` | `ZAILEYS_PHONE_NUMBER` env | Digits only, with country code. Required for `pairing`. |
+| `ignoreMe` | `boolean` | `true` | Ignores messages sent by the number itself |
+| `qrTerminal` | `boolean` | `true` | Prints the QR code in the terminal |
+| `statusLog` | `boolean` | `true` | Prints the connection status |
+| `handle` | `string` | `ZAILEYS_BOT_HANDLE` env, or the bot handle | Word that mentions the bot in groups |
+
+`ctx.sendTyping()` stays visible until the bot answers in that chat, for up to 2 minutes, so one call before slow work is enough.
+
+Call `await bot.stop()` before the process ends to close the connection and keep the login.
 
 ---
 
 ## Discord Adapter
 
-The Discord adapter uses the **Interactions API** for slash commands, buttons, and select menus. It includes signature verification for webhook security.
+Uses the **Interactions API**: slash commands and buttons. It does not read regular channel messages.
 
 ### Configuration
 
@@ -210,17 +243,17 @@ const dc = discord({
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `token` | `string` | ✅ | Discord bot token |
-| `applicationId` | `string` | ❌ | Application ID (required for slash command registration) |
-| `publicKey` | `string` | ❌ | Public key for Ed25519 signature verification |
+| `token` | `string` | ✅ | Bot token. Default: `DISCORD_TOKEN` env. |
+| `applicationId` | `string` | ✅ | Application ID. Default: `DISCORD_APPLICATION_ID` env. |
+| `publicKey` | `string` | ✅ | Public key. Default: `DISCORD_PUBLIC_KEY` env. |
 
 ### Signature Verification
 
-The Discord adapter validates interaction signatures using Ed25519. If `publicKey` is configured, every incoming interaction is verified before processing. Requests with invalid signatures receive a `401 Unauthorized` response.
+Requests without a valid signature receive a `401`. Discord tests this before accepting your endpoint URL, so the `publicKey` is required in practice. The route must receive the [raw body](/docs/bots/framework-integration#express).
 
 ### Slash Commands
 
-Commands are automatically registered as Discord slash commands during `init()`:
+`bot.start()` replaces the application's global slash commands with the bot's commands. Each field of `args` becomes an option:
 
 ```typescript
 // This command becomes a Discord slash command
@@ -235,9 +268,9 @@ builder.addCommand('ping', {
 });
 ```
 
-### Message Components (Buttons & Select Menus)
+### Buttons
 
-Discord supports up to **5 buttons per row** and **5 rows per message**:
+Up to **5 buttons per row** and **5 rows per message**:
 
 ```typescript
 async handle(ctx) {
@@ -247,92 +280,86 @@ async handle(ctx) {
       { id: 'secondary', label: 'Secondary', action: 'callback', data: 'action_secondary' },
     ],
     [
-      { id: 'docs', label: '📚 Documentation', action: 'url', data: { url: 'https://docs.example.com' } },
+      { id: 'docs', label: '📚 Documentation', action: 'url', data: 'https://docs.example.com' },
     ],
   ]);
 }
 ```
 
-### Thread Support
-
-The current Discord adapter normalizes interaction messages and channels, but it does not expose a dedicated thread-routing API. Use the normalized channel data only where your application and the platform interaction provide it.
-
-### Embeds
-
-For image URLs, the adapter automatically creates Discord embeds:
-
-```typescript
-await ctx.replyWithImage('https://example.com/photo.jpg', 'A beautiful photo');
-// Creates an embed with the image, not a plain URL
-```
-
 ---
 
-## Adapter Client
+## Platform Client
 
-Every adapter exposes a pre-configured HTTP client for making direct API calls:
+`bot.adapter.<key>` gives direct access to the platform, for anything beyond the common features:
 
 ```typescript
-const bot = IgniterBot.create()
-  .addAdapter('telegram', tg)
-  .build();
+// Telegram, Discord and WhatsApp Cloud API: HTTP client already authenticated
+const me = await bot.adapter.telegram.get<{ result: { username: string } }>('/getMe');
+await bot.adapter.telegram.post('/pinChatMessage', { chat_id: 123, message_id: 45 });
 
-// Access the adapter's underlying client through the built bot
-const client = bot.adapter.telegram;
-
-if (client) {
-  // Direct Telegram API calls
-  const me = await client.get('/getMe');
-  const chat = await client.post('/getChat', { chat_id: '123456' });
-
-}
+// Zaileys: the complete zaileys Client
+await bot.adapter.zaileys.group.create('My Group', ['5511999999999@s.whatsapp.net']);
 ```
 
-The `AdapterClient` methods are generic and default response data to `any`; provide a response type argument when you want typed data. It is the underlying client, so keep platform endpoint paths and provider-specific shapes in your own types.
+Pass the response type, as in `get<T>()`: without it, the response is `any`.
 
 ---
 
 ## Custom Adapters
 
-You can build adapters for any chat platform. See the `Bot.adapter()` static method:
+Use `Bot.adapter()` to support another platform. `config` is typed by `parameters`:
 
 ```typescript
-const myAdapter = Bot.adapter({
+import { z } from 'zod';
+import { Bot } from '@igniter-js/bot';
+
+export const myPlatform = Bot.adapter({
   name: 'my-platform',
   parameters: z.object({
     apiKey: z.string(),
-    endpoint: z.string().url(),
+    endpoint: z.string().default('https://api.example.com'),
   }),
   capabilities: {
-    content: { text: true, image: false, /* ... */ },
-    actions: { edit: false, delete: false, /* ... */ },
-    features: { webhooks: true, /* ... */ },
-    limits: { maxMessageLength: 1000, maxFileSize: 10 * 1024 * 1024, maxButtonsPerMessage: 3 },
+    content: {
+      text: true, image: false, video: false, audio: false, document: false,
+      sticker: false, location: false, contact: false, poll: false, interactive: false,
+    },
+    actions: { edit: false, delete: false, react: false, pin: false, thread: false },
+    features: {
+      webhooks: true, longPolling: false, commands: false, mentions: true,
+      groups: false, channels: false, users: false, files: false,
+    },
+    limits: { maxMessageLength: 1000, maxFileSize: 10 * 1024 * 1024, maxButtonsPerMessage: 0 },
   },
-  init: async ({ config, commands, logger }) => {
-    // Setup webhook, register commands, etc.
+  // Runs on bot.start()
+  init: async ({ logger }) => {
+    logger?.info?.('My platform is ready');
   },
-  handle: async ({ request, config, logger }) => {
-    // Parse request → return BotContext or null
+  // Turns a webhook into a message. Return null to ignore it, or a Response to answer directly.
+  handle: async ({ request }) => {
     const body = await request.json();
     return {
+      deliveryId: body.id, // repeated deliveries are ignored
       event: 'message',
       provider: 'my-platform',
       channel: { id: body.chat_id, name: 'Chat', isGroup: false },
       message: {
+        id: body.id,
         author: { id: body.user_id, name: body.user_name, username: body.user_handle },
         content: { type: 'text', content: body.text, raw: body.text },
-        isMentioned: body.text.includes('@mybot'),
+        isMentioned: true,
       },
     };
   },
+  // Return the ID of the sent message
   sendText: async ({ channel, text, config }) => {
-    // Send text message to platform API
-    await fetch(config.endpoint + '/messages', {
+    const response = await fetch(`${config.endpoint}/messages`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${config.apiKey}` },
+      headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: channel, text }),
     });
+    const sent = await response.json();
+    return sent.id;
   },
 });
 ```

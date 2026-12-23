@@ -1,17 +1,17 @@
 ---
 title: Commands
-description: Define commands with aliases, handle raw command parameters safely, group related commands, and register platform commands.
+description: Create commands with aliases, arguments validated and typed by Zod, subcommands, and groups.
 ---
 
 ## Commands
 
-Commands are the primary way users interact with your bot. The framework resolves names and aliases, routes raw command parameters to handlers, supports flat command groups, and passes registered commands to adapters that support platform registration.
+Commands are the primary way users interact with your bot. Declare them once, and they work on every platform.
 
 ---
 
 ## Basic Command
 
-Every command requires: `name`, `aliases`, `description`, `help`, and a `handle` function:
+A command needs a `name`, a `description`, and a `handle` function:
 
 ```typescript
 builder.addCommand('start', {
@@ -32,18 +32,18 @@ builder.addCommand('start', {
 | `description` | `string` | ✅ | Short description (used for platform registration). |
 | `help` | `string` | ❌ | Help sent to the user when the arguments are invalid. |
 | `args` | `ZodType<TArgs>` | ❌ | Zod object that validates the arguments and types `params`. |
-| `handle` | `(ctx, params) => Promise<void>` | ✅ | Receives the validated `args`, or the words of the message as `string[]` without them. |
+| `handle` | `(ctx, params) => unknown` | ✅ | Receives the validated `args`, or the words of the message as `string[]` without them. |
 | `subcommands` | `Record<string, ...>` | ❌ | Nested commands, chosen by the first word after the command. |
 
 <Callout type="info">
-  `Bot.command()` validates the command definition and name when you create it. Builder methods such as `addCommand()` store the object under a key; they do not run that validation helper for you.
+  In the examples, `builder` stands for your `IgniterBot.create()` chain. Keep the calls chained: `addCommand()` returns a new builder, and the command is lost if you ignore it.
 </Callout>
 
 ---
 
 ## Aliases
 
-Aliases let users trigger the same command with different names. All aliases are converted to lowercase and indexed for O(1) lookup:
+Aliases let users trigger the same command with different names. Upper and lower case make no difference:
 
 ```typescript
 builder.addCommand('help', {
@@ -123,8 +123,9 @@ builder.addCommandGroup('admin', {
     name: 'ban',
     aliases: ['block'],
     description: 'Ban a user',
-    help: 'Use /admin_ban <user_id>',
-    async handle(ctx) { /* ... */ },
+    help: 'Use /admin_ban <user> [reason]',
+    args: z.object({ user: z.string(), reason: z.string().optional() }),
+    async handle(ctx, { user, reason }) { /* ... */ },
   },
   kick: {
     name: 'kick',
@@ -145,7 +146,7 @@ builder.addCommandGroup('admin', {
 // Results in commands: /admin_ban, /admin_kick, /admin_stats
 ```
 
-Command groups create **flat, prefixed commands** such as `/admin_ban`. The registered command names and aliases are resolved like other top-level commands.
+Use groups for names joined by `_`, and [subcommands](#nested-subcommands) for `/admin ban`.
 
 ---
 
@@ -155,10 +156,17 @@ Register several commands at once:
 
 ```typescript
 builder.addCommands({
-  start: { name: 'start', aliases: ['hello'], /* ... */ },
-  help: { name: 'help', aliases: ['?'], /* ... */ },
-  about: { name: 'about', aliases: ['info'], /* ... */ },
-  contact: { name: 'contact', aliases: ['support'], /* ... */ },
+  ping: {
+    name: 'ping',
+    description: 'Check if the bot is online',
+    handle: (ctx) => ctx.reply('🏓 Pong!'),
+  },
+  add: {
+    name: 'add',
+    description: 'Add two numbers',
+    args: z.object({ a: z.number(), b: z.number() }),
+    handle: (ctx, { a, b }) => ctx.reply(`${a + b}`), // typed by its own args
+  },
 });
 ```
 
@@ -192,7 +200,7 @@ This is useful for plugin systems, hot-reload during development, or commands th
 
 Commands are automatically registered with platforms that support it:
 
-- **Telegram** — Commands are set via `setMyCommands` during `init()` when `webhook.url` is configured. Without that URL, adapter initialization returns before command registration.
+- **Telegram** — Commands are set via `setMyCommands` during `init()` when `webhook.url` is configured. Without that URL, they are not registered.
 - **Discord** — Slash commands are registered globally through the Applications API during `init()`
 - **WhatsApp** — Commands are handled entirely by the framework (no native command system)
 
@@ -220,22 +228,25 @@ export const startCommand = Bot.command({
   },
 });
 
+```
+
+```typescript
 // lib/bot.ts
-import { startCommand } from './commands/start';
+import { startCommand } from '../commands/start';
 
 const bot = IgniterBot.create()
   .addCommand('start', startCommand)
   .build();
 ```
 
-`Bot.command()` validates required fields and command-name constraints at creation time. Handler input is validated by `args` when a message arrives.
+`Bot.command()` checks the definition and infers `params` from `args`.
 
 ---
 
 ## Best Practices
 
 - ✅ **Use descriptive names** — `search` is better than `s`. Aliases handle shortcuts.
-- ✅ **Always provide help text** — The framework uses the command's help text when the arguments are invalid; it does not implement a special `/command --help` flag.
+- ✅ **Always provide help text** — The framework uses the command's help text when the arguments are invalid; write how to use it.
 - ✅ **Validate user input with `args`** — The handler only runs with valid, typed values.
 - ✅ **Organize related commands with groups** — Keeps your bot configuration readable.
 - ✅ **Keep handlers focused** — Extract business logic into separate functions for testability.
