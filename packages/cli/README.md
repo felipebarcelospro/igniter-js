@@ -432,7 +432,7 @@ Create a procedure inside an existing or new feature.
 
 ### `igniter generate docs`
 
-Generate OpenAPI 3.0 specification from router introspection.
+Generate OpenAPI 3.0 specification from router introspection and TypeScript type analysis.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -454,10 +454,13 @@ Generate an `IgniterCaller` + Zod schema builder from an OpenAPI 3.x spec.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `[name]` | `string` | prompted | Caller name (PascalCase) |
+| `--name` | `string` | prompted | Caller name (prefixes types and default output folder) |
 | `--url` | `string` | prompted | Remote OpenAPI spec URL |
 | `--path` | `string` | prompted | Local OpenAPI file path |
-| `--output` | `string` | `src/callers/<host>` | Output directory |
+| `--output` | `string` | `src/callers/<name>` | Output directory (overrides name-based default) |
+| `--only-schemas` | `boolean` | `false` | Write only `schema.ts` (do not overwrite `index.ts`) |
+
+Emits `query:` / `body:` / `headers:` from OpenAPI parameters and requestBody, maps `oneOf`/`anyOf` to Zod unions (discriminated when all variants share a literal `code`), uses topological component order, and friendly type aliases like `{Name}{Resource}{Action}Query`.
 
 ### `igniter dev`
 
@@ -950,9 +953,34 @@ export const router = igniter.router({
 | Action description | `summary` |
 | Action method | HTTP method (GET, POST, PUT, PATCH, DELETE) |
 | Action path | URL path (path params from `:param`) |
-| Action body Zod schema | `requestBody` (JSON Schema) |
+| Action body Zod schema | `requestBody` (JSON Schema via `$ref`) |
 | Action query Zod schema | `parameters` (JSON Schema) |
 | Route path params (`:id`, `:slug`) | Path parameters |
+| Handler return type | `responses` per status code (typed from `$Infer.$Response`) |
+| User-defined types (interfaces) | `components.schemas` as shared `$ref` entities |
+
+**Example output structure:**
+```json
+{
+  "paths": {
+    "/tasks": {
+      "post": {
+        "requestBody": { "$ref": "#/components/schemas/TasksCreateBody" },
+        "responses": {
+          "201": { "schema": { "data": { "$ref": "#/components/schemas/Task" }, "error": null } },
+          "404": { "schema": { "data": null, "error": { "code": "string", "message": "string" } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Task": { "type": "object", "properties": { "id": "string", "title": "string", ... } },
+      "TasksCreateBody": { "type": "object", "properties": { "title": "string", ... } }
+    }
+  }
+}
+```
 
 ### Defaults
 
@@ -1040,7 +1068,7 @@ export class CustomAddOn extends BaseAddOn {
 | Field | Value |
 |-------|-------|
 | **Package** | `@igniter-js/cli` |
-| **Version** | `0.4.98` |
+| **Version** | `0.4.99` |
 | **Bin** | `igniter` → `dist/index.mjs` |
 | **Runtime** | Node.js 18.17+ |
 | **TypeScript** | 5.3+ |
@@ -1057,7 +1085,8 @@ export class CustomAddOn extends BaseAddOn {
 | `esbuild` | In-memory router compilation |
 | `chokidar` | File watching (dev mode) |
 | `ink` + `react` | Terminal UI dashboard |
-| `zod` + `zod-to-json-schema` | Schema validation + conversion |
+| `zod` (v4) | Schema validation + native JSON Schema conversion (`toJSONSchema`) |
+| `typescript` | Compiler API for response type resolution |
 | `@apidevtools/swagger-parser` | OpenAPI spec parsing |
 | `execa` | Shell command execution |
 | `js-yaml` | YAML parsing |

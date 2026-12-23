@@ -9,6 +9,11 @@ export const callerCommand = new Command()
   .option("--path <path>", "Local path to the OpenAPI document")
   .option(
     "--output <path>",
-    "Output directory (defaults to src/callers/<hostname>)",
+    "Output directory (defaults to src/callers/<name>)",
+  )
+  .option(
+    "--only-schemas",
+    "Write only schema.ts without overwriting index.ts",
+    false,
   )
   .action(handleGenerateCallerAction);
