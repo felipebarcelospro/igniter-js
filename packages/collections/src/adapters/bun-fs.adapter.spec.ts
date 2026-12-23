@@ -10,8 +10,28 @@ vi.mock("bun", () => {
         }),
       };
     }),
-    $: vi.fn().mockReturnValue({
-      quiet: vi.fn().mockResolvedValue({}),
+  };
+});
+
+// Mock node:fs sync functions
+vi.mock("node:fs", () => {
+  return {
+    watch: vi.fn().mockReturnValue({ close: vi.fn() }),
+    mkdirSync: vi.fn(),
+    existsSync: vi.fn().mockReturnValue(true),
+    statSync: vi.fn().mockReturnValue({ isDirectory: () => true }),
+  };
+});
+
+// Mock node:path
+vi.mock("node:path", () => {
+  const actual = vi.importActual("node:path") as any;
+  return {
+    ...actual,
+    join: vi.fn().mockImplementation((...args: string[]) => args.join("/")),
+    dirname: vi.fn().mockImplementation((p: string) => {
+      const lastSep = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+      return lastSep >= 0 ? p.substring(0, lastSep) : ".";
     }),
   };
 });
@@ -64,12 +84,20 @@ describe("BunFsAdapter", () => {
     expect(result).toBeNull();
   });
 
-  it("should write a file using Bun.write", async () => {
+  it("should write a file ensuring parent directory exists", async () => {
     (globalThis as any).Bun.write.mockResolvedValue(100);
 
     await adapter.write("/path/to/dir/file.md", "content");
 
     expect((globalThis as any).Bun.write).toHaveBeenCalledWith("/path/to/dir/file.md", "content");
+  });
+
+  it("should write a file with cross-platform path", async () => {
+    (globalThis as any).Bun.write.mockResolvedValue(100);
+
+    await adapter.write("C:\\Users\\Test\\dir\\file.md", "content");
+
+    expect((globalThis as any).Bun.write).toHaveBeenCalledWith("C:\\Users\\Test\\dir\\file.md", "content");
   });
 
   it("should delete a file", async () => {
@@ -96,18 +124,18 @@ describe("BunFsAdapter", () => {
     expect((globalThis as any).Bun.file).toHaveBeenCalledWith("/path/to/file.md");
   });
 
-  it("should check if directory exists using shell fallback", async () => {
+  it("should check if directory exists using existsSync fallback", async () => {
     const mockFile = {
       exists: vi.fn().mockResolvedValue(false),
     };
     (globalThis as any).Bun.file.mockReturnValue(mockFile);
-    
-    const { $ } = await import("bun");
+
+    const { existsSync } = await import("node:fs");
 
     const result = await adapter.exists("/path/to/dir");
 
-    expect(result).toBe(true); // $ mock returns success
-    expect($).toHaveBeenCalled();
+    expect(result).toBe(true); // existsSync mock returns true
+    expect(existsSync).toHaveBeenCalledWith("/path/to/dir");
   });
 
   it("should list files in directory using Glob", async () => {
@@ -125,15 +153,28 @@ describe("BunFsAdapter", () => {
     expect(result).toEqual(["/path/to/dir/a.md"]);
   });
 
-  it("should create directory using Bun shell", async () => {
-    const { $ } = await import("bun");
+  it("should create directory using mkdirSync", async () => {
+    const { mkdirSync } = await import("node:fs");
     await adapter.mkdir("/path/to/new-dir");
-    expect($).toHaveBeenCalled();
+    expect(mkdirSync).toHaveBeenCalledWith("/path/to/new-dir", { recursive: true });
+  });
+
+  it("should list directories using statSync", async () => {
+    const { Glob } = await import("bun");
+    (Glob as any).mockImplementation(function () {
+      return {
+        scan: vi.fn().mockImplementation(async function* () {
+          yield "/path/to/dir/subdir";
+        }),
+      };
+    });
+
+    const result = await adapter.list("/path/to/dir", "**/*", { type: "directory" });
+
+    expect(result).toEqual(["/path/to/dir/subdir"]);
   });
 
   it("performance comparison (Bun vs NodeFs)", async () => {
-    // This is a benchmark placeholder. In a real Bun environment, 
-    // we would measure execution time for multiple operations.
     const isBun = !!(globalThis as any).process?.versions?.bun;
     
     if (isBun) {

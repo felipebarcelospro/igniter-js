@@ -294,7 +294,7 @@ export class IgniterCollectionSchemaRegistry {
 
       const unwatcher = this.adapter.watch(watchPath, (event, filePath) => {
         // Only process schema files
-        const filename = filePath.split("/").pop() ?? "";
+        const filename = IgniterCollectionPath.basename(filePath);
         if (!this.matchesPattern(filename, pattern)) {
           return;
         }
@@ -442,7 +442,7 @@ export class IgniterCollectionSchemaRegistry {
    * Prefix is the name of the directory containing 'schemas'.
    */
   private calculatePrefix(filePath: string): string {
-    const parts = filePath.split("/");
+    const parts = filePath.split(/[\\/]/);
     const schemasIdx = parts.lastIndexOf("schemas");
     if (schemasIdx > 0) {
       // Find the first non-generic directory name before 'schemas'

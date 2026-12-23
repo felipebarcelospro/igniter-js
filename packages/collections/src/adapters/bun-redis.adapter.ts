@@ -216,7 +216,11 @@ export class BunRedisAdapter implements IgniterCollectionAdapter {
           const { event, path: eventPath } = JSON.parse(message);
           for (const [watchedPath, callbacks] of this.watchers) {
             // Trigger if the event path is within the watched directory
-            if (eventPath === watchedPath || eventPath.startsWith(`${watchedPath}/`)) {
+            if (
+              eventPath === watchedPath ||
+              eventPath.startsWith(`${watchedPath}/`) ||
+              eventPath.startsWith(`${watchedPath}\\`)
+            ) {
               callbacks.forEach((cb) => cb(event, eventPath));
             }
           }

@@ -259,7 +259,7 @@ export class IgniterCollectionViewRegistry {
       this.logger?.debug(`Starting view watching on: ${watchPath}`);
 
       const unwatcher = this.adapter.watch(watchPath, (event, filePath) => {
-        const filename = filePath.split("/").pop() ?? "";
+        const filename = IgniterCollectionPath.basename(filePath);
         if (!this.matchesPattern(filename, pattern)) {
           return;
         }
@@ -388,7 +388,7 @@ export class IgniterCollectionViewRegistry {
    * Calculate view prefix based on file path.
    */
   private calculatePrefix(filePath: string): string {
-    const parts = filePath.split("/");
+    const parts = filePath.split(/[\\/]/);
     const parentDir = parts[parts.length - 2];
     return parentDir ?? "unknown";
   }

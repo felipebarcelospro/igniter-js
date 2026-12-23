@@ -74,6 +74,19 @@ export class IgniterCollectionPath {
   }
 
   /**
+   * Get the last path segment of a path.
+   *
+   * Separator-agnostic: works with both "/" and "\\" so it can be used
+   * on paths produced on any platform (e.g., watcher callbacks on Windows).
+   *
+   * @param filePath - Full file path
+   * @returns Last path segment (the filename)
+   */
+  static basename(filePath: string): string {
+    return filePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+  }
+
+  /**
    * Apply template substitution to a pattern.
    *
    * Replaces placeholders like {id}, {parent_id} with values.
@@ -93,6 +106,9 @@ export class IgniterCollectionPath {
   /**
    * Extract variable values from a path based on a pattern.
    *
+   * Separators are normalized before matching, so patterns work with paths
+   * produced on any platform (Windows paths use backslash separators).
+   *
    * @param pattern - Pattern with placeholders like {id}, {agent}, {skill}
    * @param filePath - Actual path to extract from (can be full path or relative)
    * @returns Record of extracted variables or null if no match
@@ -101,24 +117,31 @@ export class IgniterCollectionPath {
    * ```typescript
    * IgniterCollectionPath.extract('{id}.mdx', 'my-post.mdx') // { id: 'my-post' }
    * IgniterCollectionPath.extract('agents/{agent}/{id}.md', 'agents/lia/123.md') // { agent: 'lia', id: '123' }
+   * IgniterCollectionPath.extract('agents/{agent}/{id}.md', 'C:\\agents\\lia\\123.md') // { agent: 'lia', id: '123' }
    * ```
    */
   static extract(pattern: string, filePath: string): Record<string, string> | null {
     const variables = this.extractVariables(pattern);
+
+    // Normalize backslash separators to forward slashes so patterns match
+    // paths produced by adapters on any platform (Windows paths use "\\")
+    const normalizedPattern = pattern.replace(/\\/g, "/");
+    const normalizedFilePath = filePath.replace(/\\/g, "/");
+
     if (variables.length === 0) {
-      return pattern === filePath ? {} : null;
+      return normalizedPattern === normalizedFilePath ? {} : null;
     }
 
     // Convert pattern to regex
     // {id} -> ([^/]+) for capturing segments between slashes
-    const regexPattern = pattern
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&") // Escape regex chars
-      .replace(/\\\{[^}]+\\\}/g, "([^/]+)"); // Replace escaped {var} with capture group
+    const regexPattern = normalizedPattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\\\{[^}]+\\\}/g, "([^/]+)");
 
     // Match from the end of the path to handle relative/absolute path differences
     // or ensure the pattern matches the tail of the path
     const regex = new RegExp(`${regexPattern}$`);
-    const match = filePath.match(regex);
+    const match = normalizedFilePath.match(regex);
 
     if (!match) {
       return null;

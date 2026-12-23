@@ -37,6 +37,30 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
   }> = [];
 
   /**
+   * Normalize path separators to forward slashes so the mock behaves
+   * consistently regardless of the platform that produced the paths.
+   * This lets tests simulate Windows-style paths on any OS.
+   */
+  private normalize(p: string): string {
+    return p.replace(/\\/g, "/");
+  }
+
+  /**
+   * Resolve a path to its stored key, regardless of the separator style
+   * used when the file was inserted (files can be seeded directly via the
+   * public `files` map with raw platform separators).
+   */
+  private findPath(path: string): string | undefined {
+    const normalized = this.normalize(path);
+    for (const key of this.files.keys()) {
+      if (this.normalize(key) === normalized) {
+        return key;
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * Create a new mock adapter.
    *
    * @param initialFiles - Optional initial files to populate
@@ -44,7 +68,7 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
   constructor(initialFiles?: Record<string, string>) {
     if (initialFiles) {
       for (const [path, content] of Object.entries(initialFiles)) {
-        this.files.set(path, content);
+        this.files.set(this.normalize(path), content);
       }
     }
   }
@@ -65,7 +89,8 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
    */
   async read(path: string): Promise<string | null> {
     this.trackCall("read", [path]);
-    return this.files.get(path) ?? null;
+    const key = this.findPath(path);
+    return key !== undefined ? this.files.get(key) ?? null : null;
   }
 
   /**
@@ -77,7 +102,7 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
     options?: { ttl?: number }
   ): Promise<void> {
     this.trackCall("write", [path, content, options]);
-    this.files.set(path, content);
+    this.files.set(this.normalize(path), content);
   }
 
   /**
@@ -85,7 +110,10 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
    */
   async delete(path: string): Promise<void> {
     this.trackCall("delete", [path]);
-    this.files.delete(path);
+    const key = this.findPath(path);
+    if (key !== undefined) {
+      this.files.delete(key);
+    }
   }
 
   /**
@@ -95,7 +123,7 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
     this.trackCall("seed", [files]);
     for (const file of files) {
       const filePath = `${path}/${file.id}.json`;
-      this.files.set(filePath, JSON.stringify(file, null, 2));
+      this.files.set(this.normalize(filePath), JSON.stringify(file, null, 2));
     }
   }
 
@@ -110,13 +138,15 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
     this.trackCall("list", [directory, pattern, options]);
 
     const type = options?.type ?? "file";
-    const normalizedDir = directory.endsWith("/") ? directory : `${directory}/`;
+    const normalizedDir = this.normalize(directory);
+    const dirPrefix = normalizedDir.endsWith("/") ? normalizedDir : `${normalizedDir}/`;
     const results = new Set<string>();
     const regex = pattern ? this.patternToRegex(pattern) : null;
 
-    for (const filePath of this.files.keys()) {
-      if (filePath.startsWith(normalizedDir)) {
-        const relativePath = filePath.slice(normalizedDir.length);
+    for (const rawPath of this.files.keys()) {
+      const filePath = this.normalize(rawPath);
+      if (filePath.startsWith(dirPrefix)) {
+        const relativePath = filePath.slice(dirPrefix.length);
         const parts = relativePath.split("/");
 
         // File handling
@@ -136,7 +166,7 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
         if (type === "directory" || type === "both") {
           if (parts.length > 1) {
             const dirName = parts[0];
-            const dirPath = `${normalizedDir}${dirName}`;
+            const dirPath = `${dirPrefix}${dirName}`;
             if (!regex || regex.test(dirName)) {
               results.add(dirPath);
             }
@@ -154,13 +184,15 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
   async exists(path: string): Promise<boolean> {
     this.trackCall("exists", [path]);
 
+    const normalizedPath = this.normalize(path);
+
     // Check if it's a file
-    if (this.files.has(path)) return true;
+    if (this.findPath(path) !== undefined) return true;
 
     // Check if it's a directory (is a prefix of any file path)
-    const normalizedDir = path.endsWith("/") ? path : `${path}/`;
-    for (const filePath of this.files.keys()) {
-      if (filePath.startsWith(normalizedDir)) return true;
+    const normalizedDir = normalizedPath.endsWith("/") ? normalizedPath : `${normalizedPath}/`;
+    for (const rawPath of this.files.keys()) {
+      if (this.normalize(rawPath).startsWith(normalizedDir)) return true;
     }
 
     return false;
@@ -179,10 +211,11 @@ export class IgniterCollectionMockAdapter implements IgniterCollectionAdapter {
    */
   async rmdir(path: string): Promise<void> {
     this.trackCall("rmdir", [path]);
-    const normalizedDir = path.endsWith("/") ? path : `${path}/`;
-    for (const filePath of this.files.keys()) {
-      if (filePath.startsWith(normalizedDir)) {
-        this.files.delete(filePath);
+    const normalizedPath = this.normalize(path);
+    const normalizedDir = normalizedPath.endsWith("/") ? normalizedPath : `${normalizedPath}/`;
+    for (const rawPath of this.files.keys()) {
+      if (this.normalize(rawPath).startsWith(normalizedDir)) {
+        this.files.delete(rawPath);
       }
     }
   }

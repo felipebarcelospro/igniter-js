@@ -5,7 +5,7 @@
 
 import { watch as fsWatch } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import glob from "fast-glob";
 import type {
   IgniterCollectionAdapter,
@@ -59,7 +59,7 @@ export class NodeFsAdapter implements IgniterCollectionAdapter {
     _options?: { ttl?: number }
   ): Promise<void> {
     // Ensure directory exists
-    const dir = path.substring(0, path.lastIndexOf("/"));
+    const dir = dirname(path);
     if (dir) {
       await this.mkdir(dir);
     }
@@ -97,6 +97,7 @@ export class NodeFsAdapter implements IgniterCollectionAdapter {
       const entries = await glob(globPattern, {
         cwd: directory,
         absolute: true,
+        dot: true, // Match hidden directories (e.g. .fractal) like BunFsAdapter
         onlyFiles: type === "file",
         onlyDirectories: type === "directory",
       });
@@ -209,14 +210,4 @@ export class NodeFsAdapter implements IgniterCollectionAdapter {
     }
   }
 
-  /**
-   * Convert glob pattern to regex.
-   */
-  private patternToRegex(pattern: string): RegExp {
-    const escaped = pattern
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replace(/\*/g, ".*")
-      .replace(/\?/g, ".");
-    return new RegExp(`^${escaped}$`);
-  }
 }

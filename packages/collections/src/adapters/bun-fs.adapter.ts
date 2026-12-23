@@ -3,13 +3,9 @@
  * @module @igniter-js/collections/adapters/bun-fs
  */
 
-/**
- * @fileoverview Bun filesystem adapter for @igniter-js/collections
- * @module @igniter-js/collections/adapters/bun-fs
- */
-
-import { Glob, $ } from "bun";
-import { watch } from "fs";
+import { Glob } from "bun";
+import { watch, mkdirSync, existsSync, statSync } from "node:fs";
+import { join, dirname } from "node:path";
 import type {
   IgniterCollectionAdapter,
   IgniterCollectionWatchCallback,
@@ -18,9 +14,9 @@ import type {
 /**
  * Bun-optimized filesystem adapter.
  *
- * This adapter uses Bun's native APIs (Bun.file, Bun.write, Bun.Glob) for maximum performance.
- * It strictly avoids Node.js module imports (no node:fs, no node:path) to leverage
- * Bun's highly optimized internal syscalls.
+ * Uses Bun's native APIs (Bun.file, Bun.write, Bun.Glob) for I/O performance,
+ * and Node.js fs/path modules for cross-platform path operations and directory
+ * checks (Bun natively supports all Node.js APIs).
  *
  * @example Basic usage
  * ```typescript
@@ -54,8 +50,8 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
 
   /**
    * Write content to file using Bun.write().
-   * Bun.write automatically handles recursive directory creation.
    *
+   * Ensures the parent directory exists before writing for cross-platform safety.
    * @param path - Absolute path to file
    * @param content - Content to write
    * @param _options - Optional write options (ignored for FS)
@@ -65,6 +61,15 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
     content: string,
     _options?: { ttl?: number }
   ): Promise<void> {
+    // Ensure parent directory exists before writing
+    const dir = dirname(path);
+    if (dir) {
+      try {
+        await this.mkdir(dir);
+      } catch {
+        // Directory may already exist; proceed with write
+      }
+    }
     await Bun.write(path, content);
   }
 
@@ -114,16 +119,15 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
       }
 
       if (type === "directory") {
-        // Bun.Glob returns both files and directories when onlyFiles is false.
-        // We filter for directories using a native shell check as Bun doesn't
-        // have a dedicated directory check API outside of node:fs.
+        // Filter for directories only
         const filtered: string[] = [];
         for (const res of results) {
           try {
-            await $`test -d ${res}`.quiet();
-            filtered.push(res);
+            if (statSync(res).isDirectory()) {
+              filtered.push(res);
+            }
           } catch {
-            // Not a directory
+            // Not accessible or not a directory
           }
         }
         return filtered;
@@ -137,8 +141,7 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
 
   /**
    * Check if path exists.
-   * Combines Bun.file().exists() with a shell fallback for directories.
-   *
+   * Combines Bun.file().exists() with a statSync fallback for directories.
    * @param path - Path to check
    * @returns True if exists
    */
@@ -146,22 +149,17 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
     const file = Bun.file(path);
     if (await file.exists()) return true;
 
-    try {
-      // Fallback for directories since Bun.file().exists() only detects files
-      await $`test -d ${path}`.quiet();
-      return true;
-    } catch {
-      return false;
-    }
+    // Fallback for directories since Bun.file().exists() only detects files
+    return existsSync(path);
   }
 
   /**
-   * Create directory recursively using Bun's shell API.
+   * Create directory recursively.
    *
    * @param path - Directory path
    */
   async mkdir(path: string): Promise<void> {
-    await $`mkdir -p ${path}`.quiet();
+    mkdirSync(path, { recursive: true });
   }
 
   /**
@@ -186,11 +184,8 @@ export class BunFsAdapter implements IgniterCollectionAdapter {
         (event, filename) => {
           if (!filename) return;
 
-          // Join path and filename without using node:path to maintain
-          // the adapter's zero-dependency policy for Node.js modules.
-          const filePath = path.endsWith("/")
-            ? `${path}${filename}`
-            : `${path}/${filename}`;
+          // Use path.join for cross-platform path separators
+          const filePath = join(path, filename);
 
           if (event === "rename") {
             // Distinguish between add and delete by checking if the file exists.
