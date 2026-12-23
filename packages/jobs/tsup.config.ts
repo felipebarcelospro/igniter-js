@@ -17,7 +17,6 @@ export default defineConfig({
   treeshake: true,
   external: [
     "@igniter-js/common",
-    "@igniter-js/core",
     "@igniter-js/store",
     "@igniter-js/telemetry",
     "bun:sqlite",

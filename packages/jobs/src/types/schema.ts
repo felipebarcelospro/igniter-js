@@ -21,12 +21,14 @@ export type IgniterJobsSchema =
       safeParse?: (value: unknown) => { success: true; data: unknown } | { success: false; error: unknown }
     }
 
+/** Value accepted by a schema, before defaults and transforms. */
 export type IgniterJobsInferSchemaInput<TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferInput<TSchema>
   : TSchema extends { _input?: infer TInput }
     ? TInput
     : unknown
 
+/** Value produced by a schema, after defaults and transforms. */
 export type IgniterJobsInferSchemaOutput<TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
   : TSchema extends { _output?: infer TOutput }

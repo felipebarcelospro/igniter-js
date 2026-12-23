@@ -13,33 +13,74 @@
   "exports": {
     ".": {
       "browser": "./dist/shim.js",
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
     },
     "./telemetry": {
       "browser": "./dist/shim.js",
-      "types": "./dist/telemetry/index.d.ts",
-      "import": "./dist/telemetry/index.mjs",
-      "require": "./dist/telemetry/index.js"
+      "import": {
+        "types": "./dist/telemetry/index.d.mts",
+        "default": "./dist/telemetry/index.mjs"
+      },
+      "require": {
+        "types": "./dist/telemetry/index.d.ts",
+        "default": "./dist/telemetry/index.js"
+      }
     },
     "./adapters/node": {
       "browser": "./dist/shim.js",
-      "types": "./dist/adapters/node.d.ts",
-      "import": "./dist/adapters/node.mjs",
-      "require": "./dist/adapters/node.js"
+      "import": {
+        "types": "./dist/adapters/node.d.mts",
+        "default": "./dist/adapters/node.mjs"
+      },
+      "require": {
+        "types": "./dist/adapters/node.d.ts",
+        "default": "./dist/adapters/node.js"
+      }
     },
     "./adapters/bun": {
       "browser": "./dist/shim.js",
-      "types": "./dist/adapters/bun.d.ts",
-      "import": "./dist/adapters/bun.mjs",
-      "require": "./dist/adapters/bun.js"
+      "import": {
+        "types": "./dist/adapters/bun.d.mts",
+        "default": "./dist/adapters/bun.mjs"
+      },
+      "require": {
+        "types": "./dist/adapters/bun.d.ts",
+        "default": "./dist/adapters/bun.js"
+      }
     },
     "./adapters/mock": {
       "browser": "./dist/shim.js",
-      "types": "./dist/adapters/mock.d.ts",
-      "import": "./dist/adapters/mock.mjs",
-      "require": "./dist/adapters/mock.js"
+      "import": {
+        "types": "./dist/adapters/mock.d.mts",
+        "default": "./dist/adapters/mock.mjs"
+      },
+      "require": {
+        "types": "./dist/adapters/mock.d.ts",
+        "default": "./dist/adapters/mock.js"
+      }
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "telemetry": [
+        "./dist/telemetry/index.d.ts"
+      ],
+      "adapters/node": [
+        "./dist/adapters/node.d.ts"
+      ],
+      "adapters/bun": [
+        "./dist/adapters/bun.d.ts"
+      ],
+      "adapters/mock": [
+        "./dist/adapters/mock.d.ts"
+      ]
     }
   },
   "browser": {
@@ -53,6 +94,7 @@
     "dev": "tsup --watch",
     "build": "tsup",
     "test": "vitest run",
+    "test:bun": "bun test ./src/adapters/bun-sqlite.adapter.bun-test.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
@@ -83,16 +125,14 @@
   "dependencies": {
     "@igniter-js/common": ">=0.1.0",
     "@igniter-js/telemetry": ">=0.1.12",
-    "bunqueue": "^2.6.114"
+    "bunqueue": "^2.10.2"
   },
   "devDependencies": {
-    "@igniter-js/adapter-bullmq": "1.0.0-alpha.0",
     "@igniter-js/common": "*",
-    "@igniter-js/core": "*",
     "@igniter-js/store": "*",
     "@igniter-js/telemetry": "*",
     "@types/node": "^22.7.5",
-    "bullmq": "4.18.3",
+    "bullmq": "^6.9.0",
     "ioredis": "^5.3.2",
     "tsup": "^8.3.0",
     "typescript": "^5.6.3",
@@ -100,19 +140,14 @@
     "zod": "3.23.8"
   },
   "peerDependencies": {
-    "@igniter-js/adapter-bullmq": ">=1.0.0-alpha.0",
     "@igniter-js/common": ">=0.1.0",
-    "@igniter-js/core": "*",
     "@igniter-js/store": ">=0.1.0",
     "@igniter-js/telemetry": ">=0.1.12",
-    "bullmq": ">=4.18.3",
+    "bullmq": "^6.9.0",
     "ioredis": ">=5.3.2",
     "zod": ">=3.23.8"
   },
   "peerDependenciesMeta": {
-    "@igniter-js/adapter-bullmq": {
-      "optional": true
-    },
     "@igniter-js/store": {
       "optional": true
     },

@@ -12,6 +12,7 @@ import type {
   IgniterJobDefinition,
   IgniterJobSearchResult,
   IgniterJobStatus,
+  IgniterJobsInvokeOptions,
   IgniterJobsAdapter,
   IgniterJobsAdapterDispatchParams,
   IgniterJobsAdapterScheduleParams,
@@ -20,6 +21,9 @@ import type {
   IgniterJobsQueueCleanOptions,
   IgniterJobsQueueInfo,
   IgniterJobsQueueManager,
+  IgniterJobsSearchJobsFilter,
+  IgniterJobsSearchQueuesFilter,
+  IgniterJobsSearchWorkersFilter,
   IgniterJobsWorkerBuilderConfig,
   IgniterJobsWorkerHandle,
   IgniterJobsWorkerMetrics,
@@ -28,6 +32,7 @@ import type {
   IgniterJobsJobStreamEvent,
   IgniterJobsJobStreamReadResult,
 } from "../types/stream";
+import { IgniterJobsBackoffUtils } from "../utils/backoff";
 import { IgniterJobsIdGenerator } from "../utils/id-generator";
 import { IgniterJobsError } from "../errors";
 
@@ -48,6 +53,9 @@ type MemoryJob = {
   error?: string;
   metadata?: Record<string, unknown>;
   scope?: unknown;
+  backoff?: IgniterJobsInvokeOptions["backoff"];
+  removeOnComplete?: boolean | number;
+  removeOnFail?: boolean | number;
   logs: IgniterJobsJobLog[];
 };
 
@@ -58,6 +66,7 @@ type MemoryWorkerState = {
   paused: boolean;
   closed: boolean;
   startedAt: Date;
+  running: Set<Promise<void>>;
   metrics: {
     processed: number;
     failed: number;
@@ -70,6 +79,9 @@ type MemoryStreamRecord = {
   events: IgniterJobsJobStreamEvent<string, unknown>[];
   nextId: number;
 };
+
+/** `setTimeout` fires right away for longer delays (about 24.8 days). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Lightweight in-memory adapter used for unit tests and local development.
@@ -138,7 +150,16 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
   };
 
   private readonly pausedQueues = new Set<string>();
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 
+  /**
+   * Creates the adapter. Jobs live in this process and are lost when it ends.
+   *
+   * @example
+   * ```typescript
+   * const adapter = IgniterJobsMemoryAdapter.create()
+   * ```
+   */
   public static create(): IgniterJobsAdapter {
     return new IgniterJobsMemoryAdapter();
   }
@@ -183,6 +204,10 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     params: IgniterJobsAdapterDispatchParams,
   ): Promise<string> {
     const jobId = params.jobId ?? IgniterJobsIdGenerator.generate("job");
+    // Same as the other adapters: an id that already exists is not enqueued again.
+    if (this.jobsById.has(jobId)) return jobId;
+
+    const delay = params.delay ?? 0;
     const maxAttempts = params.attempts ?? 1;
 
     const metadata = params.metadata ?? {};
@@ -192,14 +217,13 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       name: params.jobName,
       queue: params.queue,
       input: params.input,
-      status: this.pausedQueues.has(params.queue)
-        ? "paused"
-        : params.delay && params.delay > 0
-          ? "delayed"
-          : "waiting",
+      status: this.getReadyStatus(params.queue),
       progress: 0,
       attemptsMade: 0,
       maxAttempts,
+      backoff: params.backoff,
+      removeOnComplete: params.removeOnComplete,
+      removeOnFail: params.removeOnFail,
       priority: params.priority ?? 0,
       createdAt: new Date(),
       metadata: metadata as Record<string, unknown>,
@@ -212,17 +236,8 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     queueList.push(jobId);
     this.jobsByQueue.set(params.queue, queueList);
 
-    if (params.delay && params.delay > 0) {
-      setTimeout(() => {
-        const stored = this.jobsById.get(jobId);
-        if (!stored) return;
-        if (!this.pausedQueues.has(params.queue)) stored.status = "waiting";
-        void this.kickWorkers(params.queue);
-      }, params.delay);
-      return jobId;
-    }
-
-    void this.kickWorkers(params.queue);
+    if (delay > 0) this.delayJob(job, delay);
+    else this.kickWorkers(params.queue);
     return jobId;
   }
 
@@ -298,18 +313,18 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
         message: `Job "${jobId}" not found in queue "${queue}".`,
       });
     }
-    job.status = "waiting";
+    job.status = this.getReadyStatus(job.queue);
     job.error = undefined;
     job.completedAt = undefined;
     job.progress = 0;
-    void this.kickWorkers(job.queue);
+    this.kickWorkers(job.queue);
   }
 
   public async removeJob(jobId: string, queue?: string): Promise<void> {
     const job = this.jobsById.get(jobId);
     if (!job) return;
     if (queue && job.queue !== queue) return;
-    this.jobsById.delete(jobId);
+    this.deleteJob(jobId);
     const list = this.jobsByQueue.get(job.queue);
     if (list)
       this.jobsByQueue.set(
@@ -333,8 +348,9 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       });
     }
     if (job.status === "delayed" || job.status === "paused") {
-      job.status = this.pausedQueues.has(job.queue) ? "paused" : "waiting";
-      void this.kickWorkers(job.queue);
+      this.clearTimer(job.id);
+      job.status = this.getReadyStatus(job.queue);
+      this.kickWorkers(job.queue);
     }
   }
 
@@ -356,6 +372,7 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
         message: `Job "${jobId}" not found in queue "${queue}".`,
       });
     }
+    this.clearTimer(job.id);
     job.status = "failed";
     job.error = reason;
     job.completedAt = new Date();
@@ -433,7 +450,7 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       if (!job) continue;
       if (job.status === "paused") job.status = "waiting";
     }
-    void this.kickWorkers(queue);
+    this.kickWorkers(queue);
   }
 
   public async drainQueue(queue: string): Promise<number> {
@@ -443,7 +460,7 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       const job = this.jobsById.get(id);
       if (!job) continue;
       if (job.status === "waiting" || job.status === "paused") {
-        this.jobsById.delete(id);
+        this.deleteJob(id);
         removed++;
       }
     }
@@ -475,7 +492,7 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       if (!statuses.includes(job.status)) continue;
       const ageMs = now - job.createdAt.getTime();
       if (ageMs < olderThan) continue;
-      this.jobsById.delete(id);
+      this.deleteJob(id);
       cleaned++;
     }
 
@@ -492,10 +509,8 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
   ): Promise<void> {
     void options;
     const jobIds = this.jobsByQueue.get(queue) ?? [];
-    for (const id of jobIds) this.jobsById.delete(id);
+    for (const id of jobIds) this.deleteJob(id);
     this.jobsByQueue.delete(queue);
-    this.registeredJobs.delete(queue);
-    this.registeredCrons.delete(queue);
     this.pausedQueues.delete(queue);
   }
 
@@ -513,9 +528,13 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     return retried;
   }
 
-  public async searchJobs(filter: any): Promise<IgniterJobSearchResult[]> {
+  public async searchJobs(
+    filter: IgniterJobsSearchJobsFilter,
+  ): Promise<IgniterJobSearchResult[]> {
     const queue = filter?.queue as string | undefined;
-    const statuses: IgniterJobStatus[] | undefined = filter?.status;
+    const statuses: IgniterJobStatus[] | undefined = filter?.status
+      ? [filter.status].flat()
+      : undefined;
     const limit = filter?.limit ?? 100;
     const offset = filter?.offset ?? 0;
 
@@ -531,7 +550,9 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     return all.slice(offset, offset + limit).map((j) => this.toSearchResult(j));
   }
 
-  public async searchQueues(filter: any): Promise<IgniterJobsQueueInfo[]> {
+  public async searchQueues(
+    filter: IgniterJobsSearchQueuesFilter,
+  ): Promise<IgniterJobsQueueInfo[]> {
     const name = filter?.name as string | undefined;
     const isPaused = filter?.isPaused as boolean | undefined;
     const all = await this.listQueues();
@@ -542,16 +563,16 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       );
   }
 
-  public async searchWorkers(filter: any): Promise<IgniterJobsWorkerHandle[]> {
+  public async searchWorkers(
+    filter: IgniterJobsSearchWorkersFilter,
+  ): Promise<IgniterJobsWorkerHandle[]> {
     const queue = filter?.queue as string | undefined;
     const isRunning = filter?.isRunning as boolean | undefined;
     return Array.from(this.workers.values())
       .filter((w) => (queue ? w.queues.includes(queue) : true))
       .filter((w) =>
         typeof isRunning === "boolean"
-          ? isRunning
-            ? !w.closed
-            : w.closed
+          ? isRunning === (!w.closed && !w.paused)
           : true,
       )
       .map((w) => this.toWorkerHandle(w));
@@ -563,18 +584,21 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     const workerId = IgniterJobsIdGenerator.generate("worker");
     const state: MemoryWorkerState = {
       id: workerId,
-      queues: config.queues ?? [],
+      queues: config.queues?.length
+        ? [...config.queues]
+        : [...this.registeredJobs.keys()],
       concurrency: config.concurrency ?? 1,
       paused: false,
       closed: false,
       startedAt: new Date(),
+      running: new Set(),
       metrics: { processed: 0, failed: 0, totalDuration: 0 },
       handlers: config.handlers,
     };
     this.workers.set(workerId, state);
 
     // Kick initial processing.
-    for (const q of state.queues) void this.kickWorkers(q);
+    for (const q of state.queues) this.kickWorkers(q);
 
     return this.toWorkerHandle(state);
   }
@@ -688,6 +712,10 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
   }
 
   public async shutdown(): Promise<void> {
+    for (const jobId of [...this.timers.keys()]) this.clearTimer(jobId);
+    await Promise.all(
+      Array.from(this.workers.values(), (worker) => this.closeWorker(worker)),
+    );
     this.workers.clear();
     this.subscribers.clear();
     this.streamSubscribers.clear();
@@ -727,11 +755,9 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
       },
       resume: async () => {
         worker.paused = false;
-        for (const q of worker.queues) void this.kickWorkers(q);
+        for (const q of worker.queues) this.kickWorkers(q);
       },
-      close: async () => {
-        worker.closed = true;
-      },
+      close: () => this.closeWorker(worker),
       isRunning: () => !worker.closed && !worker.paused,
       isPaused: () => worker.paused,
       isClosed: () => worker.closed,
@@ -751,84 +777,131 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
     };
   }
 
-  private async kickWorkers(queue: string): Promise<void> {
-    if (this.pausedQueues.has(queue)) return;
-    const relevant = Array.from(this.workers.values()).filter(
-      (w) =>
-        !w.closed &&
-        !w.paused &&
-        (w.queues.length === 0 || w.queues.includes(queue)),
-    );
-    if (relevant.length === 0) return;
+  private getReadyStatus(queue: string): "paused" | "waiting" {
+    return this.pausedQueues.has(queue) ? "paused" : "waiting";
+  }
 
-    for (const w of relevant) {
-      void this.processLoop(w, queue);
+  /** Holds a job until the delay ends, even if its queue is paused meanwhile. */
+  private delayJob(job: MemoryJob, delay: number): void {
+    job.status = "delayed";
+    const wait = Math.min(delay, MAX_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      this.timers.delete(job.id);
+      if (delay > wait) {
+        this.delayJob(job, delay - wait);
+        return;
+      }
+      job.status = this.getReadyStatus(job.queue);
+      this.kickWorkers(job.queue);
+    }, wait);
+    this.timers.set(job.id, timer);
+  }
+
+  private clearTimer(jobId: string): void {
+    clearTimeout(this.timers.get(jobId));
+    this.timers.delete(jobId);
+  }
+
+  private deleteJob(jobId: string): void {
+    this.clearTimer(jobId);
+    const job = this.jobsById.get(jobId);
+    if (job) this.streamRecords.delete(this.getStreamKey(job.queue, jobId));
+    this.jobsById.delete(jobId);
+  }
+
+  /** Applies `removeOnComplete` or `removeOnFail`. Keeps everything by default. */
+  private async applyRetention(
+    job: MemoryJob,
+    policy: boolean | number | undefined,
+  ): Promise<void> {
+    if (policy === undefined || policy === false) return;
+    const keep = policy === true ? 0 : policy;
+    const finished = (this.jobsByQueue.get(job.queue) ?? [])
+      .map((id) => this.jobsById.get(id))
+      .filter((item): item is MemoryJob => item?.status === job.status)
+      .sort(
+        (a, b) =>
+          (b.completedAt?.getTime() ?? 0) - (a.completedAt?.getTime() ?? 0),
+      );
+    for (const item of finished.slice(keep)) await this.removeJob(item.id);
+  }
+
+  /** Stops taking jobs and waits for the active ones. */
+  private async closeWorker(worker: MemoryWorkerState): Promise<void> {
+    worker.closed = true;
+    await Promise.all(worker.running);
+    this.workers.delete(worker.id);
+  }
+
+  /** Hooks and observers must never affect job processing. */
+  private async runSafely(
+    fn: () => void | Promise<void> | undefined,
+  ): Promise<void> {
+    try {
+      await fn();
+    } catch {
+      // Intentionally ignored.
     }
   }
 
-  private async processLoop(
-    worker: MemoryWorkerState,
-    queue: string,
-  ): Promise<void> {
-    if (worker.closed || worker.paused) return;
-    const concurrency = Math.max(1, worker.concurrency);
+  private kickWorkers(queue: string): void {
+    for (const worker of this.workers.values()) {
+      if (worker.queues.includes(queue)) this.fillWorker(worker, queue);
+    }
+  }
 
-    const running = (worker as any).__running as number | undefined;
-    const currentRunning = running ?? 0;
-    if (currentRunning >= concurrency) return;
-    (worker as any).__running = currentRunning + 1;
+  /** Starts as many jobs of a queue as the worker concurrency allows. */
+  private fillWorker(worker: MemoryWorkerState, queue: string): void {
+    while (
+      !worker.closed &&
+      !worker.paused &&
+      !this.pausedQueues.has(queue) &&
+      worker.running.size < Math.max(1, worker.concurrency)
+    ) {
+      const job = this.nextJob(queue);
+      if (!job) return;
 
-    try {
-      const next = this.nextJob(queue);
-      if (!next) return;
-      await this.processJob(worker, next);
-    } finally {
-      (worker as any).__running = ((worker as any).__running as number) - 1;
-      // Continue draining if more work exists.
-      if (this.nextJob(queue)) void this.processLoop(worker, queue);
-      else if (worker.handlers?.onIdle) await worker.handlers.onIdle();
+      job.status = "active";
+      const run = this.processJob(worker, job).finally(() => {
+        worker.running.delete(run);
+        for (const name of worker.queues) this.fillWorker(worker, name);
+        if (worker.running.size === 0 && !worker.closed) {
+          void this.runSafely(() => worker.handlers?.onIdle?.());
+        }
+      });
+      worker.running.add(run);
     }
   }
 
   private nextJob(queue: string): MemoryJob | null {
-    const ids = this.jobsByQueue.get(queue) ?? [];
-    const candidates = ids
-      .map((id) => this.jobsById.get(id))
-      .filter((j): j is MemoryJob => Boolean(j))
-      .filter((j) => j.status === "waiting")
-      .sort(
-        (a, b) =>
-          b.priority - a.priority ||
-          a.createdAt.getTime() - b.createdAt.getTime(),
-      );
-    return candidates[0] ?? null;
+    // Ids are in enqueue order, so the first of the highest priority runs first
+    let next: MemoryJob | null = null;
+    for (const id of this.jobsByQueue.get(queue) ?? []) {
+      const job = this.jobsById.get(id);
+      if (job?.status !== "waiting") continue;
+      if (!next || job.priority > next.priority) next = job;
+    }
+    return next;
   }
 
   private async processJob(
     worker: MemoryWorkerState,
     job: MemoryJob,
   ): Promise<void> {
-    if (this.pausedQueues.has(job.queue)) {
-      job.status = "paused";
-      return;
-    }
+    // Keeps the handler out of the call stack of dispatch(), as in a real queue
+    await Promise.resolve();
 
-    job.status = "active";
-    job.startedAt = new Date();
-    job.attemptsMade += 1;
-    job.logs.push({
-      timestamp: new Date(),
-      level: "info",
-      message: "Job started",
-    });
+    const startedAt = new Date();
+    job.startedAt = startedAt;
+    this.log(job, "info", "Job started");
+    await this.runSafely(() =>
+      worker.handlers?.onActive?.({ job: this.toSearchResult(job) }),
+    );
 
-    if (worker.handlers?.onActive)
-      await worker.handlers.onActive({ job: this.toSearchResult(job) });
-
-    const start = Date.now();
+    const definition = this.registeredJobs.get(job.queue)?.get(job.name);
+    const context = this.createExecutionContext(job, definition);
 
     try {
-      const definition = this.registeredJobs.get(job.queue)?.get(job.name);
       if (!definition) {
         throw new IgniterJobsError({
           code: "JOBS_NOT_REGISTERED",
@@ -836,167 +909,116 @@ export class IgniterJobsMemoryAdapter implements IgniterJobsAdapter {
         });
       }
 
-      if (definition.onStart) {
-        await definition.onStart({
-          input: job.input as any,
-          context: {} as any,
-          job: {
-            id: job.id,
-            name: job.name,
-            queue: job.queue,
-            attemptsMade: job.attemptsMade,
-            metadata: job.metadata,
-            updateProgress: async (progress: number, message?: string) => {
-              job.progress = progress;
-              if (message) {
-                job.logs.push({
-                  timestamp: new Date(),
-                  level: "info",
-                  message,
-                });
-              }
-              await definition.onProgress?.({
-                input: job.input as any,
-                context: {} as any,
-                job: {
-                  id: job.id,
-                  name: job.name,
-                  queue: job.queue,
-                  attemptsMade: job.attemptsMade,
-                  metadata: job.metadata,
-                },
-                scope: job.scope as any,
-                progress,
-                message,
-              } as any);
-            },
-          },
-          scope: job.scope as any,
-          startedAt: job.startedAt,
-        } as any);
-      }
+      await this.runSafely(() =>
+        definition.onStart?.({ ...context, startedAt } as never),
+      );
+      const result = await definition.handler(context as never);
+      const duration = Date.now() - startedAt.getTime();
+      job.attemptsMade += 1;
+      // Moved to failed or removed while running
+      if (job.status !== "active") return;
 
-      const updateProgress = async (progress: number, message?: string) => {
-        job.progress = progress;
-        if (message) {
-          job.logs.push({
-            timestamp: new Date(),
-            level: "info",
-            message,
-          });
-        }
-
-        await definition.onProgress?.({
-          input: job.input as any,
-          context: {} as any,
-          job: {
-            id: job.id,
-            name: job.name,
-            queue: job.queue,
-            attemptsMade: job.attemptsMade,
-            metadata: job.metadata,
-            updateProgress,
-          },
-          scope: job.scope as any,
-          progress,
-          message,
-        } as any);
-      };
-
-      const result = await definition.handler({
-        input: job.input as any,
-        context: {} as any,
-        job: {
-          id: job.id,
-          name: job.name,
-          queue: job.queue,
-          attemptsMade: job.attemptsMade,
-          metadata: job.metadata,
-          updateProgress,
-        },
-        scope: job.scope as any,
-      } as any);
-
-      const duration = Date.now() - start;
       job.status = "completed";
       job.completedAt = new Date();
       job.result = result;
+      job.error = undefined;
       job.progress = 100;
-      job.logs.push({
-        timestamp: new Date(),
-        level: "info",
-        message: `Job completed in ${duration}ms`,
-      });
-
+      this.log(job, "info", `Job completed in ${duration}ms`);
       worker.metrics.processed += 1;
       worker.metrics.totalDuration += duration;
 
-      if (definition.onSuccess) {
-        await definition.onSuccess({
-          input: job.input as any,
-          context: {} as any,
-          job: {
-            id: job.id,
-            name: job.name,
-            queue: job.queue,
-            attemptsMade: job.attemptsMade,
-            metadata: job.metadata,
-            updateProgress,
-          },
-          scope: job.scope as any,
-          result,
+      await this.runSafely(() =>
+        definition.onSuccess?.({
+          ...context,
+          startedAt,
           duration,
-        } as any);
-      }
-
-      if (worker.handlers?.onSuccess)
-        await worker.handlers.onSuccess({
-          job: this.toSearchResult(job),
           result,
-        });
-    } catch (error: any) {
-      const duration = Date.now() - start;
-      job.error = error?.message ?? String(error);
-      job.logs.push({
-        timestamp: new Date(),
-        level: "error",
-        message: job.error ?? "Unknown error",
-      });
+        } as never),
+      );
+      await this.runSafely(() =>
+        worker.handlers?.onSuccess?.({ job: this.toSearchResult(job), result }),
+      );
+      await this.applyRetention(job, job.removeOnComplete);
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      job.attemptsMade += 1;
+      if (job.status !== "active") return;
 
-      const isFinalAttempt = job.attemptsMade >= job.maxAttempts;
+      const isFinalAttempt =
+        error.name === "UnrecoverableError" ||
+        job.attemptsMade >= job.maxAttempts;
+      job.error = error.message;
+      this.log(job, "error", error.message);
+      worker.metrics.failed += 1;
       if (isFinalAttempt) {
         job.status = "failed";
         job.completedAt = new Date();
-        worker.metrics.failed += 1;
-
-        const definition = this.registeredJobs.get(job.queue)?.get(job.name);
-        if (definition?.onFailure) {
-          await definition.onFailure({
-            input: job.input as any,
-            context: {} as any,
-            job: {
-              id: job.id,
-              name: job.name,
-              queue: job.queue,
-              attemptsMade: job.attemptsMade,
-              metadata: job.metadata,
-              updateProgress: async () => undefined,
-            },
-            scope: job.scope as any,
-            error,
-            isFinalAttempt: true,
-          } as any);
-        }
-
-        if (worker.handlers?.onFailure)
-          await worker.handlers.onFailure({
-            job: this.toSearchResult(job),
-            error,
-          });
-      } else {
-        job.status = "waiting";
-        void this.kickWorkers(job.queue);
       }
+
+      await this.runSafely(() =>
+        definition?.onFailure?.({
+          ...context,
+          startedAt,
+          duration: Date.now() - startedAt.getTime(),
+          error,
+          isFinalAttempt,
+        } as never),
+      );
+      await this.runSafely(() =>
+        worker.handlers?.onFailure?.({ job: this.toSearchResult(job), error }),
+      );
+      if (isFinalAttempt) {
+        await this.applyRetention(job, job.removeOnFail);
+        return;
+      }
+      if (job.status !== "active") return;
+
+      const delay = IgniterJobsBackoffUtils.getDelay(
+        job.backoff,
+        job.attemptsMade,
+      );
+      if (delay > 0) this.delayJob(job, delay);
+      else job.status = this.getReadyStatus(job.queue);
     }
+  }
+
+  private createExecutionContext(
+    job: MemoryJob,
+    definition: IgniterJobDefinition<any, any, any> | undefined,
+  ) {
+    const context = {
+      input: job.input,
+      context: {},
+      job: {
+        id: job.id,
+        name: job.name,
+        queue: job.queue,
+        attemptsMade: job.attemptsMade,
+        maxAttempts: job.maxAttempts,
+        createdAt: job.createdAt,
+        metadata: job.metadata,
+        updateProgress: async (progress: number, message?: string) => {
+          job.progress = progress;
+          if (message) this.log(job, "info", message);
+          await this.runSafely(() =>
+            definition?.onProgress?.({
+              ...context,
+              progress,
+              message,
+            } as never),
+          );
+        },
+      },
+      scope: job.scope,
+    };
+    return context;
+  }
+
+  private log(
+    job: MemoryJob,
+    level: IgniterJobsJobLog["level"],
+    message: string,
+  ): void {
+    job.logs.push({ timestamp: new Date(), level, message });
   }
 }

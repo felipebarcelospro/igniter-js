@@ -44,6 +44,16 @@ import type { IgniterJobsWorkerBuilderConfig } from "../types/worker";
 import { IgniterJobsError } from "../errors";
 import { IgniterJobsManager } from "../core/manager";
 
+/** Runtime properties that would make a queue with the same name unreachable. */
+const RESERVED_QUEUE_NAMES = new Set([
+  "config",
+  "scope",
+  "search",
+  "shutdown",
+  "subscribe",
+  "worker",
+]);
+
 interface IgniterJobsBuilderState<
   TContext,
   TQueues extends Record<string, IgniterJobsQueue<TContext, any, any>>,
@@ -58,7 +68,7 @@ interface IgniterJobsBuilderState<
   queueDefaults?: Partial<IgniterJobDefinition<TContext, any, any, any>>;
   workerDefaults?: Partial<IgniterJobsWorkerBuilderConfig>;
   autoStartWorker?: {
-    queues: (keyof TQueues)[];
+    queues: string[];
     concurrency?: number;
     limiter?: IgniterJobsLimiter;
   };
@@ -187,6 +197,12 @@ export class IgniterJobsBuilder<
     this: IgniterJobsBuilder<unknown, {}, TScope>,
     factory: () => TNewContext | Promise<TNewContext>,
   ): IgniterJobsBuilder<TNewContext, {}, TScope> {
+    if (Object.keys(this.state.queues).length > 0) {
+      throw new IgniterJobsError({
+        code: "JOBS_CONFIGURATION_INVALID",
+        message: "Call withContext() before addQueue().",
+      });
+    }
     return new IgniterJobsBuilder<TNewContext, {}, TScope>({
       ...(this.state as any),
       contextFactory: factory,
@@ -219,6 +235,12 @@ export class IgniterJobsBuilder<
   >(
     queue: TQueue & { name: TName },
   ): IgniterJobsBuilder<TContext, TQueues & Record<TName, TQueue>, TScope> {
+    if (RESERVED_QUEUE_NAMES.has(queue.name)) {
+      throw new IgniterJobsError({
+        code: "JOBS_CONFIGURATION_INVALID",
+        message: `Queue name "${queue.name}" is reserved by the jobs runtime.`,
+      });
+    }
     if ((this.state.queues as Record<string, unknown>)[queue.name]) {
       throw new IgniterJobsError({
         code: "JOBS_QUEUE_DUPLICATE",
@@ -252,10 +274,11 @@ export class IgniterJobsBuilder<
   }
 
   /**
-   * Configures automatic worker startup.
+   * Starts a worker in the background when `build()` runs, and stops it on
+   * `shutdown()`. Use it only in processes that should run jobs.
    */
   public withAutoStartWorker(config: {
-    queues: (keyof TQueues)[];
+    queues: (keyof TQueues & string)[];
     concurrency?: number;
     limiter?: IgniterJobsLimiter;
   }): IgniterJobsBuilder<TContext, TQueues, TScope> {
@@ -335,7 +358,10 @@ export class IgniterJobsBuilder<
       telemetry: this.state.telemetry,
     };
 
-    return new IgniterJobsManager(config).toRuntime();
+    const manager = new IgniterJobsManager(config);
+    const runtime = manager.toRuntime();
+    manager.startConfiguredWorker();
+    return runtime;
   }
 }
 

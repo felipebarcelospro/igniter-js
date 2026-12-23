@@ -60,7 +60,7 @@ export const IgniterJobsTelemetryEvents = IgniterTelemetryEvents.namespace("igni
         "ctx.job.queue": z.string(),
         "ctx.job.attempt": z.number(),
         "ctx.job.maxAttempts": z.number(),
-        "ctx.job.nextRetryDelay": z.number(),
+        "ctx.job.nextRetryDelay": z.number().optional(),
       }))
       .event("scheduled", z.object({
         "ctx.job.id": z.string(),

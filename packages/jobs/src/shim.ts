@@ -61,6 +61,22 @@ export const IgniterQueueBuilder = {
   create: throwServerOnlyError,
 };
 
+export const IgniterQueue = {
+  create: throwServerOnlyError,
+};
+
+export const IgniterJobsBullMQAdapter = {
+  create: throwServerOnlyError,
+};
+
+export const IgniterJobsBunSQLiteAdapter = {
+  create: throwServerOnlyError,
+};
+
+export const IgniterJobsMemoryAdapter = {
+  create: throwServerOnlyError,
+};
+
 export class IgniterJobsError extends Error {
   constructor() {
     super(SERVER_ONLY_ERROR);

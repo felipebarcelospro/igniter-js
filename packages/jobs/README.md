@@ -64,6 +64,7 @@ import { z } from "zod";
 type AppContext = { mailer: { sendWelcome: (email: string) => Promise<void> } };
 
 const emailQueue = IgniterQueue.create("email")
+  .withContext<AppContext>()
   .addJob("sendWelcome", {
     input: z.object({ email: z.string().email() }),
     handler: async ({ input, context }) => {
@@ -122,12 +123,12 @@ await jobs.email.sendWelcome.dispatch({ input: { email: "user@example.com" } });
 
 ### Key Abstractions
 
-- **IgniterJobs Builder** — Configures adapter, context, scopes, and queues. The `withContext()` factory infers context types automatically.
-- **IgniterQueue Builder** — Defines jobs and cron tasks within a queue.
+- **IgniterJobs Builder** — Configures adapter, context, scopes, and queues. The `withContext()` factory provides the context, and `addQueue()` checks that it has what each queue needs.
+- **IgniterQueue Builder** — Defines jobs and cron tasks within a queue. `withContext<T>()` sets the context type of its handlers.
 - **Runtime Accessors** — Dynamic queue/job accessors with typed input inferred from schemas.
 - **Adapters** — Backend implementations (memory, SQLite, BullMQ). All implement the same `IgniterJobsAdapter` interface.
 - **Telemetry** — Structured, typed events for observability. 17 events across job/worker/queue groups.
-- **Scopes** — Optional tenant isolation for multi-tenant systems. Single scope per instance.
+- **Scopes** — Optional tenant isolation for multi-tenant systems. Single scope per instance. A scoped instance only lists, reads and changes jobs of its own scope. Queue operations (`pause`, `drain`, `clean`, `obliterate`) still affect the whole queue.
 
 ---
 
@@ -166,7 +167,7 @@ await jobs.email.sendWelcome.dispatch({ input: { email: "user@example.com" } });
 29. Shutdown
 30. Queue defaults
 31. Worker defaults
-32. Auto-start config (stored)
+32. Auto-start worker
 33. Job priority + delay combo
 34. Remove-on-complete policies
 35. Remove-on-fail policies
@@ -485,7 +486,9 @@ const jobs = IgniterJobs.create()
   .build();
 ```
 
-### 32) Auto-Start Config (Stored)
+### 32) Auto-Start Worker
+
+`build()` starts this worker in the background. Use it only in processes that should run jobs, not in code also imported by a build step. The start is retried while the backend is unavailable, and `shutdown()` stops it.
 
 ```typescript
 const jobs = IgniterJobs.create()
@@ -507,6 +510,20 @@ await jobs.email.sendWelcome.dispatch({
   delay: 30_000,
 });
 ```
+
+Higher priorities run first. Jobs without a priority run last.
+
+### Retries with backoff
+
+```typescript
+.addJob("charge", {
+  attempts: 5,
+  backoff: { type: "exponential", delay: 1_000 }, // 1s, 2s, 4s, 8s
+  handler: async ({ input }) => { /* ... */ },
+})
+```
+
+`backoff` also accepts a fixed number of milliseconds, and can be set per dispatch or in `withQueueDefaults()`. Without it, the BullMQ and memory adapters retry immediately.
 
 ### 34) Remove-on-Complete Policies
 
@@ -634,7 +651,7 @@ const queue = IgniterQueue.create("imports")
       const rows = await fetchCsv(input.fileUrl);
       for (let i = 0; i < rows.length; i++) {
         await processRow(rows[i]);
-        if (i % 100 === 0 && job.updateProgress) {
+        if (i % 100 === 0) {
           await job.updateProgress(Math.round((i / rows.length) * 100));
         }
       }
@@ -745,6 +762,8 @@ await jobs.subscribe((event) => {
 
 ### 50) Event Filtering Pattern
 
+Event types are `<queue>:<job>:<event>`, where the event is `enqueued`, `scheduled`, `started`, `progress`, `completed` or `failed`. Checking `event.type` narrows `event.data`.
+
 ```typescript
 const unsub = await jobs.email.subscribe((event) => {
   if (event.type === "email:job:completed") {
@@ -812,6 +831,9 @@ const adapter = IgniterJobsBunSQLiteAdapter.create({
 | `lockDuration` | `30000` | Lock duration for active jobs in milliseconds. |
 | `maxStalledCount` | `1` | Maximum stalled detections before a job fails. |
 
+- **Runtime:** requires Bun `>= 1.4.0` (enforced by `bunqueue` 2.10).
+- **Upgrading:** `bunqueue` migrates the SQLite file on first start. Back it up first, since opening it again with an older `bunqueue` version is not supported.
+
 ### BullMQ Adapter (Production Scale)
 
 ```typescript
@@ -822,6 +844,49 @@ const adapter = IgniterJobsBullMQAdapter.create({
   redis: new Redis({ host: "localhost", port: 6379 }),
 });
 ```
+
+The adapter talks to BullMQ 6 directly. `bullmq` and `ioredis` are optional peer dependencies, so install them only when you use it:
+
+```bash
+npm install bullmq@6 ioredis
+```
+
+- **Defaults:** `attempts: 3`, `removeOnComplete: 10`, `removeOnFail: 50`. Override them per job or per dispatch.
+- **Queue names** cannot contain `:`. Job ids can.
+- **`schedule()` with `cron` or `every`** is idempotent: calling it again with the same job, input, scope, metadata and timing does not create a second schedule. Pass a `jobId` to update a schedule in place. The returned id is the next pending run; removing that job cancels the schedule.
+- **Crons** are synchronized when a worker starts: changed crons are updated and crons removed from the code are deleted. During a rolling deploy, old and new workers of the same queue should not declare different crons.
+- **`shutdown()`** waits for active jobs, then closes workers, queues and the connections opened by the adapter. Your own Redis client stays open.
+
+#### Migrating from `@igniter-js/adapter-bullmq`
+
+Earlier versions used BullMQ 4 through `@igniter-js/adapter-bullmq`. Your code does not change, but the data in Redis does:
+
+| | Before | Now |
+|---|---|---|
+| Redis keys | `bull:igniter:jobs:<queue>:*` | `igniter:jobs:queue:<queue>:*` |
+| Crons | Repeatable jobs | Job Schedulers |
+
+Jobs already stored under the old keys are **not** picked up by the new version. To upgrade without losing work:
+
+1. Stop producing jobs with the old version, and keep its workers running until the `waiting`, `active` and `delayed` counts reach zero. Jobs delayed far into the future must be dispatched again after the upgrade.
+2. Stop the old workers. If both versions run together, each one fires its own crons.
+3. Swap the packages:
+
+   ```bash
+   npm uninstall @igniter-js/adapter-bullmq
+   npm install @igniter-js/jobs@latest bullmq@6 ioredis
+   ```
+
+4. Deploy. Crons are recreated when the first worker starts. Schedules created with `schedule({ cron })` or `schedule({ every })` must be created again by your code.
+5. Once everything is running, delete the old `bull:igniter:jobs:*` keys. They also hold the history of finished jobs.
+
+Behavior to check in your code:
+
+- `getJob()` and searches now return the real job id, metadata and scope. Before, `id` was the job name.
+- `moveJobToFailed()` only works on active jobs and throws otherwise.
+- `skipWeekends`, `onlyWeekdays`, `skipDates` and `onlyBusinessHours` follow `businessHours.timezone` or `tz`. Before, they used the server timezone.
+- `priority` is now consistent across adapters: higher runs first. BullMQ runs lower numbers first, so invert your values if you had adapted to that.
+- A job definition with `queue` runs in its parent queue, as in the other adapters.
 
 ---
 
@@ -1030,6 +1095,7 @@ describe("Email Jobs", () => {
     const mockMailer = { sendWelcome: async (email: string) => { sent.push(email); } };
 
     const emailQueue = IgniterQueue.create("email")
+      .withContext<{ mailer: typeof mockMailer }>()
       .addJob("sendWelcome", {
         input: z.object({ email: z.string().email() }),
         handler: async ({ input, context }) => {
@@ -1144,7 +1210,7 @@ const importQueue = IgniterQueue.create("imports")
         await context.db.importRow(input.tenantId, rows[i]);
         if (i % 100 === 0) {
           await job.stream.emit("import.row.processed", { row: i, total });
-          await job.updateProgress?.(Math.round((i / total) * 100));
+          await job.updateProgress(Math.round((i / total) * 100));
         }
       }
       await job.stream.emit("import.complete", { rows: total, duration: Date.now() - start });
@@ -1310,6 +1376,7 @@ const queue = IgniterQueue.create(name);
 ```typescript
 class IgniterQueueBuilder<TContext, TJobs, TCron, TName> {
   static create<TName extends string>(name: TName): IgniterQueueBuilder<unknown>;
+  withContext<TNewContext>(): IgniterQueueBuilder<TNewContext, {}, {}, TName>; // before adding jobs
   
   addJob<TJobName, TInput, TResult, TStreamEvents>(
     jobName: TJobName,
@@ -1338,7 +1405,9 @@ class IgniterQueueBuilder<TContext, TJobs, TCron, TName> {
 | `jobs.<queue>` | `list(filter?)` | `Promise<IgniterJobSearchResult[]>` |
 | `jobs.<queue>` | `subscribe(handler)` | `Promise<() => Promise<void>>` |
 | `jobs` | `subscribe(handler)` | `Promise<() => Promise<void>>` |
-| `jobs` | `search(target, filter)` | `Promise<unknown[]>` |
+| `jobs` | `search("jobs", { queue?, status?, limit?, offset? })` | `Promise<IgniterJobSearchResult[]>` |
+| `jobs` | `search("queues", { name?, isPaused? })` | `Promise<IgniterJobsQueueInfo[]>` |
+| `jobs` | `search("workers", { queue?, isRunning? })` | `Promise<IgniterJobsWorkerHandle[]>` |
 | `jobs` | `shutdown()` | `Promise<void>` |
 | `jobs` | `scope(type, id, tags?)` | `IgniterJobsRuntime` |
 
@@ -1364,7 +1433,7 @@ class IgniterQueueBuilder<TContext, TJobs, TCron, TName> {
 
 ```typescript
 {
-  retrieve(): Promise<IgniterJobSearchResult | null>;
+  retrieve(): Promise<IgniterJobSearchResult<TResult, TInput> | null>;
   retry(): Promise<void>;
   remove(): Promise<void>;
   promote(): Promise<void>;
@@ -1421,7 +1490,7 @@ interface IgniterJobsWorkerHandle {
 ```typescript
 interface IgniterJobDefinition<TContext, TInput, TResult, TStreamEvents> {
   input?: TInput;                           // Schema for input validation
-  output?: IgniterJobsSchema;                // Schema for output validation
+  output?: IgniterJobsSchema;                // Documents the result, not validated
   queue?: string;                            // Optional child queue override
   stream?: IgniterJobsJobStreamDefinition;   // Stream configuration
   handler: (ctx: IgniterJobsExecutionContext) => Promise<TResult> | TResult;
@@ -1435,10 +1504,10 @@ interface IgniterJobDefinition<TContext, TInput, TResult, TStreamEvents> {
   priority?: number;
   delay?: number;
   attempts?: number;
+  backoff?: number | { type: "fixed" | "exponential"; delay: number };
   removeOnComplete?: boolean | number;
   removeOnFail?: boolean | number;
   metadata?: Record<string, unknown>;
-  limiter?: IgniterJobsLimiter;
 }
 ```
 
@@ -1475,6 +1544,7 @@ import Redis from "ioredis";
 const redis = new Redis(process.env.REDIS_URL!);
 
 const emailQueue = IgniterQueue.create("email")
+  .withContext<{ resend: Resend }>()
   .addJob("sendWelcome", {
     input: z.object({ email: z.string().email() }),
     handler: async ({ input, context }) => {
@@ -1486,7 +1556,7 @@ const emailQueue = IgniterQueue.create("email")
 export const jobs = IgniterJobs.create()
   .withAdapter(IgniterJobsBullMQAdapter.create({ redis }))
   .withService("nextjs-app")
-  .withEnvironment(process.env.NODE_ENV)
+  .withEnvironment(process.env.NODE_ENV ?? "development")
   .withContext(async () => ({ resend }))
   .addQueue(emailQueue)
   .build();

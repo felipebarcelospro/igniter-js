@@ -9,7 +9,8 @@
  *
  * @example
  * ```typescript
- * import { IgniterJobs, IgniterJobsMemoryAdapter } from '@igniter-js/jobs'
+ * import { IgniterJobs, IgniterQueue } from '@igniter-js/jobs'
+ * import { IgniterJobsMemoryAdapter } from '@igniter-js/jobs/adapters/mock'
  * import { z } from 'zod'
  *
  * const emailQueue = IgniterQueue.create('email')
@@ -47,7 +48,7 @@ import type {
 import type {
   IgniterCronDefinition,
   IgniterJobDefinition,
-  IgniterJobStatus,
+  IgniterJobSearchResult,
   IgniterJobsDispatchParams,
   IgniterJobsExecutionContext,
   IgniterJobsHookContext,
@@ -62,7 +63,13 @@ import type {
   IgniterJobsScopeEntry,
   IgniterJobsScopeOptions,
 } from "../types/scope";
-import type { IgniterJobsQueue } from "../types/queue";
+import type {
+  IgniterJobsQueue,
+  IgniterJobsQueueCleanOptions,
+  IgniterJobsSearchJobsFilter,
+  IgniterJobsSearchQueuesFilter,
+  IgniterJobsSearchWorkersFilter,
+} from "../types/queue";
 import type {
   IgniterJobsExecutionStreamEmitter,
   IgniterJobsInferJobStreamEvent,
@@ -76,15 +83,50 @@ import { IgniterWorkerBuilder } from "../builders/worker.builder";
 import { IgniterJobsError } from "../errors";
 import { IgniterJobsPrefix } from "../utils/prefix";
 import { IgniterJobsEventsUtils } from "../utils/events.utils";
+import { IgniterJobsBackoffUtils } from "../utils/backoff";
 import { IgniterJobsScopeUtils } from "../utils/scope";
+import { IgniterJobsTelemetryUtils } from "../utils/telemetry";
 import { IgniterJobsValidationUtils } from "../utils/validation";
 
+/** Queue registered on an adapter, with the definitions handed to it. */
+type QueueRegistration = {
+  queue: IgniterJobsQueue<any, any, any>;
+  definitions: Map<string, object>;
+};
+
 /**
- * WeakSet to track which adapters have already been registered.
- * This ensures that scoped instances don't re-register jobs.
+ * Queues already registered on each adapter, so that scoped instances don't
+ * register them again and several instances can share one adapter.
  * @internal
  */
-const registeredAdapters = new WeakSet<IgniterJobsAdapter>();
+const registeredQueues = new WeakMap<
+  IgniterJobsAdapter,
+  Map<string, QueueRegistration>
+>();
+
+/**
+ * Context of each running attempt, shared by its handler and hooks.
+ * @internal
+ */
+const executionContexts = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * Validated input of each running attempt, shared by its handler and hooks.
+ * @internal
+ */
+const validatedInputs = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * Stops the startup of the workers of `withAutoStartWorker()`, by config.
+ * @internal
+ */
+const autoStartCancellers = new WeakMap<object, () => Promise<void>>();
+
+/** Longest wait between attempts to auto-start a worker. */
+const MAX_AUTO_START_DELAY_MS = 30_000;
+
+/** Page size used when filtering jobs by scope. */
+const SCOPED_SEARCH_PAGE_SIZE = 100;
 
 /**
  * Main IgniterJobsManager class providing background job processing operations.
@@ -177,9 +219,10 @@ export class IgniterJobsManager<
     handler: IgniterJobsEventHandler,
   ): Promise<() => Promise<void>> {
     const channel = this.buildEventsChannel();
-    return this.adapter.subscribeEvent(channel, async (payload: unknown) => {
-      await handler(payload as IgniterJobsEvent);
-    });
+    return this.adapter.subscribeEvent(
+      channel,
+      this.createEventListener(handler),
+    );
   }
 
   /**
@@ -197,11 +240,13 @@ export class IgniterJobsManager<
    */
   public async search(
     target: "jobs" | "queues" | "workers",
-    filter: Record<string, unknown>,
+    filter: IgniterJobsSearchJobsFilter &
+      IgniterJobsSearchQueuesFilter &
+      IgniterJobsSearchWorkersFilter = {},
   ): Promise<unknown[]> {
     switch (target) {
       case "jobs":
-        return this.adapter.searchJobs(filter);
+        return this.searchJobs(filter);
       case "queues":
         return this.adapter.searchQueues(filter);
       case "workers":
@@ -222,7 +267,72 @@ export class IgniterJobsManager<
    * ```
    */
   public async shutdown(): Promise<void> {
+    await autoStartCancellers.get(this.config)?.();
+    const workers = this.telemetry
+      ? Array.from(this.adapter.getWorkers().values()).filter(
+          (worker) => !worker.isClosed(),
+        )
+      : [];
     await this.adapter.shutdown();
+    for (const worker of workers) {
+      await IgniterJobsTelemetryUtils.emitWorkerStopped(this.telemetry, worker);
+    }
+  }
+
+  /**
+   * Starts the worker configured with `withAutoStartWorker()`, in background.
+   * Throws right away when the configuration names an unknown queue, and keeps
+   * trying while the backend is unavailable.
+   *
+   * @internal
+   */
+  public startConfiguredWorker(): void {
+    const config = this.config.autoStartWorker;
+    if (!config) return;
+
+    let builder = this.worker.create();
+    for (const queue of config.queues) builder = builder.addQueue(queue as any);
+    if (config.concurrency !== undefined) {
+      builder = builder.withConcurrency(config.concurrency);
+    }
+    if (config.limiter) builder = builder.withLimiter(config.limiter);
+
+    let isCancelled = false;
+    let wake = () => {};
+
+    const start = async () => {
+      for (let delay = 1_000; !isCancelled; delay *= 2) {
+        try {
+          await builder.start();
+          return;
+        } catch (error) {
+          // Nobody awaits this worker, so a silent failure would go unnoticed.
+          const message = "[igniter.jobs] Could not auto-start the worker";
+          if (this.config.logger) this.config.logger.error(message, error);
+          else console.error(message, error);
+          // Trying again only helps when the backend is unavailable
+          if (error instanceof IgniterJobsError) return;
+        }
+        if (isCancelled) return;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(
+            resolve,
+            Math.min(delay, MAX_AUTO_START_DELAY_MS),
+          );
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    };
+
+    const started = start();
+    autoStartCancellers.set(this.config, () => {
+      isCancelled = true;
+      wake();
+      return started;
+    });
   }
 
   /**
@@ -246,6 +356,7 @@ export class IgniterJobsManager<
           adapter: this.adapter,
           allowedQueues: Object.keys(this.config.queues) as any,
           state: this.config.workerDefaults,
+          telemetry: this.telemetry,
         }),
     };
   }
@@ -297,43 +408,69 @@ export class IgniterJobsManager<
 
   /**
    * Ensures all jobs and crons are registered with the adapter.
-   * Uses a shared WeakSet to prevent duplicate registration across scoped instances.
+   * Queues already registered on the same adapter are skipped or updated.
    * @internal
    */
   private ensureRegistered(): void {
-    if (registeredAdapters.has(this.adapter)) return;
+    const registered =
+      registeredQueues.get(this.adapter) ??
+      new Map<string, QueueRegistration>();
+    registeredQueues.set(this.adapter, registered);
 
     for (const [queueName, queue] of Object.entries(
       this.config.queues as Record<string, IgniterJobsQueue<any, any, any>>,
     )) {
-      // Register jobs
+      const existing = registered.get(queueName);
+      if (existing?.queue === queue) continue;
+      const definitions = existing?.definitions ?? new Map<string, object>();
+      registered.set(queueName, { queue, definitions });
+
+      // Adapters accept each name once. When a queue is defined again, as hot
+      // reload does with an adapter kept in `globalThis`, the definition they
+      // hold is updated in place so that new handlers take effect.
+      const register = <TDefinition extends object>(
+        name: string,
+        definition: TDefinition,
+        add: (definition: TDefinition) => void,
+      ) => {
+        const current = definitions.get(name);
+        if (!current) {
+          definitions.set(name, definition);
+          add(definition);
+          return;
+        }
+        for (const key of Object.keys(current)) {
+          delete (current as Record<string, unknown>)[key];
+        }
+        Object.assign(current, definition);
+      };
+
       for (const [jobName, def] of Object.entries(
         queue.jobs as Record<string, IgniterJobDefinition<any, any, any, any>>,
       )) {
-        this.adapter.registerJob(
-          queueName,
-          jobName,
+        register(
+          `job:${jobName}`,
           this.wrapJobDefinition(
             queueName,
             jobName,
             this.getEffectiveJobDefinition(queueName, jobName, def),
           ),
+          (definition) =>
+            this.adapter.registerJob(queueName, jobName, definition),
         );
       }
 
-      // Register crons
       for (const [cronName, cron] of Object.entries(
         queue.crons as Record<string, IgniterCronDefinition<any, any>>,
       )) {
-        this.adapter.registerCron(
-          queueName,
-          cronName,
+        register(
+          `cron:${cronName}`,
           this.wrapCronDefinition(queueName, cronName, cron),
+          (definition) =>
+            this.adapter.registerCron(queueName, cronName, definition),
         );
       }
     }
-
-    registeredAdapters.add(this.adapter);
   }
 
   // ---------------------------------------------------------------------------
@@ -353,38 +490,52 @@ export class IgniterJobsManager<
     const self = this;
 
     const queueAccessor: Record<string, unknown> = {
-      async list(filter?: {
-        status?: IgniterJobStatus[];
-        limit?: number;
-        offset?: number;
-      }) {
-        return self.adapter.queues.getJobs(queueName, filter);
+      async list(filter?: Omit<IgniterJobsSearchJobsFilter, "queue">) {
+        return self.searchJobs({ ...filter, queue: queueName });
       },
 
       get() {
         return {
           retrieve: () => self.adapter.getQueueInfo(queueName),
-          pause: () => self.adapter.pauseQueue(queueName),
-          resume: () => self.adapter.resumeQueue(queueName),
-          drain: () => self.adapter.drainQueue(queueName),
-          clean: (options: any) => self.adapter.cleanQueue(queueName, options),
-          obliterate: (options?: { force?: boolean }) =>
-            self.adapter.obliterateQueue(queueName, options),
+          pause: async () => {
+            await self.adapter.pauseQueue(queueName);
+            self.emitQueueTelemetry("paused", queueName);
+          },
+          resume: async () => {
+            await self.adapter.resumeQueue(queueName);
+            self.emitQueueTelemetry("resumed", queueName);
+          },
+          drain: async () => {
+            const count = await self.adapter.drainQueue(queueName);
+            self.emitQueueTelemetry("drained", queueName, {
+              "ctx.queue.drained.count": count,
+            });
+            return count;
+          },
+          clean: async (options: IgniterJobsQueueCleanOptions) => {
+            const count = await self.adapter.cleanQueue(queueName, options);
+            self.emitQueueTelemetry("cleaned", queueName, {
+              "ctx.queue.cleaned.count": count,
+              "ctx.queue.cleaned.status": [options.status].flat().join(","),
+            });
+            return count;
+          },
+          obliterate: async (options?: { force?: boolean }) => {
+            await self.adapter.obliterateQueue(queueName, options);
+            self.emitQueueTelemetry("obliterated", queueName, {
+              "ctx.queue.obliterated.force": options?.force ?? false,
+            });
+          },
           retryAll: () => self.adapter.retryAllInQueue(queueName),
         };
       },
 
       async subscribe(handler: IgniterJobsEventHandler) {
         const channel = self.buildEventsChannel();
-        return self.adapter.subscribeEvent(channel, async (event: unknown) => {
-          const typed = event as IgniterJobsEvent;
-          if (
-            typeof typed?.type === "string" &&
-            typed.type.startsWith(`${queueName}:`)
-          ) {
-            await handler(typed);
-          }
-        });
+        return self.adapter.subscribeEvent(
+          channel,
+          self.createEventListener(handler, `${queueName}:`),
+        );
       },
 
       jobs: {},
@@ -408,7 +559,7 @@ export class IgniterJobsManager<
     const self = this;
 
     return {
-      async dispatch(params: IgniterJobsDispatchParams<any>) {
+      async dispatch(params: IgniterJobsDispatchParams<any> = {}) {
         return self.dispatchJob(queueName, jobName, params);
       },
 
@@ -418,39 +569,63 @@ export class IgniterJobsManager<
 
       get(id: string) {
         return {
-          retrieve: () => self.adapter.getJob(id, queueName),
-          retry: () => self.adapter.retryJob(id, queueName),
-          remove: () => self.adapter.removeJob(id, queueName),
-          promote: () => self.adapter.promoteJob(id, queueName),
-          move: (state: "failed", reason: string) => {
-            if (state !== "failed") return Promise.resolve();
-            return self.adapter.moveJobToFailed(id, reason, queueName);
+          retrieve: () => self.findJob(id, queueName),
+          retry: async () => {
+            await self.assertJobAccess(id, queueName);
+            await self.adapter.retryJob(id, queueName);
           },
-          state: () => self.adapter.getJobState(id, queueName),
-          progress: () => self.adapter.getJobProgress(id, queueName),
-          logs: () => self.adapter.getJobLogs(id, queueName),
+          remove: async () => {
+            await self.assertJobAccess(id, queueName);
+            await self.adapter.removeJob(id, queueName);
+          },
+          promote: async () => {
+            await self.assertJobAccess(id, queueName);
+            await self.adapter.promoteJob(id, queueName);
+          },
+          move: async (state: "failed", reason: string) => {
+            if (state !== "failed") return;
+            await self.assertJobAccess(id, queueName);
+            await self.adapter.moveJobToFailed(id, reason, queueName);
+          },
+          state: async () =>
+            (await self.hasJobAccess(id, queueName))
+              ? self.adapter.getJobState(id, queueName)
+              : null,
+          progress: async () =>
+            (await self.hasJobAccess(id, queueName))
+              ? self.adapter.getJobProgress(id, queueName)
+              : 0,
+          logs: async () =>
+            (await self.hasJobAccess(id, queueName))
+              ? self.adapter.getJobLogs(id, queueName)
+              : [],
           stream: () => self.createJobStreamAccessor(queueName, jobName, id),
         };
       },
 
       many(ids: string[]) {
         return {
-          retry: () => self.adapter.retryManyJobs(ids, queueName),
-          remove: () => self.adapter.removeManyJobs(ids, queueName),
+          retry: async () => {
+            await Promise.all(
+              ids.map((id) => self.assertJobAccess(id, queueName)),
+            );
+            await self.adapter.retryManyJobs(ids, queueName);
+          },
+          remove: async () => {
+            await Promise.all(
+              ids.map((id) => self.assertJobAccess(id, queueName)),
+            );
+            await self.adapter.removeManyJobs(ids, queueName);
+          },
         };
       },
 
       async subscribe(handler: IgniterJobsEventHandler) {
         const channel = self.buildEventsChannel();
-        return self.adapter.subscribeEvent(channel, async (event: unknown) => {
-          const typed = event as IgniterJobsEvent;
-          if (
-            typeof typed?.type === "string" &&
-            typed.type.startsWith(`${queueName}:${jobName}:`)
-          ) {
-            await handler(typed);
-          }
-        });
+        return self.adapter.subscribeEvent(
+          channel,
+          self.createEventListener(handler, `${queueName}:${jobName}:`),
+        );
       },
     };
   }
@@ -486,10 +661,11 @@ export class IgniterJobsManager<
     );
 
     // Dispatch to adapter
+    const invocation = this.withInvokeDefaults(definition, params);
     const jobId = await this.adapter.dispatch({
       queue: queueName,
       jobName,
-      ...params,
+      ...invocation,
       scope,
       metadata,
     });
@@ -508,8 +684,8 @@ export class IgniterJobsManager<
       "ctx.job.id": jobId,
       "ctx.job.name": jobName,
       "ctx.job.queue": queueName,
-      "ctx.job.priority": (params as any).priority ?? null,
-      "ctx.job.delay": (params as any).delay ?? null,
+      "ctx.job.priority": invocation.priority ?? null,
+      "ctx.job.delay": invocation.delay ?? null,
     });
 
     return jobId;
@@ -541,11 +717,16 @@ export class IgniterJobsManager<
       scope,
     );
 
+    // A delay set on the definition makes no sense for an explicit schedule
+    const { delay: _delay, ...scheduleDefaults } = definition ?? {};
+    const isExplicit = params.at || params.cron || params.every;
+    const defaults = isExplicit ? scheduleDefaults : definition;
+
     // Schedule via adapter
     const jobId = await this.adapter.schedule({
       queue: queueName,
       jobName,
-      ...params,
+      ...this.withInvokeDefaults(defaults, params),
       scope,
       metadata,
     } as any);
@@ -565,7 +746,7 @@ export class IgniterJobsManager<
       "ctx.job.name": jobName,
       "ctx.job.queue": queueName,
       "ctx.job.scheduledAt": params.at?.toISOString() ?? null,
-      "ctx.job.cron": (params as any).cron ?? null,
+      "ctx.job.cron": params.cron ?? null,
     });
 
     return jobId;
@@ -596,174 +777,54 @@ export class IgniterJobsManager<
           jobName,
         );
 
-        // Validate input if schema exists
-        if (definition.input) {
-          const validated = await IgniterJobsValidationUtils.validateInput(
-            definition.input as any,
-            enhanced.input,
-          );
-          (enhanced as any).input = validated;
-        }
-
-        return definition.handler(enhanced);
+        const input = await self.getValidatedInput(ctx, definition);
+        return definition.handler({ ...enhanced, input });
       },
 
+      // Events and telemetry come first and never depend on the user context, so
+      // they are reported even when the context factory or a hook fails.
       onStart: async (ctx: IgniterJobsHookContext<any, any>) => {
-        const enhanced = await self.buildExecutionContext(
-          ctx as any,
-          queueName,
-          jobName,
-        );
-
-        // Publish lifecycle event
-        await self.publishJobEvent(
-          queueName,
-          jobName,
-          "started",
-          {
-            jobId: enhanced.job.id,
-            jobName,
-            queue: queueName,
-            attemptsMade: enhanced.job.attemptsMade,
-            startedAt: new Date().toISOString(),
-          },
-          (enhanced as any).scope,
-        );
-
-        // Emit telemetry
-        self.emitTelemetry("igniter.jobs.job.started", {
-          "ctx.job.id": enhanced.job.id,
-          "ctx.job.name": jobName,
-          "ctx.job.queue": queueName,
-          "ctx.job.attempt": enhanced.job.attemptsMade,
-          "ctx.job.maxAttempts": definition.attempts ?? 3,
-        });
-
-        await definition.onStart?.(enhanced as any);
+        await self.reportStarted(queueName, jobName, ctx, definition.attempts);
+        await self.runHook(queueName, jobName, ctx, definition, "onStart");
       },
 
       onSuccess: async (ctx: any) => {
-        const enhanced = await self.buildExecutionContext(
-          ctx as any,
-          queueName,
-          jobName,
-        );
-        const duration = ctx.duration ?? ctx.executionTime ?? 0;
-
-        // Publish lifecycle event
-        await self.publishJobEvent(
-          queueName,
-          jobName,
-          "completed",
-          {
-            jobId: enhanced.job.id,
-            jobName,
-            queue: queueName,
-            result: ctx.result,
-            duration,
-            completedAt: new Date().toISOString(),
-          },
-          (enhanced as any).scope,
-        );
-
-        // Emit telemetry
-        self.emitTelemetry("igniter.jobs.job.completed", {
-          "ctx.job.id": enhanced.job.id,
-          "ctx.job.name": jobName,
-          "ctx.job.queue": queueName,
-          "ctx.job.duration": typeof duration === "number" ? duration : 0,
-        });
-
-        await definition.onSuccess?.(enhanced as any);
+        await self.reportCompleted(queueName, jobName, ctx);
+        await self.runHook(queueName, jobName, ctx, definition, "onSuccess");
       },
 
       onFailure: async (ctx: any) => {
-        const enhanced = await self.buildExecutionContext(
-          ctx as any,
-          queueName,
-          jobName,
-        );
-        const duration = ctx.duration ?? ctx.executionTime ?? 0;
-        const isFinalAttempt = Boolean(ctx.isFinalAttempt);
-        const errorMessage = ctx.error?.message ?? String(ctx.error);
-        const errorCode = ctx.error?.code;
-        const maxAttempts = definition.attempts ?? 3;
+        await self.reportFailed(queueName, jobName, ctx, definition);
+        await self.runHook(queueName, jobName, ctx, definition, "onFailure");
+      },
 
-        // Publish lifecycle event
+      onProgress: async (ctx: any) => {
+        const progress = ctx.progress ?? 0;
+        const message = ctx.message;
+
         await self.publishJobEvent(
           queueName,
           jobName,
-          "failed",
+          "progress",
           {
-            jobId: enhanced.job.id,
+            jobId: ctx.job.id,
             jobName,
             queue: queueName,
-            error: { message: errorMessage },
-            attemptsMade: enhanced.job.attemptsMade,
-            isFinalAttempt,
-            duration,
-            failedAt: new Date().toISOString(),
+            progress,
+            message,
+            timestamp: new Date().toISOString(),
           },
-          (enhanced as any).scope,
+          self.resolveExecutionScope(ctx),
         );
-
-        // Emit telemetry
-        self.emitTelemetry(
-          "igniter.jobs.job.failed",
-          {
-            "ctx.job.id": enhanced.job.id,
-            "ctx.job.name": jobName,
-            "ctx.job.queue": queueName,
-            "ctx.job.error.message": errorMessage,
-            "ctx.job.error.code": errorCode ?? null,
-            "ctx.job.attempt": enhanced.job.attemptsMade,
-            "ctx.job.maxAttempts": maxAttempts,
-            "ctx.job.isFinalAttempt": isFinalAttempt,
-          },
-          "error",
-        );
-
-        await definition.onFailure?.(enhanced as any);
+        self.emitTelemetry("igniter.jobs.job.progress", {
+          "ctx.job.id": ctx.job.id,
+          "ctx.job.name": jobName,
+          "ctx.job.queue": queueName,
+          "ctx.job.progress": typeof progress === "number" ? progress : 0,
+          "ctx.job.progress.message": message ?? null,
+        });
+        await self.runHook(queueName, jobName, ctx, definition, "onProgress");
       },
-
-      onProgress: definition.onProgress
-        ? async (ctx: any) => {
-            const enhanced = await self.buildExecutionContext(
-              ctx as any,
-              queueName,
-              jobName,
-            );
-            const progress = ctx.progress ?? 0;
-            const message = ctx.message;
-
-            // Publish lifecycle event
-            await self.publishJobEvent(
-              queueName,
-              jobName,
-              "progress",
-              {
-                jobId: enhanced.job.id,
-                jobName,
-                queue: queueName,
-                progress,
-                message,
-                timestamp: new Date().toISOString(),
-              },
-              (enhanced as any).scope,
-            );
-
-            // Emit telemetry
-            self.emitTelemetry("igniter.jobs.job.progress", {
-              "ctx.job.id": enhanced.job.id,
-              "ctx.job.name": jobName,
-              "ctx.job.queue": queueName,
-              "ctx.job.progress": typeof progress === "number" ? progress : 0,
-              "ctx.job.progress.message": message ?? null,
-            });
-
-            await definition.onProgress?.(enhanced as any);
-          }
-        : undefined,
     };
   }
 
@@ -782,61 +843,31 @@ export class IgniterJobsManager<
       ...definition,
 
       handler: async (ctx: any) => {
-        const enhanced = await self.buildCronExecutionContext(
-          ctx,
-          queueName,
-          cronName,
-        );
-
-        // Publish started event
-        await self.publishJobEvent(
-          queueName,
-          cronName,
-          "started",
-          {
-            jobId: enhanced.job?.id,
-            jobName: cronName,
-            queue: queueName,
-            startedAt: new Date().toISOString(),
-          },
-          (enhanced as any).scope,
-        );
+        const startedAt = Date.now();
+        await self.reportStarted(queueName, cronName, ctx);
 
         try {
-          const result = await definition.handler(enhanced as any);
-
-          // Publish completed event
-          await self.publishJobEvent(
-            queueName,
-            cronName,
-            "completed",
-            {
-              jobId: enhanced.job?.id,
-              jobName: cronName,
-              queue: queueName,
-              result,
-              completedAt: new Date().toISOString(),
-            },
-            (enhanced as any).scope,
+          const result = await definition.handler(
+            (await self.buildCronExecutionContext(
+              ctx,
+              queueName,
+              cronName,
+            )) as any,
           );
-
+          await self.reportCompleted(queueName, cronName, {
+            ...ctx,
+            result,
+            duration: Date.now() - startedAt,
+          });
           return result;
         } catch (error) {
-          // Publish failed event
-          await self.publishJobEvent(
-            queueName,
-            cronName,
-            "failed",
-            {
-              jobId: enhanced.job?.id,
-              jobName: cronName,
-              queue: queueName,
-              error: { message: (error as any)?.message ?? String(error) },
-              failedAt: new Date().toISOString(),
-            },
-            (enhanced as any).scope,
-          );
-
+          await self.reportFailed(queueName, cronName, {
+            ...ctx,
+            error,
+            duration: Date.now() - startedAt,
+            isFinalAttempt:
+              ctx.job.attemptsMade + 1 >= (ctx.job.maxAttempts ?? 1),
+          });
           throw error;
         }
       },
@@ -844,8 +875,325 @@ export class IgniterJobsManager<
   }
 
   // ---------------------------------------------------------------------------
+  // Private Methods - Lifecycle Reporting
+  // ---------------------------------------------------------------------------
+
+  /** @internal */
+  private async reportStarted(
+    queueName: string,
+    jobName: string,
+    ctx: any,
+    attempts?: number,
+  ): Promise<void> {
+    await this.publishJobEvent(
+      queueName,
+      jobName,
+      "started",
+      {
+        jobId: ctx.job.id,
+        jobName,
+        queue: queueName,
+        attemptsMade: ctx.job.attemptsMade,
+        startedAt: new Date().toISOString(),
+      },
+      this.resolveExecutionScope(ctx),
+    );
+    this.emitTelemetry("igniter.jobs.job.started", {
+      "ctx.job.id": ctx.job.id,
+      "ctx.job.name": jobName,
+      "ctx.job.queue": queueName,
+      "ctx.job.attempt": ctx.job.attemptsMade,
+      "ctx.job.maxAttempts": ctx.job.maxAttempts ?? attempts ?? 3,
+    });
+  }
+
+  /** @internal */
+  private async reportCompleted(
+    queueName: string,
+    jobName: string,
+    ctx: any,
+  ): Promise<void> {
+    const duration = ctx.duration ?? 0;
+    await this.publishJobEvent(
+      queueName,
+      jobName,
+      "completed",
+      {
+        jobId: ctx.job.id,
+        jobName,
+        queue: queueName,
+        result: ctx.result,
+        duration,
+        completedAt: new Date().toISOString(),
+      },
+      this.resolveExecutionScope(ctx),
+    );
+    this.emitTelemetry("igniter.jobs.job.completed", {
+      "ctx.job.id": ctx.job.id,
+      "ctx.job.name": jobName,
+      "ctx.job.queue": queueName,
+      "ctx.job.duration": duration,
+    });
+  }
+
+  /** @internal */
+  private async reportFailed(
+    queueName: string,
+    jobName: string,
+    ctx: any,
+    definition?: IgniterJobDefinition<any, any, any, any>,
+  ): Promise<void> {
+    const isFinalAttempt = Boolean(ctx.isFinalAttempt);
+    const errorMessage = ctx.error?.message ?? String(ctx.error);
+    const maxAttempts = ctx.job.maxAttempts ?? definition?.attempts ?? 3;
+
+    await this.publishJobEvent(
+      queueName,
+      jobName,
+      "failed",
+      {
+        jobId: ctx.job.id,
+        jobName,
+        queue: queueName,
+        error: { message: errorMessage },
+        attemptsMade: ctx.job.attemptsMade,
+        isFinalAttempt,
+        duration: ctx.duration ?? 0,
+        failedAt: new Date().toISOString(),
+      },
+      this.resolveExecutionScope(ctx),
+    );
+    this.emitTelemetry(
+      "igniter.jobs.job.failed",
+      {
+        "ctx.job.id": ctx.job.id,
+        "ctx.job.name": jobName,
+        "ctx.job.queue": queueName,
+        "ctx.job.error.message": errorMessage,
+        "ctx.job.error.code": ctx.error?.code ?? null,
+        "ctx.job.attempt": ctx.job.attemptsMade,
+        "ctx.job.maxAttempts": maxAttempts,
+        "ctx.job.isFinalAttempt": isFinalAttempt,
+      },
+      "error",
+    );
+    if (isFinalAttempt) return;
+
+    const backoff = definition?.backoff;
+    this.emitTelemetry("igniter.jobs.job.retrying", {
+      "ctx.job.id": ctx.job.id,
+      "ctx.job.name": jobName,
+      "ctx.job.queue": queueName,
+      "ctx.job.attempt": ctx.job.attemptsMade,
+      "ctx.job.maxAttempts": maxAttempts,
+      ...(backoff !== undefined && {
+        "ctx.job.nextRetryDelay": IgniterJobsBackoffUtils.getDelay(
+          backoff,
+          ctx.job.attemptsMade + 1,
+        ),
+      }),
+    });
+  }
+
+  /**
+   * Runs a user hook. Failures are logged and never change the job outcome.
+   * @internal
+   */
+  private async runHook(
+    queueName: string,
+    jobName: string,
+    ctx: any,
+    definition: IgniterJobDefinition<any, any, any, any>,
+    name: "onStart" | "onSuccess" | "onFailure" | "onProgress",
+  ): Promise<void> {
+    const hook = definition[name];
+    if (!hook) return;
+    try {
+      const context = await this.buildExecutionContext(ctx, queueName, jobName);
+      // An invalid input fails the job, and `onFailure` gets it as dispatched
+      const input = await this.getValidatedInput(ctx, definition).catch(
+        () => ctx.input,
+      );
+      await hook({ ...context, input } as never);
+    } catch (error) {
+      this.logError(`Hook of job "${queueName}.${jobName}" failed`, error);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Private Methods - Helpers
   // ---------------------------------------------------------------------------
+
+  /**
+   * Creates the user context once per attempt. Adapters pass the same `job`
+   * object to the handler and hooks of an attempt.
+   * @internal
+   */
+  private getExecutionContext(job: object): Promise<unknown> {
+    const existing = executionContexts.get(job);
+    if (existing) return existing;
+
+    const created = (async () => this.config.contextFactory())();
+    executionContexts.set(job, created);
+    return created;
+  }
+
+  /**
+   * Validates the input once per attempt, so that the handler and hooks get the
+   * same value, with the defaults and transforms of the schema applied.
+   * @internal
+   */
+  private getValidatedInput(
+    ctx: { input: unknown; job: object },
+    definition: IgniterJobDefinition<any, any, any, any>,
+  ): Promise<unknown> {
+    const existing = validatedInputs.get(ctx.job);
+    if (existing) return existing;
+
+    const validated = (async () =>
+      definition.input
+        ? IgniterJobsValidationUtils.validateInput(definition.input, ctx.input)
+        : ctx.input)();
+    validatedInputs.set(ctx.job, validated);
+    return validated;
+  }
+
+  /** @internal */
+  private resolveExecutionScope(ctx: {
+    scope?: IgniterJobsScopeEntry;
+    job: { metadata?: Record<string, unknown> };
+  }): IgniterJobsScopeEntry | undefined {
+    return (
+      ctx.scope ??
+      IgniterJobsScopeUtils.extractScopeFromMetadata(ctx.job.metadata)
+    );
+  }
+
+  /**
+   * Fills dispatch options left undefined with the ones from the definition.
+   * @internal
+   */
+  private withInvokeDefaults<TParams extends IgniterJobsDispatchParams<any>>(
+    definition: Partial<IgniterJobDefinition<any, any, any, any>> | undefined,
+    params: TParams,
+  ): TParams {
+    return {
+      ...params,
+      attempts: params.attempts ?? definition?.attempts,
+      backoff: params.backoff ?? definition?.backoff,
+      priority: params.priority ?? definition?.priority,
+      delay: params.delay ?? definition?.delay,
+      removeOnComplete: params.removeOnComplete ?? definition?.removeOnComplete,
+      removeOnFail: params.removeOnFail ?? definition?.removeOnFail,
+    };
+  }
+
+  /**
+   * Whether data with the given scope is visible to this instance. Unscoped
+   * instances see everything.
+   * @internal
+   */
+  private isScopeVisible(scope: IgniterJobsScopeEntry | undefined): boolean {
+    if (!this.scopeEntry) return true;
+    return (
+      scope?.type === this.scopeEntry.type &&
+      String(scope.id) === String(this.scopeEntry.id)
+    );
+  }
+
+  /** @internal */
+  private async findJob(
+    jobId: string,
+    queueName: string,
+  ): Promise<IgniterJobSearchResult | null> {
+    const job = await this.adapter.getJob(jobId, queueName);
+    return job && this.isJobVisible(job) ? job : null;
+  }
+
+  /** @internal */
+  private isJobVisible(job: IgniterJobSearchResult): boolean {
+    return this.isScopeVisible(
+      job.scope ?? IgniterJobsScopeUtils.extractScopeFromMetadata(job.metadata),
+    );
+  }
+
+  /** @internal */
+  private async hasJobAccess(
+    jobId: string,
+    queueName: string,
+  ): Promise<boolean> {
+    if (!this.scopeEntry) return true;
+    return Boolean(await this.findJob(jobId, queueName));
+  }
+
+  /**
+   * Jobs from other scopes are reported as missing, so ids don't leak.
+   * @internal
+   */
+  private async assertJobAccess(
+    jobId: string,
+    queueName: string,
+  ): Promise<void> {
+    if (await this.hasJobAccess(jobId, queueName)) return;
+    throw new IgniterJobsError({
+      code: "JOBS_NOT_FOUND",
+      message: `Job "${jobId}" not found in queue "${queueName}".`,
+    });
+  }
+
+  /**
+   * Searches jobs, restricted to the current scope when there is one.
+   * @internal
+   */
+  private async searchJobs(
+    filter: IgniterJobsSearchJobsFilter,
+  ): Promise<IgniterJobSearchResult[]> {
+    const normalized = {
+      ...filter,
+      status: filter.status ? [filter.status].flat() : undefined,
+    };
+    if (!this.scopeEntry) return this.adapter.searchJobs(normalized);
+
+    const offset = filter.offset ?? 0;
+    const end = offset + (filter.limit ?? 100);
+    const visible: IgniterJobSearchResult[] = [];
+
+    for (let page = 0; visible.length < end; page++) {
+      const jobs = await this.adapter.searchJobs({
+        ...normalized,
+        limit: SCOPED_SEARCH_PAGE_SIZE,
+        offset: page * SCOPED_SEARCH_PAGE_SIZE,
+      });
+      visible.push(...jobs.filter((job) => this.isJobVisible(job)));
+      if (jobs.length < SCOPED_SEARCH_PAGE_SIZE) break;
+    }
+    return visible.slice(offset, end);
+  }
+
+  /**
+   * Wraps an event handler: restores dates lost in serialization, filters by
+   * type and keeps handler failures away from the publisher.
+   * @internal
+   */
+  private createEventListener(
+    handler: IgniterJobsEventHandler,
+    typePrefix = "",
+  ): IgniterJobsEventHandler {
+    return async (event) => {
+      if (typeof event?.type !== "string") return;
+      if (!event.type.startsWith(typePrefix)) return;
+      try {
+        await handler({ ...event, timestamp: new Date(event.timestamp) });
+      } catch (error) {
+        this.logError(`Subscriber of "${event.type}" failed`, error);
+      }
+    };
+  }
+
+  /** @internal */
+  private logError(message: string, error: unknown): void {
+    this.config.logger?.error(`[igniter.jobs] ${message}`, error);
+  }
 
   /**
    * Builds the execution context for a job.
@@ -856,10 +1204,8 @@ export class IgniterJobsManager<
     queueName: string,
     jobName: string,
   ): Promise<IgniterJobsExecutionContext<any, any>> {
-    const realContext = await this.config.contextFactory();
-    const scope =
-      ctx.scope ??
-      IgniterJobsScopeUtils.extractScopeFromMetadata(ctx.job.metadata as any);
+    const realContext = await this.getExecutionContext(ctx.job);
+    const scope = this.resolveExecutionScope(ctx);
     const definition = this.getJobDefinition(queueName, jobName);
     const stream = this.createExecutionStreamEmitter(
       queueName,
@@ -886,12 +1232,8 @@ export class IgniterJobsManager<
     queueName: string,
     cronName: string,
   ): Promise<Omit<IgniterJobsExecutionContext<any, unknown>, "input">> {
-    const realContext = await this.config.contextFactory();
-    const scope =
-      (ctx as any).scope ??
-      IgniterJobsScopeUtils.extractScopeFromMetadata(
-        (ctx as any).job?.metadata,
-      );
+    const realContext = await this.getExecutionContext(ctx.job);
+    const scope = this.resolveExecutionScope(ctx);
 
     return {
       ...ctx,
@@ -989,13 +1331,21 @@ export class IgniterJobsManager<
           queue: queueName,
           jobId,
           handler: async (event) => {
-            const normalized = await this.normalizeStreamReadEvent(
-              queueName,
-              jobName,
-              event,
-              definition,
-            );
-            await handler(normalized as any);
+            if (!this.isScopeVisible(event.scope)) return;
+            try {
+              const normalized = await this.normalizeStreamReadEvent(
+                queueName,
+                jobName,
+                event,
+                definition,
+              );
+              await handler(normalized as any);
+            } catch (error) {
+              this.logError(
+                `Stream subscriber of "${queueName}.${jobName}" failed`,
+                error,
+              );
+            }
           },
         });
       },
@@ -1023,14 +1373,16 @@ export class IgniterJobsManager<
         return {
           ...result,
           items: await Promise.all(
-            result.items.map((event) =>
-              this.normalizeStreamReadEvent(
-                queueName,
-                jobName,
-                event,
-                definition,
+            result.items
+              .filter((event) => this.isScopeVisible(event.scope))
+              .map((event) =>
+                this.normalizeStreamReadEvent(
+                  queueName,
+                  jobName,
+                  event,
+                  definition,
+                ),
               ),
-            ),
           ),
         } as IgniterJobsJobStreamReadResult<
           IgniterJobsInferJobStreamEvent<any>
@@ -1119,7 +1471,7 @@ export class IgniterJobsManager<
     if (this.scopeEntry && paramsScope) {
       if (
         this.scopeEntry.type !== paramsScope.type ||
-        this.scopeEntry.id !== paramsScope.id
+        String(this.scopeEntry.id) !== String(paramsScope.id)
       ) {
         throw new IgniterJobsError({
           code: "JOBS_CONFIGURATION_INVALID",
@@ -1149,7 +1501,8 @@ export class IgniterJobsManager<
   }
 
   /**
-   * Publishes a job lifecycle event.
+   * Publishes a job lifecycle event. Best effort: a job that was already
+   * enqueued or processed must not fail because of its notification.
    * @internal
    */
   private async publishJobEvent(
@@ -1159,22 +1512,29 @@ export class IgniterJobsManager<
     data: Record<string, unknown>,
     scope?: IgniterJobsScopeEntry,
   ): Promise<void> {
-    await IgniterJobsEventsUtils.publishJobsEvent({
-      adapter: this.adapter,
-      service: this.config.service,
-      environment: this.config.environment,
-      scope,
-      event: {
-        type: IgniterJobsEventsUtils.buildJobEventType(
-          queueName,
-          jobName,
-          eventType,
-        ),
-        data,
-        timestamp: new Date(),
+    try {
+      await IgniterJobsEventsUtils.publishJobsEvent({
+        adapter: this.adapter,
+        service: this.config.service,
+        environment: this.config.environment,
         scope,
-      },
-    });
+        event: {
+          type: IgniterJobsEventsUtils.buildJobEventType(
+            queueName,
+            jobName,
+            eventType,
+          ),
+          data,
+          timestamp: new Date(),
+          scope,
+        },
+      });
+    } catch (error) {
+      this.logError(
+        `Could not publish "${queueName}:${jobName}:${eventType}"`,
+        error,
+      );
+    }
   }
 
   /**
@@ -1186,11 +1546,23 @@ export class IgniterJobsManager<
     attributes: Record<string, string | number | boolean | null>,
     level: "debug" | "info" | "error" = "info",
   ): void {
-    if (!this.telemetry) return;
-
-    this.telemetry.emit(eventName, {
-      attributes: attributes as any,
+    IgniterJobsTelemetryUtils.emitTelemetry(
+      this.telemetry,
+      eventName,
+      attributes,
       level,
+    );
+  }
+
+  /** @internal */
+  private emitQueueTelemetry(
+    event: string,
+    queueName: string,
+    attributes: Record<string, string | number | boolean> = {},
+  ): void {
+    this.emitTelemetry(`igniter.jobs.queue.${event}`, {
+      "ctx.queue.name": queueName,
+      ...attributes,
     });
   }
 }

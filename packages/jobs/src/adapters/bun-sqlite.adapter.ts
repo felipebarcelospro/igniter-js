@@ -30,6 +30,9 @@ import type {
   IgniterJobsQueueCleanOptions,
   IgniterJobsQueueInfo,
   IgniterJobsQueueManager,
+  IgniterJobsSearchJobsFilter,
+  IgniterJobsSearchQueuesFilter,
+  IgniterJobsSearchWorkersFilter,
   IgniterJobsWorkerBuilderConfig,
   IgniterJobsWorkerHandle,
   IgniterJobsWorkerMetrics,
@@ -37,6 +40,10 @@ import type {
 } from "../types";
 import { IgniterJobsIdGenerator } from "../utils/id-generator";
 import { IgniterJobsError } from "../errors";
+import {
+  IgniterJobsScheduleRulesUtils,
+  type IgniterJobsScheduleRules,
+} from "../utils/schedule-rules";
 import type {
   IgniterJobsJobStreamEvent,
   IgniterJobsJobStreamReadResult,
@@ -49,17 +56,7 @@ type JobsEnvelope = {
   input?: unknown;
   metadata?: Record<string, unknown>;
   scope?: IgniterJobsScopeEntry;
-  schedule?: {
-    skipWeekends?: boolean;
-    onlyBusinessHours?: boolean;
-    businessHours?: {
-      start: number;
-      end: number;
-      timezone?: string;
-    };
-    onlyWeekdays?: number[];
-    skipDates?: string[];
-  };
+  schedule?: IgniterJobsScheduleRules;
 };
 
 type QueueRuntime = {
@@ -105,15 +102,7 @@ type SQLiteDatabase = {
   close(): void;
 };
 
-const SUPPORTED_JOB_STATES = new Set([
-  "waiting",
-  "prioritized",
-  "delayed",
-  "active",
-  "completed",
-  "failed",
-  "paused",
-]);
+const DEFAULT_ATTEMPTS = 3;
 
 /**
  * Bun-native SQLite adapter for local, embedded, and desktop workloads.
@@ -144,6 +133,10 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   private readonly options: Required<IgniterJobsBunSQLiteAdapterOptions>;
   private bunqueueModulePromise: Promise<BunqueueClientModule> | null = null;
   private readonly queueRuntimes = new Map<string, QueueRuntime>();
+  private readonly openingQueues = new Map<
+    string,
+    Promise<BunqueueQueue<JobsEnvelope>>
+  >();
   private readonly workers = new Map<string, WorkerState>();
   private readonly subscribers = new Map<
     string,
@@ -162,6 +155,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     Map<string, IgniterJobDefinition<any, any, any>>
   >();
   private streamDatabasePromise: Promise<SQLiteDatabase> | null = null;
+  private readonly streamPolls = new Set<ReturnType<typeof setInterval>>();
+  private lastLiveEventId = 0;
   private readonly registeredCrons = new Map<
     string,
     Map<string, IgniterCronDefinition<any, any>>
@@ -184,6 +179,14 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     };
   }
 
+  /**
+   * Creates the adapter. Only runs inside Bun.
+   *
+   * @example
+   * ```typescript
+   * const adapter = IgniterJobsBunSQLiteAdapter.create({ path: './data/jobs.db' })
+   * ```
+   */
   public static create(
     options: IgniterJobsBunSQLiteAdapterOptions,
   ): IgniterJobsAdapter {
@@ -282,7 +285,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
           repeat: {
             pattern: params.cron,
             every: params.every,
-            limit: params.maxExecutions,
+            limit: this.toRepeatLimit(params.maxExecutions),
             tz: params.tz,
           },
         }),
@@ -350,6 +353,11 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   public async removeJob(jobId: string, queue?: string): Promise<void> {
     const job = await this.requireJob(jobId, queue);
     await job.remove();
+
+    const db = await this.getStreamDatabase();
+    db.prepare(
+      "DELETE FROM igniter_jobs_stream_events WHERE job_id = ? AND (? IS NULL OR queue = ?)",
+    ).run(jobId, queue ?? null, queue ?? null);
   }
 
   public async promoteJob(jobId: string, queue?: string): Promise<void> {
@@ -418,23 +426,11 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   public async pauseQueue(queue: string): Promise<void> {
     const queueClient = await this.getQueue(queue);
     queueClient.pause();
-    for (const worker of this.workers.values()) {
-      if (worker.workers.has(queue)) {
-        worker.paused = true;
-        worker.workers.get(queue)?.pause();
-      }
-    }
   }
 
   public async resumeQueue(queue: string): Promise<void> {
     const queueClient = await this.getQueue(queue);
     queueClient.resume();
-    for (const worker of this.workers.values()) {
-      if (worker.workers.has(queue)) {
-        worker.paused = false;
-        worker.workers.get(queue)?.resume();
-      }
-    }
   }
 
   public async drainQueue(queue: string): Promise<number> {
@@ -481,9 +477,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   ): Promise<void> {
     const queueClient = await this.getQueue(queue);
     queueClient.obliterate();
-    this.registeredJobs.delete(queue);
-    this.registeredCrons.delete(queue);
-    this.queueRuntimes.delete(queue);
+    this.markQueueCronsDirty(queue);
   }
 
   public async retryAllInQueue(queue: string): Promise<number> {
@@ -497,12 +491,13 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   }
 
   public async searchJobs(
-    filter: Record<string, unknown>,
+    filter: IgniterJobsSearchJobsFilter,
   ): Promise<IgniterJobSearchResult[]> {
-    const queueName = filter.queue as string | undefined;
-    const statuses = filter.status as IgniterJobStatus[] | undefined;
-    const limit = (filter.limit as number | undefined) ?? 100;
-    const offset = (filter.offset as number | undefined) ?? 0;
+    const queueName = filter.queue;
+    const status = filter.status;
+    const statuses = status ? [status].flat() : undefined;
+    const limit = filter.limit ?? 100;
+    const offset = filter.offset ?? 0;
 
     const queueNames = queueName ? [queueName] : await this.getAllQueueNames();
     const mappedStates = statuses?.flatMap((status) =>
@@ -529,11 +524,11 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   }
 
   public async searchQueues(
-    filter: Record<string, unknown>,
+    filter: IgniterJobsSearchQueuesFilter,
   ): Promise<IgniterJobsQueueInfo[]> {
     const queues = await this.listQueues();
-    const name = filter.name as string | undefined;
-    const isPaused = filter.isPaused as boolean | undefined;
+    const name = filter.name;
+    const isPaused = filter.isPaused;
 
     return queues
       .filter((queue) => (name ? queue.name.includes(name) : true))
@@ -543,10 +538,10 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   }
 
   public async searchWorkers(
-    filter: Record<string, unknown>,
+    filter: IgniterJobsSearchWorkersFilter,
   ): Promise<IgniterJobsWorkerHandle[]> {
-    const queue = filter.queue as string | undefined;
-    const isRunning = filter.isRunning as boolean | undefined;
+    const queue = filter.queue;
+    const isRunning = filter.isRunning;
 
     return Array.from(this.workers.values())
       .filter((worker) => (queue ? worker.queues.includes(queue) : true))
@@ -658,7 +653,9 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     params: IgniterJobsAdapterJobStreamWriteParams,
   ): Promise<string> {
     const key = this.getStreamKey(params.queue, params.jobId);
-    let eventId = String(Date.now());
+    // Live-only events have no row id. Ids must still grow, even within one ms.
+    this.lastLiveEventId = Math.max(Date.now(), this.lastLiveEventId + 1);
+    let eventId = String(this.lastLiveEventId);
 
     if (params.persistence?.enabled) {
       const db = await this.getStreamDatabase();
@@ -756,7 +753,15 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   ): Promise<() => Promise<void>> {
     const key = this.getStreamKey(params.queue, params.jobId);
     const set = this.streamSubscribers.get(key) ?? new Set();
-    let lastSeenId = 0;
+    // Only events emitted from now on: past ones are available in read().
+    const db = await this.getStreamDatabase();
+    const latest = db
+      .prepare<{ id: number | null }>(
+        "SELECT MAX(id) AS id FROM igniter_jobs_stream_events WHERE queue = ? AND job_id = ?",
+      )
+      .get(params.queue, params.jobId);
+    let lastSeenId = latest?.id ?? 0;
+    let isPolling = false;
 
     const wrappedHandler = async (
       event: IgniterJobsJobStreamEvent<string, unknown>,
@@ -771,6 +776,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     this.streamSubscribers.set(key, set);
 
     const poll = setInterval(async () => {
+      if (isPolling) return;
+      isPolling = true;
       try {
         const result = await this.readJobStream({
           queue: params.queue,
@@ -787,11 +794,15 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
         }
       } catch {
         // Ignore transient polling errors; live subscribers in the same process still receive events.
+      } finally {
+        isPolling = false;
       }
     }, 200);
+    this.streamPolls.add(poll);
 
     return async () => {
       clearInterval(poll);
+      this.streamPolls.delete(poll);
       const current = this.streamSubscribers.get(key);
       if (!current) return;
       current.delete(wrappedHandler);
@@ -800,7 +811,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   }
 
   public async shutdown(): Promise<void> {
-    for (const worker of this.workers.values()) {
+    for (const worker of [...this.workers.values()]) {
       await this.closeWorkerState(worker);
     }
     this.workers.clear();
@@ -811,6 +822,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     this.queueRuntimes.clear();
     this.subscribers.clear();
     this.streamSubscribers.clear();
+    for (const poll of this.streamPolls) clearInterval(poll);
+    this.streamPolls.clear();
 
     if (this.streamDatabasePromise) {
       const db = await this.streamDatabasePromise;
@@ -845,6 +858,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
         create: true,
       }) as SQLiteDatabase;
 
+      // The file is shared with bunqueue: wait for its writes, don't fail.
+      db.exec("PRAGMA busy_timeout = 5000;");
       db.exec(`
         CREATE TABLE IF NOT EXISTS igniter_jobs_stream_events (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -872,6 +887,19 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     const existing = this.queueRuntimes.get(queueName);
     if (existing) return existing.queue;
 
+    // Concurrent calls must share one client, or the extra ones never close.
+    const opening =
+      this.openingQueues.get(queueName) ??
+      this.openQueue(queueName).finally(() =>
+        this.openingQueues.delete(queueName),
+      );
+    this.openingQueues.set(queueName, opening);
+    return opening;
+  }
+
+  private async openQueue(
+    queueName: string,
+  ): Promise<BunqueueQueue<JobsEnvelope>> {
     const bunqueue = await this.loadBunqueue();
     await mkdir(dirname(this.options.path), { recursive: true });
     const queue = new bunqueue.Queue<JobsEnvelope>(queueName, {
@@ -917,6 +945,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
           pattern: definition.cron,
           limit: definition.maxExecutions,
           timezone: definition.tz,
+          startDate: definition.startDate,
+          endDate: definition.endDate,
         },
         {
           name: cronName,
@@ -952,31 +982,39 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
       input,
       metadata,
       scope,
-      schedule: scheduleSource
-        ? {
-            skipWeekends: scheduleSource.skipWeekends,
-            onlyBusinessHours: scheduleSource.onlyBusinessHours,
-            businessHours: scheduleSource.businessHours,
-            onlyWeekdays: scheduleSource.onlyWeekdays,
-            skipDates: scheduleSource.skipDates?.map((value) =>
-              value instanceof Date ? value.toISOString() : value,
-            ),
-          }
-        : undefined,
+      schedule:
+        scheduleSource &&
+        IgniterJobsScheduleRulesUtils.fromOptions(scheduleSource),
     };
+  }
+
+  /**
+   * bunqueue's `repeat.limit` counts the repetitions *after* the first run,
+   * while `maxExecutions` is the total number of runs. Job schedulers
+   * (`upsertJobScheduler`) already count total runs and must not use this.
+   */
+  private toRepeatLimit(maxExecutions?: number): number | undefined {
+    return maxExecutions === undefined
+      ? undefined
+      : Math.max(0, maxExecutions - 1);
   }
 
   private toJobOptions(
     params: IgniterJobsAdapterDispatchParams | IgniterJobsAdapterScheduleParams,
     overrides?: Partial<BunqueueJobOptions>,
   ): BunqueueJobOptions {
+    const definition = this.registeredJobs
+      .get(params.queue)
+      ?.get(params.jobName);
     return {
       jobId: params.jobId,
-      priority: params.priority,
-      delay: params.delay,
-      attempts: params.attempts,
-      removeOnComplete: params.removeOnComplete,
-      removeOnFail: params.removeOnFail,
+      priority: params.priority ?? definition?.priority,
+      delay: params.delay ?? definition?.delay,
+      attempts:
+        params.attempts ?? definition?.attempts ?? DEFAULT_ATTEMPTS,
+      backoff: params.backoff ?? definition?.backoff,
+      removeOnComplete: params.removeOnComplete ?? definition?.removeOnComplete,
+      removeOnFail: params.removeOnFail ?? definition?.removeOnFail,
       durable: this.options.durable,
       ...overrides,
     };
@@ -989,7 +1027,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   ): Promise<unknown> {
     const envelope = this.normalizeEnvelope(job.data);
 
-    if (!this.shouldExecuteScheduledJob(envelope.schedule, new Date())) {
+    if (!IgniterJobsScheduleRulesUtils.shouldRun(envelope.schedule)) {
       await this.writeLog(
         queueName,
         job.id,
@@ -1013,6 +1051,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     const registeredCron = this.registeredCrons.get(queueName)?.get(job.name);
     if (registeredCron) {
       return this.processRegisteredCron(
+        workerState,
         queueName,
         job,
         envelope,
@@ -1072,8 +1111,10 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
       const runtimeError =
         error instanceof Error ? error : new Error(String(error));
       const duration = Date.now() - startedAt.getTime();
-      const maxAttempts = definition.attempts ?? job.opts.attempts ?? 1;
-      const isFinalAttempt = job.attemptsMade >= maxAttempts;
+      // `attemptsMade` only counts attempts finished before the current one.
+      const isFinalAttempt =
+        runtimeError.name === "UnrecoverableError" ||
+        job.attemptsMade + 1 >= (job.opts.attempts ?? DEFAULT_ATTEMPTS);
       workerState.metrics.failed += 1;
 
       await this.writeLog(queueName, job.id, "error", runtimeError.message);
@@ -1092,11 +1133,13 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
   }
 
   private async processRegisteredCron(
+    workerState: WorkerState,
     queueName: string,
     job: BunqueueJob<JobsEnvelope>,
     envelope: JobsEnvelope,
     definition: IgniterCronDefinition<any, any>,
   ): Promise<unknown> {
+    const startedAt = Date.now();
     await this.writeLog(queueName, job.id, "info", "Cron execution started.");
 
     try {
@@ -1107,11 +1150,14 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
           name: job.name,
           queue: queueName,
           attemptsMade: job.attemptsMade,
+          maxAttempts: job.opts.attempts ?? DEFAULT_ATTEMPTS,
           createdAt: new Date(job.timestamp),
           metadata: envelope.metadata,
         },
         scope: envelope.scope,
       } as never);
+      workerState.metrics.processed += 1;
+      workerState.metrics.totalDuration += Date.now() - startedAt;
 
       await this.writeLog(
         queueName,
@@ -1123,6 +1169,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     } catch (error) {
       const runtimeError =
         error instanceof Error ? error : new Error(String(error));
+      workerState.metrics.failed += 1;
       await this.writeLog(queueName, job.id, "error", runtimeError.message);
       throw runtimeError;
     }
@@ -1142,6 +1189,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
         name: job.name,
         queue: queueName,
         attemptsMade: job.attemptsMade,
+        maxAttempts: job.opts.attempts ?? DEFAULT_ATTEMPTS,
         createdAt: new Date(job.timestamp),
         metadata: envelope.metadata,
         updateProgress: async (progress: number, message?: string) => {
@@ -1176,7 +1224,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
       workerState.activeJobs.add(job.id);
       await this.invokeHandler(() =>
         workerState.handlers?.onActive?.({
-          job: this.mapJobSync(job, queueName),
+          job: this.mapJobSync(job, queueName, "active"),
         }),
       );
     });
@@ -1207,13 +1255,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
       }
     });
 
-    worker.on("error", async (error) => {
-      await this.writeQueueLog(
-        queueName,
-        "error",
-        `Worker error: ${error.message}`,
-      );
-    });
+    // An "error" event without listeners would crash the process.
+    worker.on("error", () => {});
   }
 
   private toWorkerHandle(worker: WorkerState): IgniterJobsWorkerHandle {
@@ -1257,6 +1300,7 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
       Array.from(worker.workers.values()).map((runtime) => runtime.close()),
     );
     worker.workers.clear();
+    this.workers.delete(worker.id);
   }
 
   private async requireJob(
@@ -1441,34 +1485,13 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     return result;
   }
 
-  private shouldExecuteScheduledJob(
-    schedule: JobsEnvelope["schedule"],
-    now: Date,
-  ): boolean {
-    if (!schedule) return true;
-    const day = now.getDay();
-    const isoDate = now.toISOString().slice(0, 10);
-
-    if (schedule.skipWeekends && (day === 0 || day === 6)) return false;
-    if (schedule.onlyWeekdays?.length && !schedule.onlyWeekdays.includes(day))
-      return false;
-    if (schedule.skipDates?.some((value) => value.slice(0, 10) === isoDate))
-      return false;
-
-    if (schedule.onlyBusinessHours && schedule.businessHours) {
-      const hour = now.getHours();
-      return (
-        hour >= schedule.businessHours.start &&
-        hour < schedule.businessHours.end
-      );
-    }
-
-    return true;
-  }
-
   private parseLogEntry(entry: string): IgniterJobsJobLog {
+    // bunqueue returns every entry prefixed with its own level, e.g. "[info] ...".
+    const prefix = /^\[(info|warn|error)\] /.exec(entry);
+    const content = prefix ? entry.slice(prefix[0].length) : entry;
+
     try {
-      const parsed = JSON.parse(entry) as StructuredLog;
+      const parsed = JSON.parse(content) as StructuredLog;
       if (
         parsed &&
         typeof parsed.message === "string" &&
@@ -1489,8 +1512,8 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
 
     return {
       timestamp: new Date(),
-      level: "info",
-      message: entry,
+      level: (prefix?.[1] as StructuredLog["level"] | undefined) ?? "info",
+      message: content,
     };
   }
 
@@ -1500,21 +1523,16 @@ export class IgniterJobsBunSQLiteAdapter implements IgniterJobsAdapter {
     level: "info" | "warn" | "error",
     message: string,
   ): Promise<void> {
-    const queue = await this.getQueue(queueName);
-    await queue.addJobLog(
-      jobId,
-      JSON.stringify({ timestamp: new Date().toISOString(), level, message }),
-    );
-  }
-
-  private async writeQueueLog(
-    queueName: string,
-    level: "info" | "warn" | "error",
-    message: string,
-  ): Promise<void> {
-    void queueName;
-    void level;
-    void message;
+    // Best effort: a lost log line must not fail or repeat the job.
+    try {
+      const queue = await this.getQueue(queueName);
+      await queue.addJobLog(
+        jobId,
+        JSON.stringify({ timestamp: new Date().toISOString(), level, message }),
+      );
+    } catch {
+      // Intentionally ignored.
+    }
   }
 
   private async invokeHook(fn: () => Promise<void> | void): Promise<void> {

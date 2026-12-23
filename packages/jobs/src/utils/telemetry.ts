@@ -4,6 +4,7 @@
  */
 
 import type { IgniterJobsTelemetry } from "../types/events";
+import type { IgniterJobsWorkerHandle } from "../types/worker";
 
 /**
  * Static utility class for handling telemetry emissions.
@@ -23,7 +24,7 @@ export class IgniterJobsTelemetryUtils {
     telemetry: IgniterJobsTelemetry | undefined,
     eventName: string,
     attributes: Record<string, string | number | boolean | null>,
-    level: "info" | "error" = "info",
+    level: "debug" | "info" | "error" = "info",
   ): void {
     if (!telemetry) return;
 
@@ -32,5 +33,22 @@ export class IgniterJobsTelemetryUtils {
     } catch {
       // Silently ignore telemetry errors to avoid affecting job processing
     }
+  }
+
+  /**
+   * Emits the final metrics of a worker that was closed.
+   */
+  public static async emitWorkerStopped(
+    telemetry: IgniterJobsTelemetry | undefined,
+    worker: IgniterJobsWorkerHandle,
+  ): Promise<void> {
+    if (!telemetry) return;
+    const metrics = await worker.getMetrics();
+    this.emitTelemetry(telemetry, "igniter.jobs.worker.stopped", {
+      "ctx.worker.id": worker.id,
+      "ctx.worker.processed": metrics.processed,
+      "ctx.worker.failed": metrics.failed,
+      "ctx.worker.uptime": metrics.uptime,
+    });
   }
 }

@@ -88,6 +88,40 @@ export class IgniterQueueBuilder<
     });
   }
 
+  /**
+   * Sets the type of the context received by handlers and hooks. Only affects
+   * types: the value comes from `IgniterJobs.create().withContext()`, which must
+   * provide at least this type. Call it before adding jobs.
+   *
+   * @example
+   * ```typescript
+   * IgniterQueue.create('email')
+   *   .withContext<{ mailer: Mailer }>()
+   *   .addJob('send', { handler: ({ context }) => context.mailer.send() })
+   * ```
+   */
+  public withContext<TNewContext>(): IgniterQueueBuilder<
+    TNewContext,
+    {},
+    {},
+    TName
+  > {
+    if (
+      Object.keys(this.state.jobs).length > 0 ||
+      Object.keys(this.state.crons).length > 0
+    ) {
+      throw new IgniterJobsError({
+        code: "JOBS_CONFIGURATION_INVALID",
+        message: `Call withContext() before adding jobs to queue "${this.state.name}".`,
+      });
+    }
+    return new IgniterQueueBuilder<TNewContext, {}, {}, TName>({
+      name: this.state.name,
+      jobs: {},
+      crons: {},
+    });
+  }
+
   private clone<
     TNewJobs extends Record<
       string,

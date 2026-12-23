@@ -6,8 +6,6 @@
     "skipLibCheck": true,
     "skipDefaultLibCheck": true,
     "paths": {
-      "@igniter-js/core": ["../core/dist"],
-      "@igniter-js/core/*": ["../core/dist/*"],
       "@igniter-js/*": ["../*/dist"]
     }
   },

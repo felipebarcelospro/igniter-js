@@ -1,4 +1,4 @@
-import { IgniterError } from "@igniter-js/common";
+import { IgniterError, type IgniterLogger } from "@igniter-js/common";
 
 /**
  * Canonical error codes for `@igniter-js/jobs`.
@@ -30,8 +30,10 @@ export const IGNITER_JOBS_ERROR_CODES = {
   JOBS_SUBSCRIBE_FAILED: 'JOBS_SUBSCRIBE_FAILED',
 } as const
 
+/** Error code reported in `error.code`. */
 export type IgniterJobsErrorCode = keyof typeof IGNITER_JOBS_ERROR_CODES
 
+/** Options accepted by {@link IgniterJobsError}. */
 export interface IgniterJobsErrorOptions {
   /** Error code scoped to Igniter Jobs. */
   code: IgniterJobsErrorCode
@@ -48,7 +50,7 @@ export interface IgniterJobsErrorOptions {
   /** Underlying cause for debugging (optional). */
   cause?: Error
   /** Optional logger passthrough to align with other Igniter errors. */
-  logger?: any
+  logger?: IgniterLogger
 }
 
 /**
@@ -65,5 +67,15 @@ export interface IgniterJobsErrorOptions {
 export class IgniterJobsError extends IgniterError {
   constructor(options: IgniterJobsErrorOptions) {
     super(options)
+  }
+
+  /**
+   * Every entry point of the package bundles its own copy of this class, so
+   * `instanceof` relies on the error code to recognize errors thrown by adapters.
+   */
+  public static [Symbol.hasInstance](value: unknown): boolean {
+    return this === IgniterJobsError
+      ? value instanceof IgniterError && value.code in IGNITER_JOBS_ERROR_CODES
+      : Function.prototype[Symbol.hasInstance].call(this, value)
   }
 }

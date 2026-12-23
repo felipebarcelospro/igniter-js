@@ -160,12 +160,11 @@ The package is designed for maximum portability with carefully managed dependenc
 
 - **`@igniter-js/common`**: Required peer. Provides `IgniterError`, `IgniterLogger`, `StandardSchemaV1`.
 - **`@igniter-js/telemetry`**: Optional peer. Provides `IgniterTelemetry` for operational monitoring.
-- **`bunqueue`**: Runtime dependency. Used by the Bun SQLite adapter.
+- **`bunqueue`** (`^2.10.2`): Runtime dependency. Used by the Bun SQLite adapter. Requires Bun `>= 1.4.0`.
 
 **Optional Peer Dependencies:**
-- `@igniter-js/adapter-bullmq`: BullMQ adapter for production Redis queues
 - `@igniter-js/store`: Optional for stream persistence
-- `bullmq` + `ioredis`: Required when using the BullMQ adapter
+- `bullmq` (`^6.9.0`) + `ioredis`: Required when using the BullMQ adapter. `bullmq` is loaded lazily, with a clear error when it is missing or too old.
 - `zod`: Schema validation (also supports Standard Schema V1)
 
 **Type Flow:**
@@ -235,6 +234,7 @@ import Redis from "ioredis";
 type AppContext = { db: PrismaClient; cache: Redis };
 
 const emailQueue = IgniterQueue.create("email")
+  .withContext<AppContext>()
   .addJob("sendWelcome", {
     input: z.object({ email: z.string().email() }),
     handler: async ({ input, context }) => {
@@ -247,7 +247,7 @@ export const jobs = IgniterJobs.create()
   .withAdapter(IgniterJobsBullMQAdapter.create({ redis: new Redis() }))
   .withService("api")
   .withEnvironment("production")
-  .withContext<AppContext>(async () => ({ db: prisma, cache: redis }))
+  .withContext(async () => ({ db: prisma, cache: redis }))
   .addQueue(emailQueue)
   .build();
 ```
@@ -329,7 +329,7 @@ const uploadQueue = IgniterQueue.create("uploads")
 
 #### Case 3: Social Media Transcoding
 - **Scenario:** Generate 5 video qualities after upload.
-- **Implementation:** High-priority queue for 360p, low-priority for 4K. Progress updates via `job.updateProgress?.(percent)`.
+- **Implementation:** High-priority queue for 360p, low-priority for 4K. Progress updates via `job.updateProgress(percent)`.
 
 #### Case 4: Healthcare Appointment Reminders
 - **Scenario:** Send SMS 24h before appointment.
@@ -337,7 +337,7 @@ const uploadQueue = IgniterQueue.create("uploads")
 
 #### Case 5: SaaS Multi-Tenant CSV Import
 - **Scenario:** Process 100k row CSV per tenant.
-- **Implementation:** `scope("workspace", wsId)`. Progress via `job.updateProgress?.(percent)` every 100 rows. Stream events for real-time progress bar.
+- **Implementation:** `scope("workspace", wsId)`. Progress via `job.updateProgress(percent)` every 100 rows. Stream events for real-time progress bar.
 
 ### 11. Domain-Specific Guidance
 
@@ -387,7 +387,7 @@ const jobs = IgniterJobs.create()  // → IgniterJobsBuilder<unknown>
 | `addQueue(q)` | `(queue: IgniterJobsQueue): Builder` | Registers a queue. Throws on duplicate names. |
 | `withQueueDefaults(d)` | `(defaults: Partial<JobDefinition>): Builder` | Default job options applied to all queues. |
 | `withWorkerDefaults(d)` | `(defaults: Partial<WorkerConfig>): Builder` | Default worker options. |
-| `withAutoStartWorker(c)` | `(config: {queues, concurrency?, limiter?}): Builder` | Auto-start config (stored, not auto-executed by builder). |
+| `withAutoStartWorker(c)` | `(config: {queues, concurrency?, limiter?}): Builder` | Worker started in the background by `build()` and stopped by `shutdown()`. |
 | `withTelemetry(t)` | `(telemetry: IgniterJobsTelemetry): Builder` | Attaches telemetry instance. |
 | `withLogger(l)` | `(logger: IgniterLogger): Builder` | Attaches custom logger. |
 | `build()` | `(): IgniterJobsRuntime<TConfig>` | Finalizes and returns the typed runtime proxy. |
@@ -397,6 +397,7 @@ const jobs = IgniterJobs.create()  // → IgniterJobsBuilder<unknown>
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `create(n)` | `static create(name: string): Builder` | Creates queue builder with name. |
+| `withContext<T>()` | `(): Builder<T>` | Sets the context type of handlers. Types only. Must come before jobs. |
 | `addJob(n, d)` | `(name: string, def: JobDefinition): Builder` | Registers a job. Validates handler presence and uniqueness. |
 | `addCron(n, d)` | `(name: string, def: CronDefinition): Builder` | Registers cron. Validates cron expression and handler. |
 | `build()` | `(): IgniterJobsQueue & { name }` | Returns queue config with name. |
@@ -581,6 +582,15 @@ const adapter = IgniterJobsBunSQLiteAdapter.create({
 
 - **Persistence:** SQLite-backed. Survives restarts.
 - **Cron:** Built-in cron scheduling via `bunqueue`.
+- **Runtime:** Bun `>= 1.4.0`. `bunqueue` migrates the SQLite file on start; downgrading afterwards is not supported.
+- **`bunqueue` semantics to remember:**
+  - `repeat.limit` counts repetitions *after* the first run, so the adapter passes `maxExecutions - 1`. `upsertJobScheduler` limits count total runs.
+  - `job.attemptsMade` is `0` during the first attempt (in every adapter).
+- **One `job` object per attempt:** adapters must pass the same `ctx.job` to the handler and hooks of an attempt. The manager caches the context and the validated input by that object.
+- **Bundling:** each entry point has its own copy of `IgniterJobsError`, so `instanceof` relies on the error code. Never compare constructors.
+- **Public types:** `src/types/types.spec.ts` is the compile-time contract, checked by `npm run typecheck`. Update it when a public type changes.
+  - `getJobLogs` prefixes each entry with `[level] `.
+- **Tests:** `npm run test:bun` runs the integration tests against the real `bunqueue` (Vitest cannot, as it runs on Node).
 - **Streams:** SQLite-persisted event storage.
 - **Use:** Desktop apps (Electron, Tauri), CLI tools, single-server apps.
 - **Limitations:** Single-process only (SQLite file locking). Not suitable for horizontally scaled deployments.
@@ -597,7 +607,12 @@ const adapter = IgniterJobsBullMQAdapter.create({
 ```
 
 - **Persistence:** Redis-backed. Production-grade durability.
-- **Cron:** Full BullMQ repeatable jobs scheduling.
+- **Cron:** BullMQ Job Schedulers. Crons declared in code use the `cron.<name>` scheduler id and are synchronized in `createWorker()`; `schedule()` uses `schedule.<jobId or hash>`. Unchanged crons are not upserted, because that resets their execution counter.
+- **Priority:** jobs run higher priorities first; BullMQ does the opposite, so values are inverted (`toBullMQPriority`).
+- **BullMQ version:** v6, used directly (no `@igniter-js/adapter-bullmq`). BullMQ rejects `:` in queue names, so the namespace lives in the key prefix (`igniter:jobs:queue`), and `:` in custom job ids is escaped transparently.
+- **Payload:** jobs are stored as `{ input, metadata, scope, rules }`; `rules` holds the calendar rules checked by the worker (`utils/schedule-rules.ts`).
+- **Upgrading:** queues created by the BullMQ 4 adapter are not read. See the migration guide in `README.md`.
+- **Tests:** `JOBS_TEST_REDIS_URL=redis://localhost:6379 npm test` enables the integration tests; without it they are skipped.
 - **Streams:** Redis pub/sub for real-time events.
 - **Use:** Production APIs, horizontally scaled workers, high-throughput systems.
 
@@ -697,7 +712,7 @@ const adapter = IgniterJobsBullMQAdapter.create({
 - BullMQ supports multiple worker processes (horizontal scaling).
 - Redis must be configured for persistence (AOF + RDB).
 - Job IDs are now globally unique across workers.
-- Cron jobs will execute on all workers unless using BullMQ's `repeat` deduplication.
+- Each cron tick runs once, on a single worker, no matter how many are running.
 
 ---
 

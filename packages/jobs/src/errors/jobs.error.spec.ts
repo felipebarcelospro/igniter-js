@@ -2,6 +2,7 @@
  * @fileoverview Tests for IgniterJobsError
  */
 
+import { IgniterError } from "@igniter-js/common";
 import { describe, it, expect } from "vitest";
 import {
   IgniterJobsError,
@@ -269,5 +270,19 @@ describe("IgniterJobsError", () => {
 
       expect(error.code).toBe("JOBS_SCOPE_ALREADY_DEFINED");
     });
+  });
+
+  it("recognizes errors thrown by another copy of the package", () => {
+    const options = { code: "JOBS_NOT_FOUND" as const, message: "x" };
+    class OtherCopy extends IgniterError {}
+    class Custom extends IgniterJobsError {}
+    expect(new OtherCopy(options) instanceof IgniterJobsError).toBe(true);
+    expect(new Custom(options) instanceof Custom).toBe(true);
+    expect(new IgniterJobsError(options) instanceof Custom).toBe(false);
+    expect(
+      new IgniterError({ code: "OTHER", message: "x" }) instanceof
+        IgniterJobsError,
+    ).toBe(false);
+    expect(new Error("x") instanceof IgniterJobsError).toBe(false);
   });
 });

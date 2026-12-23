@@ -1,23 +1,24 @@
 /**
- * @fileoverview BullMQ adapter for @igniter-js/jobs (wraps @igniter-js/adapter-bullmq)
+ * @fileoverview BullMQ adapter for @igniter-js/jobs
  * @module @igniter-js/jobs/adapters/bullmq
  */
 
-import type { Redis } from "ioredis";
+import { createHash } from "node:crypto";
 import type {
-  AdvancedScheduleOptions,
-  IgniterJobQueueAdapter,
-  JobsRouter,
-  JobDefinition as CoreJobDefinition,
-  JobExecutionContext as CoreJobExecutionContext,
-  JobWorkerConfig,
-} from "@igniter-js/core";
-import { createBullMQAdapter } from "@igniter-js/adapter-bullmq";
+  Job,
+  JobsOptions,
+  JobType,
+  Queue,
+  RepeatOptions,
+  Worker,
+} from "bullmq";
+import type { Redis } from "ioredis";
 import type {
   IgniterJobsAdapterJobStreamReadParams,
   IgniterJobsAdapterJobStreamSubscribeParams,
   IgniterJobsAdapterJobStreamWriteParams,
   IgniterCronDefinition,
+  IgniterJobCounts,
   IgniterJobDefinition,
   IgniterJobSearchResult,
   IgniterJobStatus,
@@ -30,43 +31,117 @@ import type {
   IgniterJobsQueueCleanOptions,
   IgniterJobsQueueInfo,
   IgniterJobsQueueManager,
+  IgniterJobsSearchJobsFilter,
+  IgniterJobsSearchQueuesFilter,
+  IgniterJobsSearchWorkersFilter,
+  IgniterJobsScopeEntry,
   IgniterJobsWorkerBuilderConfig,
   IgniterJobsWorkerHandle,
   IgniterJobsWorkerMetrics,
 } from "../types";
-import { IgniterJobsPrefix } from "../utils/prefix";
-import { IgniterJobsError } from "../errors";
 import type {
   IgniterJobsJobStreamEvent,
   IgniterJobsJobStreamReadResult,
 } from "../types/stream";
+import { IgniterJobsError } from "../errors";
+import { IgniterJobsIdGenerator } from "../utils/id-generator";
+import { IgniterJobsPrefix } from "../utils/prefix";
+import {
+  IgniterJobsScheduleRulesUtils,
+  type IgniterJobsScheduleRules,
+} from "../utils/schedule-rules";
 
-type CoreAdapter = IgniterJobQueueAdapter<any>;
-type CoreMergedExecutor = ReturnType<CoreAdapter["merge"]>;
+type BullMQModule = typeof import("bullmq");
 
-function toDateArray(values?: Array<string | Date>): Date[] | undefined {
-  if (!values) return undefined;
-  return values.map((v) => (v instanceof Date ? v : new Date(v)));
-}
+/** Payload stored in BullMQ. */
+type JobsEnvelope = {
+  input?: unknown;
+  metadata?: Record<string, unknown>;
+  scope?: IgniterJobsScopeEntry;
+  rules?: IgniterJobsScheduleRules;
+};
+
+type BullMQJob = Job<JobsEnvelope>;
+type BullMQQueue = Queue<JobsEnvelope>;
+type BullMQWorker = Worker<JobsEnvelope>;
+
+type WorkerState = {
+  id: string;
+  queues: string[];
+  concurrency: number;
+  paused: boolean;
+  closed: boolean;
+  startedAt: number;
+  activeJobs: Set<string>;
+  idlePending: boolean;
+  processed: number;
+  failed: number;
+  totalDuration: number;
+  workers: BullMQWorker[];
+  handlers?: IgniterJobsWorkerBuilderConfig["handlers"];
+};
+
+type LogLevel = IgniterJobsJobLog["level"];
+
+/** Redis key prefix handed to BullMQ, which forbids `:` in queue names only. */
+const KEY_PREFIX = `${IgniterJobsPrefix.BASE_PREFIX}:queue`;
+
+/** Scheduler id prefix of crons declared in code, as opposed to `schedule()`. */
+const CRON_SCHEDULER_PREFIX = "cron.";
+
+/** Lowest BullMQ priority, where smaller numbers run first. */
+const LOWEST_PRIORITY = 2_097_151;
+
+/** Live streams without persistence only keep their id counter this long. */
+const STREAM_COUNTER_TTL_SECONDS = 86_400;
+
+const DEFAULT_ATTEMPTS = 3;
+const DEFAULT_REMOVE_ON_COMPLETE = 10;
+const DEFAULT_REMOVE_ON_FAIL = 50;
+
+const WAITING_TYPES: JobType[] = ["wait", "prioritized"];
+const ALL_STATUSES: IgniterJobStatus[] = [
+  "waiting",
+  "paused",
+  "active",
+  "completed",
+  "failed",
+  "delayed",
+];
 
 /**
- * BullMQ adapter facade.
+ * BullMQ adapter for distributed, Redis-backed workloads.
  *
- * It reuses the mature BullMQ integration from `@igniter-js/adapter-bullmq` to keep
- * feature parity (workers, queue/job management, advanced scheduling, hooks).
+ * Requires the optional peer dependencies `bullmq` (v6) and `ioredis`.
  */
 export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
-  public readonly client: unknown;
+  public readonly client: { redis: Redis };
+
+  public readonly queues: IgniterJobsQueueManager = {
+    list: () => this.listQueues(),
+    get: (name) => this.getQueueInfo(name),
+    getJobCounts: (name) => this.getQueueJobCounts(name),
+    getJobs: (name, filter) => this.searchJobs({ ...filter, queue: name }),
+    pause: (name) => this.pauseQueue(name),
+    resume: (name) => this.resumeQueue(name),
+    isPaused: async (name) => (await this.getQueue(name)).isPaused(),
+    drain: (name) => this.drainQueue(name),
+    clean: (name, options) => this.cleanQueue(name, options),
+    obliterate: (name, options) => this.obliterateQueue(name, options),
+  };
 
   private readonly redis: Redis;
   private readonly publisher: Redis;
   private readonly subscriber: Redis;
-  private readonly subscribers = new Map<string, Set<(payload: any) => void>>();
+  private workerConnection: Redis | null = null;
+  private modulePromise: Promise<BullMQModule> | null = null;
 
-  private coreAdapter: CoreAdapter | null = null;
-  private coreExecutor: CoreMergedExecutor | null = null;
-  private executorDirty = true;
-
+  private readonly subscribers = new Map<
+    string,
+    Set<(payload: any) => void | Promise<void>>
+  >();
+  private readonly queueClients = new Map<string, BullMQQueue>();
+  private readonly workers = new Map<string, WorkerState>();
   private readonly jobsByQueue = new Map<
     string,
     Map<string, IgniterJobDefinition<any, any, any>>
@@ -75,8 +150,6 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     string,
     Map<string, IgniterCronDefinition<any, any>>
   >();
-
-  public readonly queues: IgniterJobsQueueManager;
 
   private constructor(options: IgniterJobsBullMQAdapterOptions) {
     this.redis = options.redis;
@@ -93,29 +166,22 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
       } catch {
         // ignore, treat as raw
       }
-      for (const handler of set) handler(payload);
+      for (const handler of set) void this.runSafely(() => handler(payload));
     });
-
-    this.queues = {
-      list: async () => this.listQueues(),
-      get: async (name) => this.getQueueInfo(name),
-      getJobCounts: async (name) => this.getQueueJobCounts(name),
-      getJobs: async (name, filter) => {
-        const full = this.toCoreQueueName(name);
-        return this.core().queues.getJobs(full, filter as any) as any;
-      },
-      pause: async (name) => this.pauseQueue(name),
-      resume: async (name) => this.resumeQueue(name),
-      isPaused: async (name) => {
-        const full = this.toCoreQueueName(name);
-        return this.core().queues.isPaused(full);
-      },
-      drain: async (name) => this.drainQueue(name),
-      clean: async (name, options) => this.cleanQueue(name, options),
-      obliterate: async (name, options) => this.obliterateQueue(name, options),
-    };
   }
 
+  /**
+   * Creates the adapter.
+   *
+   * @example
+   * ```typescript
+   * import { Redis } from 'ioredis'
+   *
+   * const adapter = IgniterJobsBullMQAdapter.create({
+   *   redis: new Redis(process.env.REDIS_URL!),
+   * })
+   * ```
+   */
   public static create(
     options: IgniterJobsBullMQAdapterOptions,
   ): IgniterJobsAdapter {
@@ -127,6 +193,7 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     jobName: string,
     definition: IgniterJobDefinition<any, any, any>,
   ): void {
+    this.assertQueueName(queueName);
     const map = this.jobsByQueue.get(queueName) ?? new Map();
     if (map.has(jobName)) {
       throw new IgniterJobsError({
@@ -136,7 +203,6 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     }
     map.set(jobName, definition);
     this.jobsByQueue.set(queueName, map);
-    this.executorDirty = true;
   }
 
   public registerCron(
@@ -144,6 +210,7 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     cronName: string,
     definition: IgniterCronDefinition<any, any>,
   ): void {
+    this.assertQueueName(queueName);
     const map = this.cronsByQueue.get(queueName) ?? new Map();
     if (map.has(cronName)) {
       throw new IgniterJobsError({
@@ -153,144 +220,139 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     }
     map.set(cronName, definition);
     this.cronsByQueue.set(queueName, map);
-    this.executorDirty = true;
   }
 
   public async dispatch(
     params: IgniterJobsAdapterDispatchParams,
   ): Promise<string> {
-    const executor = await this.executor();
-    const namespace = (executor as any)[params.queue];
-    if (!namespace) {
-      throw new IgniterJobsError({
-        code: "JOBS_QUEUE_NOT_FOUND",
-        message: `Queue "${params.queue}" is not registered in the adapter.`,
-      });
-    }
-    return namespace.enqueue({
-      task: params.jobName,
-      input: params.input,
-      jobId: params.jobId,
-      delay: params.delay,
-      priority: params.priority,
-      attempts: params.attempts,
-      metadata: params.metadata as any,
-      removeOnComplete: params.removeOnComplete as any,
-      removeOnFail: params.removeOnFail as any,
-      limiter: params.limiter as any,
-    });
+    const definition = this.requireDefinition(params.queue, params.jobName);
+    const queue = await this.getQueue(params.queue);
+    const job = await queue.add(
+      params.jobName,
+      this.createEnvelope(params),
+      this.toJobOptions(params, definition),
+    );
+    return this.fromBullMQId(job.id!);
   }
 
   public async schedule(
     params: IgniterJobsAdapterScheduleParams,
   ): Promise<string> {
-    const executor = await this.executor();
-    const namespace = (executor as any)[params.queue];
-    if (!namespace) {
+    const definition = this.requireDefinition(params.queue, params.jobName);
+    const queue = await this.getQueue(params.queue);
+    const envelope = this.createEnvelope(
+      params,
+      IgniterJobsScheduleRulesUtils.fromOptions(params),
+    );
+    const options = this.toJobOptions(params, definition);
+
+    if (params.at) {
+      const delay = params.at.getTime() - Date.now();
+      if (delay <= 0) {
+        throw new IgniterJobsError({
+          code: "JOBS_INVALID_SCHEDULE",
+          message: "Scheduled time must be in the future.",
+        });
+      }
+      const job = await queue.add(params.jobName, envelope, {
+        ...options,
+        delay,
+      });
+      return this.fromBullMQId(job.id!);
+    }
+
+    if (!params.cron && !params.every) {
+      const job = await queue.add(params.jobName, envelope, options);
+      return this.fromBullMQId(job.id!);
+    }
+
+    if (params.cron && params.every) {
       throw new IgniterJobsError({
-        code: "JOBS_QUEUE_NOT_FOUND",
-        message: `Queue "${params.queue}" is not registered in the adapter.`,
+        code: "JOBS_INVALID_SCHEDULE",
+        message: 'Use either "cron" or "every", not both.',
       });
     }
 
-    const schedule: AdvancedScheduleOptions = {
-      jobId: params.jobId,
-      delay: params.delay,
-      priority: params.priority,
-      attempts: params.attempts,
-      metadata: params.metadata as any,
-      removeOnComplete: params.removeOnComplete as any,
-      removeOnFail: params.removeOnFail as any,
-      limiter: params.limiter as any,
-      at: params.at,
-      repeat:
-        params.cron ||
-        params.every ||
-        params.maxExecutions ||
-        params.skipWeekends ||
-        params.onlyBusinessHours ||
-        params.businessHours ||
-        params.onlyWeekdays ||
-        params.skipDates
-          ? {
-              cron: params.cron,
-              every: params.every,
-              times: params.maxExecutions,
-              skipWeekends: params.skipWeekends,
-              onlyBusinessHours: params.onlyBusinessHours,
-              businessHours: params.businessHours,
-              onlyWeekdays: params.onlyWeekdays,
-              skipDates: toDateArray(params.skipDates),
-            }
-          : undefined,
+    const repeat: RepeatOptions = {
+      ...(params.cron ? { pattern: params.cron } : { every: params.every }),
+      limit: params.maxExecutions,
+      tz: params.tz,
     };
-
-    return namespace.schedule({
-      task: params.jobName,
-      input: params.input,
-      ...schedule,
-    });
+    const { jobId: _jobId, delay: _delay, ...template } = options;
+    const job = await queue.upsertJobScheduler(
+      this.buildSchedulerId(params, envelope, repeat),
+      repeat,
+      { name: params.jobName, data: envelope, opts: template },
+    );
+    if (!job?.id) {
+      throw new IgniterJobsError({
+        code: "JOBS_INVALID_SCHEDULE",
+        message: `Schedule for job "${params.jobName}" has no execution left to run.`,
+      });
+    }
+    return job.id;
   }
 
   public async getJob(
     jobId: string,
     queue?: string,
   ): Promise<IgniterJobSearchResult | null> {
-    const result = await this.core().job.get(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
-    return result ? this.mapJob(result, queue) : null;
+    const found = await this.findJob(jobId, queue);
+    if (!found) return null;
+    const status = await this.resolveStatus(found.job, found.queue);
+    return this.mapJob(found.job, found.queue, status);
   }
 
   public async getJobState(
     jobId: string,
     queue?: string,
   ): Promise<IgniterJobStatus | null> {
-    const state = await this.core().job.getState(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
-    return state as any;
+    const found = await this.findJob(jobId, queue);
+    return found ? this.resolveStatus(found.job, found.queue) : null;
   }
 
   public async getJobLogs(
     jobId: string,
     queue?: string,
   ): Promise<IgniterJobsJobLog[]> {
-    const logs = await this.core().job.getLogs(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
-    return logs as any;
+    const found = await this.findJob(jobId, queue);
+    if (!found) return [];
+    const client = await this.getQueue(found.queue);
+    const { logs } = await client.getJobLogs(found.job.id!);
+    return logs.map((entry) => this.parseLogEntry(entry));
   }
 
   public async getJobProgress(jobId: string, queue?: string): Promise<number> {
-    return this.core().job.getProgress(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    const found = await this.findJob(jobId, queue);
+    return found ? this.toProgress(found.job) : 0;
   }
 
   public async retryJob(jobId: string, queue?: string): Promise<void> {
-    await this.core().job.retry(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    const { job } = await this.requireJob(jobId, queue);
+    await job.retry();
   }
 
+  /**
+   * Removes a job. Removing the pending run of a repeating schedule cancels the
+   * schedule itself, since BullMQ always keeps the next run enqueued.
+   */
   public async removeJob(jobId: string, queue?: string): Promise<void> {
-    await this.core().job.remove(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
+    const { job, queue: queueName } = await this.requireJob(jobId, queue);
+    if (job.repeatJobKey && !job.processedOn) {
+      const client = await this.getQueue(queueName);
+      await client.removeJobScheduler(job.repeatJobKey);
+      if (!(await client.getJob(job.id!))) return;
+    }
+    await job.remove();
+    await this.redis.del(
+      this.getJobStreamListKey(queueName, jobId),
+      this.getJobStreamSequenceKey(queueName, jobId),
     );
   }
 
   public async promoteJob(jobId: string, queue?: string): Promise<void> {
-    await this.core().job.promote(
-      jobId,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    const { job } = await this.requireJob(jobId, queue);
+    await job.promote();
   }
 
   public async moveJobToFailed(
@@ -298,178 +360,242 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     reason: string,
     queue?: string,
   ): Promise<void> {
-    await this.core().job.moveToFailed(
-      jobId,
-      reason,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    const { job, queue: queueName } = await this.requireJob(jobId, queue);
+    const { UnrecoverableError } = await this.loadBullMQ();
+
+    // Only the lock owner may finish a job, so act on behalf of its worker.
+    const client = await this.getQueue(queueName);
+    const token = await this.redis.get(`${client.toKey(job.id!)}:lock`);
+    if (!token) {
+      throw new IgniterJobsError({
+        code: "JOBS_QUEUE_OPERATION_FAILED",
+        message: `Job "${jobId}" is not active. Only active jobs can be moved to failed.`,
+      });
+    }
+    await job.moveToFailed(new UnrecoverableError(reason), token, false);
   }
 
   public async retryManyJobs(jobIds: string[], queue?: string): Promise<void> {
-    await this.core().job.retryMany(
-      jobIds,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    await Promise.all(jobIds.map((jobId) => this.retryJob(jobId, queue)));
   }
 
   public async removeManyJobs(jobIds: string[], queue?: string): Promise<void> {
-    await this.core().job.removeMany(
-      jobIds,
-      queue ? this.toCoreQueueName(queue) : undefined,
-    );
+    await Promise.all(jobIds.map((jobId) => this.removeJob(jobId, queue)));
   }
 
   public async getQueueInfo(
     queue: string,
   ): Promise<IgniterJobsQueueInfo | null> {
-    const info = await this.core().queues.get(this.toCoreQueueName(queue));
-    if (!info) return null;
-    return this.mapQueueInfo(info);
+    if (!this.getQueueNames().includes(queue)) return null;
+    const client = await this.getQueue(queue);
+    const [isPaused, jobCounts] = await Promise.all([
+      client.isPaused(),
+      this.getQueueJobCounts(queue),
+    ]);
+    return { name: queue, isPaused, jobCounts };
   }
 
-  public async getQueueJobCounts(queue: string): Promise<any> {
-    const counts = await this.core().queues.getJobCounts(
-      this.toCoreQueueName(queue),
+  public async getQueueJobCounts(queue: string): Promise<IgniterJobCounts> {
+    const client = await this.getQueue(queue);
+    const [isPaused, counts] = await Promise.all([
+      client.isPaused(),
+      client.getJobCounts(
+        ...WAITING_TYPES,
+        "active",
+        "completed",
+        "failed",
+        "delayed",
+      ),
+    ]);
+    const pending = WAITING_TYPES.reduce(
+      (total, type) => total + (counts[type] ?? 0),
+      0,
     );
-    return counts as any;
+    return {
+      waiting: isPaused ? 0 : pending,
+      paused: isPaused ? pending : 0,
+      active: counts.active ?? 0,
+      completed: counts.completed ?? 0,
+      failed: counts.failed ?? 0,
+      delayed: counts.delayed ?? 0,
+    };
   }
 
   public async listQueues(): Promise<IgniterJobsQueueInfo[]> {
-    const list = await this.core().queues.list();
-    return list.map((q) => this.mapQueueInfo(q));
+    const queues = await Promise.all(
+      this.getQueueNames().map((name) => this.getQueueInfo(name)),
+    );
+    return queues.filter((queue): queue is IgniterJobsQueueInfo =>
+      Boolean(queue),
+    );
   }
 
   public async pauseQueue(queue: string): Promise<void> {
-    await this.core().queues.pause(this.toCoreQueueName(queue));
+    await (await this.getQueue(queue)).pause();
   }
 
   public async resumeQueue(queue: string): Promise<void> {
-    await this.core().queues.resume(this.toCoreQueueName(queue));
+    await (await this.getQueue(queue)).resume();
   }
 
   public async drainQueue(queue: string): Promise<number> {
-    return this.core().queues.drain(this.toCoreQueueName(queue));
+    const before = await this.getQueueJobCounts(queue);
+    await (await this.getQueue(queue)).drain();
+    const after = await this.getQueueJobCounts(queue);
+    return Math.max(
+      0,
+      before.waiting + before.paused - after.waiting - after.paused,
+    );
   }
 
   public async cleanQueue(
     queue: string,
     options: IgniterJobsQueueCleanOptions,
   ): Promise<number> {
-    return this.core().queues.clean(
-      this.toCoreQueueName(queue),
-      options as any,
-    );
+    const client = await this.getQueue(queue);
+    const isPaused = await client.isPaused();
+    const statuses = Array.isArray(options.status)
+      ? options.status
+      : [options.status];
+
+    let cleaned = 0;
+    for (const status of statuses) {
+      for (const type of this.toBullMQTypes(status, isPaused)) {
+        const removed = await client.clean(
+          options.olderThan ?? 0,
+          options.limit ?? 1_000,
+          type as Parameters<BullMQQueue["clean"]>[2],
+        );
+        cleaned += removed.length;
+      }
+    }
+    return cleaned;
   }
 
   public async obliterateQueue(
     queue: string,
     options?: { force?: boolean },
   ): Promise<void> {
-    await this.core().queues.obliterate(this.toCoreQueueName(queue), options);
+    await (await this.getQueue(queue)).obliterate({ force: options?.force });
   }
 
   public async retryAllInQueue(queue: string): Promise<number> {
-    const jobs = await this.core().queues.getJobs(this.toCoreQueueName(queue), {
-      status: ["failed"],
-      limit: 1000,
-    } as any);
-    await Promise.all(
-      jobs.map((j) => this.core().job.retry(j.id, this.toCoreQueueName(queue))),
-    );
-    return jobs.length;
+    const client = await this.getQueue(queue);
+    const failed = await client.getFailedCount();
+    if (failed > 0) await client.retryJobs({ state: "failed" });
+    return failed;
   }
 
-  public async searchJobs(filter: any): Promise<IgniterJobSearchResult[]> {
-    // Minimal implementation: list jobs from a specific queue when provided, otherwise aggregate known queues.
-    const queue = filter?.queue as string | undefined;
-    const status = filter?.status as IgniterJobStatus[] | undefined;
-    const limit = filter?.limit ?? 100;
-    const offset = filter?.offset ?? 0;
+  public async searchJobs(
+    filter: IgniterJobsSearchJobsFilter,
+  ): Promise<IgniterJobSearchResult[]> {
+    const queueName = filter.queue;
+    const status = filter.status;
+    const limit = filter.limit ?? 100;
+    const offset = filter.offset ?? 0;
+    const statuses = status ? [status].flat() : ALL_STATUSES;
+    const end = offset + limit;
 
-    if (queue) {
-      const jobs = await this.core().queues.getJobs(
-        this.toCoreQueueName(queue),
-        { status, limit, offset } as any,
-      );
-      return jobs.map((j) => this.mapJob(j as any, queue));
-    }
-
-    const queues = await this.listQueues();
     const results: IgniterJobSearchResult[] = [];
-    for (const q of queues) {
-      const jobs = await this.core().queues.getJobs(
-        this.toCoreQueueName(q.name),
-        { status, limit, offset } as any,
-      );
-      results.push(...jobs.map((j) => this.mapJob(j as any, q.name)));
-      if (results.length >= limit) break;
+    for (const name of queueName ? [queueName] : this.getQueueNames()) {
+      const client = await this.getQueue(name);
+      const isPaused = await client.isPaused();
+      for (const current of statuses) {
+        const types = this.toBullMQTypes(current, isPaused);
+        if (types.length === 0) continue;
+        const jobs = (await client.getJobs(types, 0, end - 1)) as BullMQJob[];
+        results.push(...jobs.map((job) => this.mapJob(job, name, current)));
+        if (results.length >= end) return results.slice(offset, end);
+      }
     }
-    return results.slice(0, limit);
+    return results.slice(offset, end);
   }
 
-  public async searchQueues(filter: any): Promise<IgniterJobsQueueInfo[]> {
-    const all = await this.listQueues();
-    const name = filter?.name as string | undefined;
-    const isPaused = filter?.isPaused as boolean | undefined;
-    return all
-      .filter((q) => (name ? q.name.includes(name) : true))
-      .filter((q) =>
-        typeof isPaused === "boolean" ? q.isPaused === isPaused : true,
+  public async searchQueues(
+    filter: IgniterJobsSearchQueuesFilter,
+  ): Promise<IgniterJobsQueueInfo[]> {
+    const name = filter.name;
+    const isPaused = filter.isPaused;
+    return (await this.listQueues())
+      .filter((queue) => (name ? queue.name.includes(name) : true))
+      .filter((queue) =>
+        typeof isPaused === "boolean" ? queue.isPaused === isPaused : true,
       );
   }
 
-  public async searchWorkers(filter: any): Promise<IgniterJobsWorkerHandle[]> {
-    const queue = filter?.queue as string | undefined;
-    const isRunning = filter?.isRunning as boolean | undefined;
-
-    const all = Array.from(this.core().getWorkers().values());
-    return all
-      .filter((w) => {
-        if (!queue) return true;
-        const coreQueue = this.toCoreQueueName(queue);
-        const queues = (w as any).config?.queues ?? [(w as any).queueName];
-        return Array.isArray(queues) ? queues.includes(coreQueue) : false;
-      })
-      .filter((w) =>
+  public async searchWorkers(
+    filter: IgniterJobsSearchWorkersFilter,
+  ): Promise<IgniterJobsWorkerHandle[]> {
+    const queue = filter.queue;
+    const isRunning = filter.isRunning;
+    return Array.from(this.getWorkers().values())
+      .filter((worker) => (queue ? worker.queues.includes(queue) : true))
+      .filter((worker) =>
         typeof isRunning === "boolean"
-          ? isRunning
-            ? w.isRunning()
-            : !w.isRunning()
+          ? worker.isRunning() === isRunning
           : true,
-      )
-      .map((w) => this.mapWorker(w));
+      );
   }
 
   public async createWorker(
     config: IgniterJobsWorkerBuilderConfig,
   ): Promise<IgniterJobsWorkerHandle> {
-    // Ensure jobs/crons are registered in the underlying BullMQ adapter before starting workers.
-    await this.executor();
-
-    const queuesSource = config.queues?.length
-      ? config.queues
-      : Array.from(
-          new Set([...this.jobsByQueue.keys(), ...this.cronsByQueue.keys()]),
-        );
-    const queues = queuesSource.map((q) => this.toCoreQueueName(q));
-    const coreConfig: JobWorkerConfig = {
+    const bullmq = await this.loadBullMQ();
+    const queues = config.queues?.length
+      ? [...config.queues]
+      : this.getQueueNames();
+    const state: WorkerState = {
+      id: IgniterJobsIdGenerator.generate("worker"),
       queues,
       concurrency: config.concurrency ?? 1,
-      limiter: config.limiter as any,
-      onActive: config.handlers?.onActive as any,
-      onSuccess: config.handlers?.onSuccess as any,
-      onFailure: config.handlers?.onFailure as any,
-      onIdle: config.handlers?.onIdle as any,
+      paused: false,
+      closed: false,
+      startedAt: Date.now(),
+      activeJobs: new Set(),
+      idlePending: false,
+      processed: 0,
+      failed: 0,
+      totalDuration: 0,
+      workers: [],
+      handlers: config.handlers,
     };
-    const handle = await (this.core() as any).worker(coreConfig);
-    return this.mapWorker(handle);
+
+    for (const queueName of queues) await this.syncCrons(queueName);
+
+    // Workers block on Redis, which requires `maxRetriesPerRequest: null`.
+    this.workerConnection ??= this.redis.duplicate({
+      maxRetriesPerRequest: null,
+    });
+
+    for (const queueName of queues) {
+      const worker: BullMQWorker = new bullmq.Worker<JobsEnvelope>(
+        queueName,
+        (job) => this.processJob(state, queueName, job),
+        {
+          connection: this.workerConnection,
+          prefix: KEY_PREFIX,
+          concurrency: state.concurrency,
+          limiter: config.limiter && {
+            max: config.limiter.max,
+            duration: config.limiter.duration,
+          },
+        },
+      );
+      this.attachWorkerEvents(state, queueName, worker);
+      state.workers.push(worker);
+    }
+
+    this.workers.set(state.id, state);
+    return this.toWorkerHandle(state);
   }
 
   public getWorkers(): Map<string, IgniterJobsWorkerHandle> {
-    const out = new Map<string, IgniterJobsWorkerHandle>();
-    for (const [id, handle] of this.core().getWorkers())
-      out.set(id, this.mapWorker(handle));
-    return out;
+    return new Map(
+      Array.from(this.workers, ([id, state]) => [
+        id,
+        this.toWorkerHandle(state),
+      ]),
+    );
   }
 
   public async publishEvent(channel: string, payload: unknown): Promise<void> {
@@ -481,8 +607,8 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     handler: IgniterJobsEventHandler,
   ): Promise<() => Promise<void>> {
     const set =
-      this.subscribers.get(channel) ?? new Set<(payload: any) => void>();
-    const wrapped = (payload: any) => void handler(payload as any);
+      this.subscribers.get(channel) ?? new Set<(payload: any) => void | Promise<void>>();
+    const wrapped = (payload: any) => handler(payload as any);
     set.add(wrapped);
     this.subscribers.set(channel, set);
 
@@ -504,11 +630,8 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
   public async writeJobStreamEvent(
     params: IgniterJobsAdapterJobStreamWriteParams,
   ): Promise<string> {
-    const id = String(
-      await this.publisher.incr(
-        this.getJobStreamSequenceKey(params.queue, params.jobId),
-      ),
-    );
+    const counterKey = this.getJobStreamSequenceKey(params.queue, params.jobId);
+    const id = String(await this.publisher.incr(counterKey));
     const event: IgniterJobsJobStreamEvent<string, unknown> = {
       ...params.event,
       id,
@@ -521,6 +644,8 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
       if (typeof maxEvents === "number" && maxEvents > 0) {
         await this.publisher.ltrim(listKey, -maxEvents, -1);
       }
+    } else {
+      await this.publisher.expire(counterKey, STREAM_COUNTER_TTL_SECONDS);
     }
 
     await this.publisher.publish(
@@ -566,92 +691,568 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
   ): Promise<() => Promise<void>> {
     const channel = this.getJobStreamChannel(params.queue, params.jobId);
     return this.subscribeEvent(channel, async (payload) => {
-      await params.handler(
-        payload as IgniterJobsJobStreamEvent<string, unknown>,
+      const event = payload as unknown as IgniterJobsJobStreamEvent<
+        string,
+        unknown
+      >;
+      await params.handler({ ...event, timestamp: new Date(event.timestamp) });
+    });
+  }
+
+  /**
+   * Closes workers (waiting for active jobs), queues and the connections owned
+   * by the adapter. The Redis client received in `create()` is left open.
+   */
+  public async shutdown(): Promise<void> {
+    await Promise.all(
+      Array.from(this.workers.values(), (state) => this.closeWorker(state)),
+    );
+    await Promise.all(
+      Array.from(this.queueClients.values(), (queue) => queue.close()),
+    );
+    this.queueClients.clear();
+    this.subscribers.clear();
+
+    await this.workerConnection?.quit();
+    this.workerConnection = null;
+    await this.subscriber.quit();
+  }
+
+  // ---------------------------------------------------------------------------
+  // BullMQ clients
+  // ---------------------------------------------------------------------------
+
+  private loadBullMQ(): Promise<BullMQModule> {
+    this.modulePromise ??= this.importBullMQ().catch((error: unknown) => {
+      this.modulePromise = null;
+      throw error;
+    });
+    return this.modulePromise;
+  }
+
+  private async importBullMQ(): Promise<BullMQModule> {
+    let bullmq: BullMQModule;
+    try {
+      bullmq = await import("bullmq");
+    } catch (error) {
+      throw new IgniterJobsError({
+        code: "JOBS_ADAPTER_ERROR",
+        message:
+          'The BullMQ adapter could not load "bullmq". Install it with: npm install bullmq@6 ioredis',
+        cause: error instanceof Error ? error : undefined,
+      });
+    }
+    // Older majors would only fail later, when the first cron is scheduled.
+    if (typeof bullmq.Queue.prototype.upsertJobScheduler !== "function") {
+      throw new IgniterJobsError({
+        code: "JOBS_ADAPTER_ERROR",
+        message:
+          'The installed "bullmq" version is not supported. Update it with: npm install bullmq@6 ioredis',
+      });
+    }
+    return bullmq;
+  }
+
+  private async getQueue(queueName: string): Promise<BullMQQueue> {
+    const { Queue } = await this.loadBullMQ();
+    const existing = this.queueClients.get(queueName);
+    if (existing) return existing;
+
+    this.assertQueueName(queueName);
+    const queue: BullMQQueue = new Queue<JobsEnvelope>(queueName, {
+      connection: this.redis,
+      prefix: KEY_PREFIX,
+    });
+    this.queueClients.set(queueName, queue);
+    return queue;
+  }
+
+  private getQueueNames(): string[] {
+    return Array.from(
+      new Set([
+        ...this.jobsByQueue.keys(),
+        ...this.cronsByQueue.keys(),
+        ...this.queueClients.keys(),
+      ]),
+    );
+  }
+
+  private assertQueueName(queueName: string): void {
+    if (queueName.includes(":")) {
+      throw new IgniterJobsError({
+        code: "JOBS_CONFIGURATION_INVALID",
+        message: `Queue name "${queueName}" cannot contain ":" when using the BullMQ adapter.`,
+      });
+    }
+  }
+
+  /**
+   * Aligns the schedulers stored in Redis with the crons declared in code.
+   */
+  private async syncCrons(queueName: string): Promise<void> {
+    const queue = await this.getQueue(queueName);
+    const crons = this.cronsByQueue.get(queueName) ?? new Map();
+    const stored = new Map(
+      (await queue.getJobSchedulers(0, -1)).map((item) => [item.key, item]),
+    );
+
+    for (const [cronName, cron] of crons as Map<
+      string,
+      IgniterCronDefinition<any, any>
+    >) {
+      const id = `${CRON_SCHEDULER_PREFIX}${this.toBullMQId(cronName)}`;
+      const current = stored.get(id);
+      stored.delete(id);
+
+      const data: JobsEnvelope = {
+        rules: IgniterJobsScheduleRulesUtils.fromOptions(cron),
+      };
+      const repeat: RepeatOptions = {
+        pattern: cron.cron,
+        tz: cron.tz,
+        limit: cron.maxExecutions,
+        startDate: cron.startDate?.getTime(),
+        endDate: cron.endDate?.getTime(),
+      };
+      // Upserting resets the execution counter, so skip unchanged crons.
+      const isUnchanged =
+        current &&
+        current.pattern === repeat.pattern &&
+        current.tz === repeat.tz &&
+        current.limit === repeat.limit &&
+        current.startDate === repeat.startDate &&
+        current.endDate === repeat.endDate &&
+        JSON.stringify(current.template?.data ?? {}) === JSON.stringify(data);
+      if (isUnchanged) continue;
+
+      await queue.upsertJobScheduler(id, repeat, {
+        name: cronName,
+        data,
+        opts: {
+          attempts: DEFAULT_ATTEMPTS,
+          removeOnComplete: DEFAULT_REMOVE_ON_COMPLETE,
+          removeOnFail: DEFAULT_REMOVE_ON_FAIL,
+        },
+      });
+    }
+
+    for (const id of stored.keys()) {
+      if (id.startsWith(CRON_SCHEDULER_PREFIX)) {
+        await queue.removeJobScheduler(id);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Job options and identifiers
+  // ---------------------------------------------------------------------------
+
+  private requireDefinition(
+    queueName: string,
+    jobName: string,
+  ): IgniterJobDefinition<any, any, any> {
+    const jobs = this.jobsByQueue.get(queueName);
+    if (!jobs && !this.cronsByQueue.has(queueName)) {
+      throw new IgniterJobsError({
+        code: "JOBS_QUEUE_NOT_FOUND",
+        message: `Queue "${queueName}" is not registered in the adapter.`,
+      });
+    }
+    const definition = jobs?.get(jobName);
+    if (!definition) {
+      throw new IgniterJobsError({
+        code: "JOBS_NOT_REGISTERED",
+        message: `Job "${jobName}" is not registered for queue "${queueName}".`,
+      });
+    }
+    return definition;
+  }
+
+  private createEnvelope(
+    params: IgniterJobsAdapterDispatchParams,
+    rules?: IgniterJobsScheduleRules,
+  ): JobsEnvelope {
+    return {
+      input: params.input,
+      metadata: params.metadata,
+      scope: params.scope,
+      rules,
+    };
+  }
+
+  private toJobOptions(
+    params: IgniterJobsAdapterDispatchParams,
+    definition: IgniterJobDefinition<any, any, any>,
+  ): JobsOptions {
+    return {
+      jobId: params.jobId ? this.toBullMQId(params.jobId) : undefined,
+      attempts: params.attempts ?? definition.attempts ?? DEFAULT_ATTEMPTS,
+      backoff: params.backoff ?? definition.backoff,
+      priority: this.toBullMQPriority(params.priority ?? definition.priority),
+      delay: params.delay ?? definition.delay,
+      removeOnComplete:
+        params.removeOnComplete ??
+        definition.removeOnComplete ??
+        DEFAULT_REMOVE_ON_COMPLETE,
+      removeOnFail:
+        params.removeOnFail ??
+        definition.removeOnFail ??
+        DEFAULT_REMOVE_ON_FAIL,
+    };
+  }
+
+  /**
+   * In jobs a higher priority runs first and no priority runs last. BullMQ does
+   * the opposite, so every job gets an inverted priority.
+   */
+  private toBullMQPriority(priority = 0): number {
+    const value = Math.min(Math.max(Math.trunc(priority), 0), LOWEST_PRIORITY - 1);
+    return LOWEST_PRIORITY - value;
+  }
+
+  /**
+   * Identical `schedule()` calls share an id, so scheduling on every boot does
+   * not pile up schedulers, while different inputs or scopes stay independent.
+   */
+  private buildSchedulerId(
+    params: IgniterJobsAdapterScheduleParams,
+    envelope: JobsEnvelope,
+    repeat: RepeatOptions,
+  ): string {
+    if (params.jobId) return `schedule.${this.toBullMQId(params.jobId)}`;
+    const hash = createHash("sha256")
+      .update(JSON.stringify([params.jobName, repeat, envelope]))
+      .digest("hex")
+      .slice(0, 32);
+    return `schedule.${hash}`;
+  }
+
+  /**
+   * BullMQ rejects `:` in custom ids, except in the `repeat:<key>:<time>` ids it
+   * generates, so the character is escaped and restored transparently.
+   */
+  private toBullMQId(id: string): string {
+    if (this.isSchedulerJobId(id)) return id;
+    return id.replace(/%/g, "%25").replace(/:/g, "%3A");
+  }
+
+  private fromBullMQId(id: string): string {
+    if (this.isSchedulerJobId(id)) return id;
+    return id.replace(/%3A/g, ":").replace(/%25/g, "%");
+  }
+
+  private isSchedulerJobId(id: string): boolean {
+    return /^repeat:[^:]+:\d+$/.test(id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Job lookup and mapping
+  // ---------------------------------------------------------------------------
+
+  private async findJob(
+    jobId: string,
+    queue?: string,
+  ): Promise<{ job: BullMQJob; queue: string } | null> {
+    for (const name of queue ? [queue] : this.getQueueNames()) {
+      const client = await this.getQueue(name);
+      const job = await client.getJob(this.toBullMQId(jobId));
+      if (job) return { job: job as BullMQJob, queue: name };
+    }
+    return null;
+  }
+
+  private async requireJob(
+    jobId: string,
+    queue?: string,
+  ): Promise<{ job: BullMQJob; queue: string }> {
+    const found = await this.findJob(jobId, queue);
+    if (!found) {
+      throw new IgniterJobsError({
+        code: "JOBS_NOT_FOUND",
+        message: `Job "${jobId}" not found${queue ? ` in queue "${queue}"` : ""}.`,
+      });
+    }
+    return found;
+  }
+
+  private async resolveStatus(
+    job: BullMQJob,
+    queueName: string,
+  ): Promise<IgniterJobStatus> {
+    const state: string = await job.getState();
+    switch (state) {
+      case "active":
+      case "completed":
+      case "failed":
+      case "delayed":
+        return state;
+      default: {
+        const queue = await this.getQueue(queueName);
+        return (await queue.isPaused()) ? "paused" : "waiting";
+      }
+    }
+  }
+
+  private toBullMQTypes(status: IgniterJobStatus, isPaused: boolean): JobType[] {
+    if (status === "waiting") return isPaused ? [] : WAITING_TYPES;
+    if (status === "paused") return isPaused ? WAITING_TYPES : [];
+    return [status];
+  }
+
+  private mapJob(
+    job: BullMQJob,
+    queue: string,
+    status: IgniterJobStatus,
+  ): IgniterJobSearchResult {
+    const { input, metadata, scope } = job.data ?? {};
+    return {
+      id: this.fromBullMQId(job.id!),
+      name: job.name,
+      queue,
+      status,
+      input,
+      result: job.returnvalue ?? undefined,
+      error: job.failedReason || undefined,
+      progress: this.toProgress(job),
+      attemptsMade: job.attemptsMade,
+      priority: job.opts.priority ? LOWEST_PRIORITY - job.opts.priority : 0,
+      createdAt: new Date(job.timestamp),
+      startedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+      completedAt: job.finishedOn ? new Date(job.finishedOn) : undefined,
+      metadata,
+      scope,
+    };
+  }
+
+  private toProgress(job: BullMQJob): number {
+    return typeof job.progress === "number" ? job.progress : 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Processing
+  // ---------------------------------------------------------------------------
+
+  private async processJob(
+    state: WorkerState,
+    queueName: string,
+    job: BullMQJob,
+  ): Promise<unknown> {
+    if (!IgniterJobsScheduleRulesUtils.shouldRun(job.data.rules)) {
+      await this.writeLog(job, "info", "Run skipped by schedule rules.");
+      return { skipped: true };
+    }
+
+    const cron = this.cronsByQueue.get(queueName)?.get(job.name);
+    const definition = this.jobsByQueue.get(queueName)?.get(job.name);
+    const isCron = job.repeatJobKey?.startsWith(CRON_SCHEDULER_PREFIX);
+    const target = isCron ? cron : definition;
+    if (!target) {
+      throw new IgniterJobsError({
+        code: "JOBS_NOT_REGISTERED",
+        message: `Job "${job.name}" is not registered for queue "${queueName}".`,
+      });
+    }
+
+    const hooks = isCron ? undefined : definition;
+    const context = this.createExecutionContext(queueName, job, hooks);
+    const startedAt = new Date();
+    await this.writeLog(job, "info", "Job started.");
+    await this.runSafely(() =>
+      hooks?.onStart?.({ ...context, startedAt } as never),
+    );
+
+    try {
+      const result = await target.handler(context as never);
+      const duration = Date.now() - startedAt.getTime();
+      state.processed += 1;
+      state.totalDuration += duration;
+      await this.writeLog(job, "info", `Job completed in ${duration}ms.`);
+      await this.runSafely(() =>
+        hooks?.onSuccess?.({
+          ...context,
+          startedAt,
+          duration,
+          result,
+        } as never),
+      );
+      return result;
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      state.failed += 1;
+      await this.writeLog(job, "error", error.message);
+      await this.runSafely(() =>
+        hooks?.onFailure?.({
+          ...context,
+          startedAt,
+          duration: Date.now() - startedAt.getTime(),
+          error,
+          // `attemptsMade` only counts attempts finished before this one.
+          isFinalAttempt:
+            error.name === "UnrecoverableError" ||
+            job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+        } as never),
+      );
+      throw error;
+    }
+  }
+
+  private createExecutionContext(
+    queueName: string,
+    job: BullMQJob,
+    hooks?: IgniterJobDefinition<any, any, any>,
+  ) {
+    const context = {
+      input: job.data.input,
+      context: {},
+      job: {
+        id: this.fromBullMQId(job.id!),
+        name: job.name,
+        queue: queueName,
+        attemptsMade: job.attemptsMade,
+        maxAttempts: job.opts.attempts ?? 1,
+        createdAt: new Date(job.timestamp),
+        metadata: job.data.metadata,
+        updateProgress: async (progress: number, message?: string) => {
+          await job.updateProgress(progress);
+          await this.runSafely(() =>
+            hooks?.onProgress?.({ ...context, progress, message } as never),
+          );
+        },
+      },
+      scope: job.data.scope,
+    };
+    return context;
+  }
+
+  private attachWorkerEvents(
+    state: WorkerState,
+    queueName: string,
+    worker: BullMQWorker,
+  ): void {
+    const { handlers } = state;
+
+    // BullMQ emits "drained" before the "completed"/"failed" of the last job, so
+    // `onIdle` waits until no job is active.
+    const notifyIdle = () => {
+      if (!state.idlePending || state.activeJobs.size > 0) return;
+      state.idlePending = false;
+      void this.runSafely(() => handlers?.onIdle?.());
+    };
+
+    worker.on("active", (job) => {
+      state.idlePending = false;
+      state.activeJobs.add(`${queueName}:${job.id}`);
+      void this.runSafely(() =>
+        handlers?.onActive?.({ job: this.mapJob(job, queueName, "active") }),
+      );
+    });
+    worker.on("completed", (job, result) => {
+      state.activeJobs.delete(`${queueName}:${job.id}`);
+      void this.runSafely(() =>
+        handlers?.onSuccess?.({
+          job: this.mapJob(job, queueName, "completed"),
+          result,
+        }),
+      );
+      notifyIdle();
+    });
+    worker.on("failed", (job, error) => {
+      if (!job) return;
+      state.activeJobs.delete(`${queueName}:${job.id}`);
+      void this.runSafely(() =>
+        handlers?.onFailure?.({
+          job: this.mapJob(job, queueName, "failed"),
+          error,
+        }),
+      );
+      notifyIdle();
+    });
+    worker.on("drained", () => {
+      state.idlePending = true;
+      notifyIdle();
+    });
+  }
+
+  private toWorkerHandle(state: WorkerState): IgniterJobsWorkerHandle {
+    return {
+      id: state.id,
+      queues: [...state.queues],
+      pause: async () => {
+        state.paused = true;
+        await Promise.all(state.workers.map((worker) => worker.pause()));
+      },
+      resume: async () => {
+        for (const worker of state.workers) worker.resume();
+        state.paused = false;
+      },
+      close: () => this.closeWorker(state),
+      isRunning: () => !state.closed && !state.paused,
+      isPaused: () => state.paused,
+      isClosed: () => state.closed,
+      getMetrics: async (): Promise<IgniterJobsWorkerMetrics> => ({
+        processed: state.processed,
+        failed: state.failed,
+        avgDuration:
+          state.processed > 0 ? state.totalDuration / state.processed : 0,
+        concurrency: state.concurrency,
+        uptime: Date.now() - state.startedAt,
+      }),
+    };
+  }
+
+  private async closeWorker(state: WorkerState): Promise<void> {
+    state.closed = true;
+    await Promise.all(state.workers.map((worker) => worker.close()));
+    this.workers.delete(state.id);
+  }
+
+  /** Hooks and observers must never affect job processing. */
+  private async runSafely(
+    fn: () => void | Promise<void> | undefined,
+  ): Promise<void> {
+    try {
+      await fn();
+    } catch {
+      // Intentionally ignored.
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Logs
+  // ---------------------------------------------------------------------------
+
+  private async writeLog(
+    job: BullMQJob,
+    level: LogLevel,
+    message: string,
+  ): Promise<void> {
+    // Best effort: a lost log line must not fail or repeat the job.
+    await this.runSafely(async () => {
+      await job.log(
+        JSON.stringify({ timestamp: new Date().toISOString(), level, message }),
       );
     });
   }
 
-  public async shutdown(): Promise<void> {
-    await this.subscriber.quit();
-    // BullMQ adapter does not expose global shutdown on the core adapter in a single method;
-    // queue/worker cleanup is handled by worker close and queue obliterate.
-  }
-
-  private core(): CoreAdapter {
-    if (!this.coreAdapter) {
-      // We only need the Redis connection. The wrapped job handlers can create real context.
-      this.coreAdapter = createBullMQAdapter({
-        store: { client: this.redis } as any,
-      }) as unknown as CoreAdapter;
+  private parseLogEntry(entry: string): IgniterJobsJobLog {
+    try {
+      const parsed = JSON.parse(entry);
+      if (typeof parsed?.message === "string" && parsed.timestamp) {
+        return {
+          timestamp: new Date(parsed.timestamp),
+          level: parsed.level,
+          message: parsed.message,
+        };
+      }
+    } catch {
+      // fall back to plain string
     }
-    return this.coreAdapter;
+    return { timestamp: new Date(), level: "info", message: entry };
   }
 
-  private async executor(): Promise<CoreMergedExecutor> {
-    if (!this.executorDirty && this.coreExecutor) return this.coreExecutor;
-
-    const routers: Record<string, JobsRouter<any>> = {};
-    const flattened: Record<string, CoreJobDefinition<any, any, any>> = {};
-
-    const allQueues = new Set<string>([
-      ...this.jobsByQueue.keys(),
-      ...this.cronsByQueue.keys(),
-    ]);
-
-    for (const queueName of allQueues) {
-      const coreJobs: Record<string, CoreJobDefinition<any, any, any>> = {};
-
-      const jobs = this.jobsByQueue.get(queueName);
-      if (jobs) {
-        for (const [jobName, def] of jobs.entries()) {
-          const queue = def.queue ? `${queueName}.${def.queue}` : queueName;
-          const fullQueue = IgniterJobsPrefix.buildQueueName(queue);
-          coreJobs[jobName] = this.toCoreJobDefinition(
-            queueName,
-            jobName,
-            def,
-            fullQueue,
-          );
-        }
-      }
-
-      const crons = this.cronsByQueue.get(queueName);
-      if (crons) {
-        for (const [cronName, def] of crons.entries()) {
-          const fullQueue = IgniterJobsPrefix.buildQueueName(queueName);
-          coreJobs[cronName] = this.toCoreCronJobDefinition(
-            queueName,
-            cronName,
-            def,
-            fullQueue,
-          );
-        }
-      }
-
-      if (Object.keys(coreJobs).length === 0) continue;
-
-      routers[queueName] = this.core().router({
-        jobs: coreJobs as any,
-        namespace: queueName,
-      });
-
-      for (const [jobName, def] of Object.entries(coreJobs)) {
-        flattened[`${queueName}.${jobName}`] = def;
-      }
-    }
-
-    // Register jobs in bulk so management APIs and workers can resolve handlers.
-    await this.core().bulkRegister(flattened as any);
-
-    this.coreExecutor = this.core().merge(routers as any) as any;
-    this.executorDirty = false;
-    return this.coreExecutor as CoreMergedExecutor;
-  }
-
-  private toCoreQueueName(queueName: string): string {
-    return IgniterJobsPrefix.buildQueueName(queueName);
-  }
+  // ---------------------------------------------------------------------------
+  // Streams
+  // ---------------------------------------------------------------------------
 
   private getJobStreamChannel(queue: string, jobId: string): string {
     return `${IgniterJobsPrefix.BASE_PREFIX}:stream:${queue}:${jobId}:live`;
@@ -680,180 +1281,5 @@ export class IgniterJobsBullMQAdapter implements IgniterJobsAdapter {
     } catch {
       return null;
     }
-  }
-
-  private mapQueueInfo(info: any): IgniterJobsQueueInfo {
-    return {
-      name: this.fromCoreQueueName(info.name),
-      isPaused: info.isPaused,
-      jobCounts: info.jobCounts,
-    };
-  }
-
-  private fromCoreQueueName(full: string): string {
-    const prefix = `${IgniterJobsPrefix.BASE_PREFIX}:`;
-    return full.startsWith(prefix) ? full.slice(prefix.length) : full;
-  }
-
-  private mapJob(job: any, queue?: string): IgniterJobSearchResult {
-    const q =
-      queue ??
-      this.fromCoreQueueName(job.metadata?.queue ?? job.queueName ?? "");
-    const scope = (job.metadata as any)?.__igniter_jobs_scope;
-    return {
-      id: job.id,
-      name: job.name,
-      queue: q,
-      status: job.status,
-      input: job.payload,
-      result: job.result,
-      error: job.error,
-      progress: typeof job.progress === "number" ? job.progress : 0,
-      attemptsMade: job.attemptsMade ?? 0,
-      priority: job.priority ?? 0,
-      createdAt: job.createdAt,
-      startedAt: job.processedAt,
-      completedAt: job.completedAt,
-      metadata: job.metadata,
-      scope,
-    };
-  }
-
-  private mapWorker(handle: any): IgniterJobsWorkerHandle {
-    const queues = (handle as any).config?.queues ?? [
-      (handle as any).queueName,
-    ];
-    return {
-      id: handle.id,
-      queues: (queues as string[]).map((q) => this.fromCoreQueueName(q)),
-      pause: () => handle.pause(),
-      resume: () => handle.resume(),
-      close: () => handle.close(),
-      isRunning: () => handle.isRunning(),
-      isPaused: () => handle.isPaused(),
-      isClosed: () => handle.isClosed(),
-      getMetrics: async () => handle.getMetrics() as IgniterJobsWorkerMetrics,
-    };
-  }
-
-  private toCoreJobDefinition(
-    queueName: string,
-    jobName: string,
-    def: IgniterJobDefinition<any, any, any>,
-    fullQueueName: string,
-  ): CoreJobDefinition<any, any, any> {
-    const handler = async (ctx: CoreJobExecutionContext<any, any>) => {
-      const updateProgress =
-        typeof (ctx.job as any)?.updateProgress === "function"
-          ? async (progress: number, message?: string) => {
-              await (ctx.job as any).updateProgress(progress);
-              await def.onProgress?.({
-                input: ctx.input as any,
-                context: ctx.context as any,
-                job: {
-                  id: ctx.job.id,
-                  name: jobName,
-                  queue: queueName,
-                  attemptsMade: ctx.job.attemptsMade,
-                  createdAt: (ctx.job as any).createdAt,
-                  metadata: ctx.job.metadata,
-                  updateProgress,
-                },
-                scope: (ctx.job.metadata as any)?.__igniter_jobs_scope,
-                progress,
-                message,
-              } as any);
-            }
-          : undefined;
-
-      return def.handler({
-        input: ctx.input as any,
-        context: ctx.context as any,
-        job: {
-          id: ctx.job.id,
-          name: jobName,
-          queue: queueName,
-          attemptsMade: ctx.job.attemptsMade,
-          createdAt: (ctx.job as any).createdAt,
-          metadata: ctx.job.metadata,
-          updateProgress,
-        },
-        scope: (ctx.job.metadata as any)?.__igniter_jobs_scope,
-      } as any);
-    };
-
-    return {
-      name: jobName,
-      input: def.input as any,
-      handler,
-      queue: { name: fullQueueName },
-      attempts: def.attempts,
-      priority: def.priority,
-      delay: def.delay,
-      removeOnComplete: def.removeOnComplete as any,
-      removeOnFail: def.removeOnFail as any,
-      metadata: def.metadata as any,
-      limiter: def.limiter as any,
-      onStart: def.onStart as any,
-      onSuccess: def.onSuccess as any,
-      onFailure: def.onFailure as any,
-      onProgress: def.onProgress as any,
-    } as any;
-  }
-
-  private toCoreCronJobDefinition(
-    queueName: string,
-    cronName: string,
-    def: IgniterCronDefinition<any, any>,
-    fullQueueName: string,
-  ): CoreJobDefinition<any, any, any> {
-    const handler = async (ctx: CoreJobExecutionContext<any, any>) => {
-      return def.handler({
-        context: ctx.context as any,
-        job: {
-          id: ctx.job.id,
-          name: cronName,
-          queue: queueName,
-          attemptsMade: ctx.job.attemptsMade,
-          createdAt: (ctx.job as any).createdAt,
-          metadata: ctx.job.metadata,
-        },
-        scope: (ctx.job.metadata as any)?.__igniter_jobs_scope,
-      } as any);
-    };
-
-    return {
-      name: cronName,
-      handler,
-      queue: { name: fullQueueName },
-      repeat: {
-        cron: def.cron,
-        tz: def.tz,
-        limit: def.maxExecutions,
-        startDate: def.startDate,
-        endDate: def.endDate,
-      },
-      metadata:
-        def.onlyBusinessHours ||
-        def.skipWeekends ||
-        def.businessHours ||
-        def.onlyWeekdays ||
-        def.skipDates ||
-        (def.startDate && def.endDate)
-          ? {
-              advancedScheduling: {
-                onlyBusinessHours: def.onlyBusinessHours,
-                skipWeekends: def.skipWeekends,
-                businessHours: def.businessHours,
-                skipDates: toDateArray(def.skipDates),
-                onlyWeekdays: def.onlyWeekdays,
-                between:
-                  def.startDate && def.endDate
-                    ? [def.startDate, def.endDate]
-                    : undefined,
-              },
-            }
-          : undefined,
-    } as any;
   }
 }
