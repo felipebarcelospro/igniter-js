@@ -1,6 +1,6 @@
 {
   "name": "@igniter-js/caller",
-  "version": "0.1.58",
+  "version": "0.2.0",
   "description": "Type-safe HTTP client for Igniter.js with interceptors, retries, caching, StandardSchema validation, response adapters, and a React client (@igniter-js/caller/client)",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
