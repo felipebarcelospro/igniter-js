@@ -36,14 +36,8 @@ export const IGNITER_COLLECTION_ERROR_CODES = {
   VIEW_NOT_FOUND: "COLLECTION_VIEW_NOT_FOUND",
   /** Hook execution failed */
   HOOK_EXECUTION_FAILED: "COLLECTION_HOOK_EXECUTION_FAILED",
-  /** Transform error */
-  TRANSFORM_ERROR: "COLLECTION_TRANSFORM_ERROR",
-  /** Stat expression error */
-  STAT_EXPRESSION_ERROR: "COLLECTION_STAT_EXPRESSION_ERROR",
   /** Hook is invalid */
   HOOK_INVALID: "COLLECTION_HOOK_INVALID",
-  /** Unknown transform type */
-  TRANSFORM_UNKNOWN: "COLLECTION_TRANSFORM_UNKNOWN",
   /** Action not found */
   ACTION_NOT_FOUND: "COLLECTION_ACTION_NOT_FOUND",
   /** Unsupported file format in watcher */

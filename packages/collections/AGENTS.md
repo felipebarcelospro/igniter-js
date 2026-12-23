@@ -49,7 +49,7 @@ Understanding the internal structure is crucial for correctly implementing new f
   - `node-fs.adapter.ts`: Standard Node.js filesystem integration using `fs/promises`. Ensures cross-runtime compatibility for traditional environments.
   - `bun-redis.adapter.ts`: Bun-native Redis client wrapper. Supports key-based storage with TTL and Pub/Sub notifications for distributed state.
   - `bun-s3.adapter.ts`: Bun-native S3 client for object storage. Supports R2, MinIO, and AWS. Handles pagination automatically to present a unified "list" view.
-  - `mock.adapter.ts`: High-fidelity in-memory adapter for testing with call tracking and state snapshots.
+  - `mock.adapter.ts`: High-fidelity in-memory adapter for testing with call tracking and state snapshots. Path separators are normalized to `/` internally, so tests can simulate Windows-style paths on any OS.
 - `src/builders/`: Handles the configuration stage using the immutable builder pattern.
   - `index.ts`: Barrel export for builders.
   - `main.builder.ts`: Entry point for `IgniterCollections`. Accumulates global config (adapter, telemetry, logger, global hooks).
@@ -207,7 +207,8 @@ The `findMany` operation is a read-heavy pipeline that applies filtering in-memo
 1.  **Context Resolution:** Calls `manager.resolveContext()` to get fresh context for this operation.
 2.  **Telemetry (Started):** Emits `igniter.collections.document.findMany.started`.
 3.  **Pattern Conversion:** Combines `basePath` + collection `patterns`, replacing variables like `{id}` with glob wildcards (`*`).
-4.  **Listing:** Calls `adapter.list()` using the glob pattern. Native filesystem adapters support hidden directories implicitly. 
+4.  **Listing:** Calls `adapter.list()` using the glob pattern. Native filesystem adapters support hidden directories implicitly.
+5.  **Pattern Matching:** For each listed file, `IgniterCollectionPath.extract()` matches the collection pattern against the file path to extract variables (e.g., `{id}`). Separators are normalized (`\` → `/`) before matching, so absolute paths returned by adapters work on both POSIX and Windows. 
 5.  **Parallel Load:**
     -   Iterates over file list.
     -   Calls `adapter.read()`.
@@ -319,10 +320,26 @@ const DashboardView = IgniterCollectionView.create('dashboard')
       stats: { totalPosts: posts.length, totalAuthors: authors.length }
     };
   })
-  .withTree([
-    { component: 'Metric', valuePath: '/stats/totalPosts' },
-    { component: 'Table', valuePath: '/items' }
-  ])
+  .withSpec({
+    root: 'stack',
+    elements: {
+      stack: {
+        type: 'Stack',
+        props: { direction: 'vertical', gap: 'md', align: null, justify: null },
+        children: ['metric', 'table'],
+      },
+      metric: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+      table: {
+        type: 'Table',
+        props: { data: { $state: '/items' } },
+        children: [],
+      },
+    },
+  })
   .addAction('export', {
     description: 'Export to CSV',
     handler: async ({ manager, params }) => ({ success: true })
@@ -340,13 +357,13 @@ const DashboardView = IgniterCollectionView.create('dashboard')
 
 #### 6.4 View Render Flow (v2.0)
 1. **View Lookup:** Finds view by name in global `IgniterCollectionViewManager`.
-2. **Validation:** Confirms `getData` exists.
+2. **Validation:** Confirms `getData` and `spec` exist.
 3. **Telemetry (Started):** Emits `igniter.collections.view.render.started`.
-4. **Hook Execution:** Calls `getData({ manager, options })`. Returns `{ items, stats?, extra? }`.
-5. **Transform Engine:** Applies `transforms` sequentially to `items`.
-6. **Stats Calculation:** Computes declarative stats over final items.
+4. **Hook Execution:** Calls `getData({ manager, context, options })`. Returns state fragments.
+5. **State Merge:** Deep-merges hook state into `spec.state` via `mergeViewSpecState`.
+6. **Spec Validation:** Runs `validateSpec` on the merged spec.
 7. **Telemetry (Success):** Emits `igniter.collections.view.render.success`.
-8. **Return Result:** Returns `IgniterCollectionViewRenderResult`.
+8. **Return Result:** Returns `IgniterCollectionViewRenderResult` with full `spec`.
 
 ### 7. TypeScript File Loading Deep Dive
 
@@ -394,9 +411,16 @@ export default IgniterCollectionView.create('dashboard')
       stats: { totalPosts: posts.length, totalAuthors: authors.length }
     };
   })
-  .withTree([
-    { component: 'Metric', valuePath: '/stats/totalPosts' }
-  ])
+  .withSpec({
+    root: 'root',
+    elements: {
+      root: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+    },
+  })
   .build();
 ```
 
@@ -711,8 +735,8 @@ Understanding how `@igniter-js/collections` is distributed helps in selecting th
 | `withTitle()` | `title: string` | `this` | Sets the display title. |
 | `withDescription()` | `description: string` | `this` | Sets the description. |
 | `withMetadata()` | `metadata: Record<string, any>` | `this` | Sets free-form metadata (icon, order, color, etc.). |
-| `withData()` | `hook: Hook` | `this` | Sets the data hook (**Mandatory**). |
-| `withTree()` | `tree: Node[]` | `this` | Sets the UI component tree. |
+| `withData()` | `hook: Hook` | `this` | Sets the data hook (**Mandatory**). Returns state merged into `spec.state`. |
+| `withSpec()` | `spec: Spec` | `this` | Sets the json-render UI spec (**Mandatory**). |
 | `addAction()` | `name: string, action: Action` | `this` | Adds an action. |
 | `build()` | None | `Definition` | Returns the immutable view definition. |
 
@@ -1039,9 +1063,16 @@ const FormView = IgniterCollectionView.create('form-list')
       stats: { totalForms: items.length }
     };
   })
-  .withTree([
-    { component: 'FormList', valuePath: '/items' },
-  ])
+  .withSpec({
+    root: 'root',
+    elements: {
+      root: {
+        type: 'FormList',
+        props: { data: { $state: '/items' } },
+        children: [],
+      },
+    },
+  })
   .build();
 ```
 
@@ -1086,12 +1117,36 @@ const Dashboard = IgniterCollectionView.create('dashboard')
       }
     };
   })
-  .withTree([
-    { component: 'Metric', valuePath: '/stats/totalPosts' },
-    { component: 'Metric', valuePath: '/stats/totalAuthors' },
-    { component: 'Metric', valuePath: '/stats/totalComments' },
-    { component: 'Table', valuePath: '/items' }
-  ])
+  .withSpec({
+    root: 'stack',
+    elements: {
+      stack: {
+        type: 'Stack',
+        props: { direction: 'vertical', gap: 'md', align: null, justify: null },
+        children: ['metricPosts', 'metricAuthors', 'metricComments', 'table'],
+      },
+      metricPosts: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+      metricAuthors: {
+        type: 'Metric',
+        props: { label: 'Total Authors', value: { $state: '/stats/totalAuthors' }, format: 'number' },
+        children: [],
+      },
+      metricComments: {
+        type: 'Metric',
+        props: { label: 'Total Comments', value: { $state: '/stats/totalComments' }, format: 'number' },
+        children: [],
+      },
+      table: {
+        type: 'Table',
+        props: { data: { $state: '/items' } },
+        children: [],
+      },
+    },
+  })
   .build();
 ```
 

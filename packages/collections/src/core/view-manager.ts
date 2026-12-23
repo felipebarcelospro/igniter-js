@@ -30,6 +30,7 @@ import type {
 import { IgniterCollectionViewInstance } from "./view-instance";
 import { StdSchema } from "../utils/schema";
 import { IgniterCollectionPath } from "../utils/path";
+import { mergeViewSpecState, validateViewSpec } from "../utils/view-spec";
 import type { IgniterCollectionTelemetryEventsType } from "../telemetry";
 
 /**
@@ -140,7 +141,8 @@ export class IgniterCollectionViewManager implements IIgniterCollectionViewManag
       attributes: {
         'ctx.view.name': view.name,
         'ctx.has_hook': !!view.getData,
-        'ctx.has_actions': !!view.actions && Object.keys(view.actions).length > 0
+        'ctx.has_actions': !!view.actions && Object.keys(view.actions).length > 0,
+        'ctx.spec.elements_count': Object.keys(view.spec.elements ?? {}).length,
       }
     });
 
@@ -395,10 +397,27 @@ export class IgniterCollectionViewManager implements IIgniterCollectionViewManag
       });
     }
 
+    const spec = mergeViewSpecState(view.spec, hookResult);
+
+    const validation = validateViewSpec(spec);
+    if (!validation.valid) {
+      throw new IgniterCollectionError({
+        message: `Rendered spec for view "${view.name}" is invalid: ${validation.issues.join('; ')}`,
+        code: IGNITER_COLLECTION_ERROR_CODES.VIEW_INVALID_CONFIGURATION,
+        statusCode: 500,
+        details: {
+          'ctx.package': '@igniter-js/collections',
+          'ctx.operation': 'renderWithHook',
+          'ctx.view': view.name,
+          'ctx.validation.errors': validation.issues,
+        },
+      });
+    }
+
     return {
       view,
-      data: hookResult,
-      renderedAt: new Date().toISOString()
+      spec,
+      renderedAt: new Date().toISOString(),
     };
   }
 

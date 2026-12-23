@@ -620,12 +620,36 @@ const DashboardView = IgniterCollectionView.create('dashboard')
       }
     };
   })
-  .withTree([
-    { component: 'Metric', props: { title: 'Total Posts' }, valuePath: '/stats/totalPosts' },
-    { component: 'Metric', props: { title: 'Total Authors' }, valuePath: '/stats/totalAuthors' },
-    { component: 'Metric', props: { title: 'Total Comments' }, valuePath: '/stats/totalComments' },
-    { component: 'Table', props: { columns: ['title', 'category', 'views'] }, valuePath: '/items' },
-  ])
+  .withSpec({
+    root: 'stack',
+    elements: {
+      stack: {
+        type: 'Stack',
+        props: { direction: 'vertical', gap: 'md', align: null, justify: null },
+        children: ['metricPosts', 'metricAuthors', 'metricComments', 'table'],
+      },
+      metricPosts: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+      metricAuthors: {
+        type: 'Metric',
+        props: { label: 'Total Authors', value: { $state: '/stats/totalAuthors' }, format: 'number' },
+        children: [],
+      },
+      metricComments: {
+        type: 'Metric',
+        props: { label: 'Total Comments', value: { $state: '/stats/totalComments' }, format: 'number' },
+        children: [],
+      },
+      table: {
+        type: 'Table',
+        props: { data: { $state: '/items' } },
+        children: [],
+      },
+    },
+  })
   .addAction('export', {
     description: 'Export to CSV',
     async handler({ manager, context, params }) {
@@ -646,9 +670,9 @@ const docs = IgniterCollections.create()
 
 // Render the global view
 const dashboard = await docs.views.get('dashboard').render();
-console.log(dashboard.stats.totalPosts);    // 42
-console.log(dashboard.stats.totalAuthors);  // 8
-console.log(dashboard.items);               // All posts
+console.log(dashboard.spec.state?.stats?.totalPosts);    // 42
+console.log(dashboard.spec.state?.stats?.totalAuthors);  // 8
+console.log(dashboard.spec.state?.items);               // All posts
 ```
 
 ### View Definition (JSON File)
@@ -659,10 +683,26 @@ console.log(dashboard.items);               // All posts
   "name": "dashboard",
   "title": "Blog Dashboard",
   "getData": "./hooks/dashboard.ts",
-  "tree": [
-    { "component": "Metric", "valuePath": "/stats/totalPosts" },
-    { "component": "Table", "valuePath": "/items" }
-  ]
+  "spec": {
+    "root": "stack",
+    "elements": {
+      "stack": {
+        "type": "Stack",
+        "props": { "direction": "vertical", "gap": "md", "align": null, "justify": null },
+        "children": ["metric", "table"]
+      },
+      "metric": {
+        "type": "Metric",
+        "props": { "label": "Total Posts", "value": { "$state": "/stats/totalPosts" }, "format": "number" },
+        "children": []
+      },
+      "table": {
+        "type": "Table",
+        "props": { "data": { "$state": "/items" } },
+        "children": []
+      }
+    }
+  }
 }
 ```
 
@@ -681,9 +721,16 @@ export default IgniterCollectionView.create('dashboard')
       stats: { totalPosts: posts.length }
     };
   })
-  .withTree([
-    { component: 'Metric', valuePath: '/stats/totalPosts' }
-  ])
+  .withSpec({
+    root: 'root',
+    elements: {
+      root: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+    },
+  })
   .build();
 ```
 
@@ -1149,12 +1196,36 @@ const AnalyticsView = IgniterCollectionView.create('analytics')
       }
     };
   })
-  .withTree([
-    { component: 'Metric', valuePath: '/stats/totalPosts' },
-    { component: 'Metric', valuePath: '/stats/totalAuthors' },
-    { component: 'Metric', valuePath: '/stats/totalComments' },
-    { component: 'Chart', valuePath: '/items' }
-  ])
+  .withSpec({
+    root: 'stack',
+    elements: {
+      stack: {
+        type: 'Stack',
+        props: { direction: 'vertical', gap: 'md', align: null, justify: null },
+        children: ['metricPosts', 'metricAuthors', 'metricComments', 'chart'],
+      },
+      metricPosts: {
+        type: 'Metric',
+        props: { label: 'Total Posts', value: { $state: '/stats/totalPosts' }, format: 'number' },
+        children: [],
+      },
+      metricAuthors: {
+        type: 'Metric',
+        props: { label: 'Total Authors', value: { $state: '/stats/totalAuthors' }, format: 'number' },
+        children: [],
+      },
+      metricComments: {
+        type: 'Metric',
+        props: { label: 'Total Comments', value: { $state: '/stats/totalComments' }, format: 'number' },
+        children: [],
+      },
+      chart: {
+        type: 'Chart',
+        props: { data: { $state: '/items' } },
+        children: [],
+      },
+    },
+  })
   .build();
 
 const docs = IgniterCollections.create()
@@ -1258,7 +1329,7 @@ class IgniterCollectionViewBuilder {
   withTitle(title: string): this
   withDescription(description: string): this
   withData(hook: ViewDataHook): this           // Required
-  withTree(tree: ViewNode[]): this
+  withSpec(spec: Spec): this
   withMetadata(metadata: Record<string, any>): this
   addAction(name: string, action: ViewAction): this
   
@@ -1273,8 +1344,8 @@ class IgniterCollectionViewBuilder {
 | `create()` | `name: string` | `Builder` | Start building a view |
 | `withTitle()` | `title: string` | `this` | Set display title |
 | `withDescription()` | `description: string` | `this` | Set description |
-| `withData()` | `hook: Function` | `this` | **Required.** Data fetching hook |
-| `withTree()` | `tree: Node[]` | `this` | UI component tree |
+| `withData()` | `hook: Function` | `this` | **Required.** Returns state merged into `spec.state` |
+| `withSpec()` | `spec: Spec` | `this` | json-render UI spec |
 | `addAction()` | `name, action` | `this` | Add view action |
 | `build()` | None | `Definition` | Build immutable definition |
 

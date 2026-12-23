@@ -407,10 +407,26 @@ export class IgniterCollectionViewRegistry {
         return null;
       }
 
+      const raw = data as Record<string, unknown>;
+
+      if ('tree' in raw) {
+        this.logger?.warn(
+          `View file uses deprecated "tree" field (use "spec" json-render format): ${filePath}`
+        );
+        return null;
+      }
+
       const definition = data as IgniterCollectionViewDefinition;
 
       if (!definition.name) {
         this.logger?.warn(`View file missing name: ${filePath}`);
+        return null;
+      }
+
+      if (!definition.spec?.root || !definition.spec?.elements) {
+        this.logger?.warn(
+          `View file missing spec.root or spec.elements: ${filePath}`
+        );
         return null;
       }
 

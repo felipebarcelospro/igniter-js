@@ -1,7 +1,7 @@
 import type { IgniterCollectionViewDataHook } from "src/types";
 
 const analyticsHook: IgniterCollectionViewDataHook = async ({ manager }) => {
-  const posts = await manager.posts.findMany();
+  const posts = await manager.collections.get('posts').findMany();
 
   return {
     posts: posts.map((item: any) => ({ ...item, enriched: true })),

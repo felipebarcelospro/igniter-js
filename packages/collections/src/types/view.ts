@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
+import type { Spec, StateModel } from '@json-render/core';
 import type { IIgniterCollectionsManager } from './manager';
 
 /**
@@ -15,13 +16,13 @@ export interface IgniterCollectionViewDefinition {
   /** Optional description */
   description?: string;
 
-  /** UI component tree (json-render compatible) */
-  tree: IgniterCollectionViewNode[];
+  /** json-render UI spec (structure; state filled at render via getData) */
+  spec: Spec;
 
   /** Custom data processing hook (file path or function) */
   getData?: string | IgniterCollectionViewDataHook;
 
-  /** Actions available for this view (compatible with json-render) */
+  /** Actions available for this view */
   actions?: Record<string, IgniterCollectionViewAction>;
 
   /** Free-form metadata for the view (icon, order, color, etc.) */
@@ -32,7 +33,6 @@ export interface IgniterCollectionViewDefinition {
 
 /**
  * Action definition for a view.
- * Fully compatible with json-render action schema.
  */
 export interface IgniterCollectionViewAction {
   /** Zod schema for action parameters (StandardSchemaV1) */
@@ -81,7 +81,6 @@ export interface IgniterCollectionViewActionContext<TParams = any> {
 
 /**
  * Result from action execution.
- * Compatible with json-render onSuccess/onError callbacks.
  */
 export interface IgniterCollectionViewActionResult<TData = any> {
   /** Success status */
@@ -93,26 +92,8 @@ export interface IgniterCollectionViewActionResult<TData = any> {
   /** Error message if failed */
   error?: string;
 
-  /** Optional state updates (json-pointer paths) */
+  /** Partial state patches (JSON Pointer paths into spec.state) */
   updates?: Record<string, any>;
-}
-
-/**
- * Component node in the view tree.
- * Compatible with json-render structure.
- */
-export interface IgniterCollectionViewNode {
-  /** Component type (e.g., "Metric", "Table", "Chart") */
-  component: string;
-
-  /** Component props */
-  props?: Record<string, any>;
-
-  /** JSON Pointer to data (e.g., "/stats/totalCount") */
-  valuePath?: string;
-
-  /** Nested children components */
-  children?: IgniterCollectionViewNode[];
 }
 
 /**
@@ -140,12 +121,11 @@ export interface IgniterCollectionViewDataHookContext {
 }
 
 /**
- * Data hook function signature for global views.
- * Returns any data structure — the developer controls the shape.
+ * Data hook returns state fragments merged into spec.state at render time.
  */
 export type IgniterCollectionViewDataHook = (
   context: IgniterCollectionViewDataHookContext
-) => Promise<any>;
+) => Promise<StateModel>;
 
 /**
  * Final render result returned to user.
@@ -154,8 +134,8 @@ export interface IgniterCollectionViewRenderResult {
   /** View definition */
   view: IgniterCollectionViewDefinition;
 
-  /** Rendered data (free-form, controlled by getData hook) */
-  data: any;
+  /** Complete json-render spec (structure + merged state) */
+  spec: Spec;
 
   /** Timestamp of render */
   renderedAt: string;
@@ -256,7 +236,7 @@ export interface IIgniterCollectionViewManagerInternal
    *
    * @param name - View name
    * @param options - Optional query overrides
-   * @returns Rendered view result with data
+   * @returns Rendered view result with json-render spec
    */
   render(
     name: string,

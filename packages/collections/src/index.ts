@@ -197,7 +197,6 @@ export type {
   IgniterCollectionViewActionHandler,
   IgniterCollectionViewActionContext,
   IgniterCollectionViewActionResult,
-  IgniterCollectionViewNode,
   IgniterCollectionViewQuery,
   IgniterCollectionViewDataHookContext,
   IgniterCollectionViewDataHook,
@@ -227,9 +226,7 @@ export {
 } from "./utils/id";
 
 export {
-  IgniterCollectionViewJSONPointer,
-} from "./utils/view-json-pointer";
-
-export {
   IgniterCollectionLoader,
 } from "./utils/loader";
+
+export type { Spec, StateModel } from "@json-render/core";

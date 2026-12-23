@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { IgniterCollections, IgniterCollectionModel, IgniterCollectionView } from "../index";
 import { IgniterCollectionMockAdapter } from "../adapters/mock.adapter";
+import { createMetricViewSpec } from "../tests/helpers/view-spec";
 
 describe("Context Injection", () => {
   const createDocs = () => {
@@ -21,7 +22,8 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
-    const result = await docs.posts.create({ data: { title: "Hello" } });
+    const posts = docs.collections.get('posts');
+    const result = await posts.create({ data: { title: "Hello" } });
 
     expect(result.injected).toBe(true);
   });
@@ -35,10 +37,12 @@ describe("Context Injection", () => {
         return { ...value, readAt: Date.now() };
       })
       .build();
+    
 
     const docs = createDocs().addCollection(Posts).build();
-    await docs.posts.create({ data: { title: "Hello" }, id: "1" });
-    const result = await docs.posts.findUnique({ where: { id: "1" } });
+    const posts = docs.collections.get('posts');
+    await posts.create({ data: { title: "Hello" }, id: "1" });
+    const result = await posts.findUnique({ where: { id: "1" } });
 
     expect(result?.readAt).toBeDefined();
   });
@@ -54,9 +58,10 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
-    await docs.posts.create({ data: { title: "A" }, id: "1" });
-    await docs.posts.create({ data: { title: "B" }, id: "2" });
-    const results = await docs.posts.findMany();
+    const posts = docs.collections.get('posts');
+    await posts.create({ data: { title: "A" }, id: "1" });
+    await posts.create({ data: { title: "B" }, id: "2" });
+    const results = await posts.findMany();
 
     expect(results.every((r: any) => r.listed)).toBe(true);
   });
@@ -72,8 +77,9 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
-    await docs.posts.create({ data: { title: "Hello" }, id: "1" });
-    const result = await docs.posts.update({
+    const posts = docs.collections.get('posts');
+    await posts.create({ data: { title: "Hello" }, id: "1" });
+    const result = await posts.update({
       where: { id: "1" },
       data: { title: "Updated" },
     });
@@ -92,8 +98,9 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
-    await docs.posts.create({ data: { title: "Hello" }, id: "1" });
-    await docs.posts.delete({ where: { id: "1" } });
+    const posts = docs.collections.get('posts');
+    await posts.create({ data: { title: "Hello" }, id: "1" });
+    await posts.delete({ where: { id: "1" } });
 
     // Should not throw
     expect(true).toBe(true);
@@ -102,6 +109,7 @@ describe("Context Injection", () => {
   it("should inject context into view getData hook", async () => {
     const DashboardView = IgniterCollectionView.create("dashboard")
       .withTitle("Dashboard")
+      .withSpec(createMetricViewSpec('/userId'))
       .withData(async ({ manager, context }) => {
         const ctx = context as { db: string; auth: { userId: string } };
         expect(ctx.db).toBe("connected");
@@ -112,12 +120,13 @@ describe("Context Injection", () => {
     const docs = createDocs().addView(DashboardView).build();
     const result = await docs.views.get("dashboard")!.render();
 
-    expect(result.data.userId).toBe("123");
+    expect(result.spec.state?.userId).toBe("123");
   });
 
   it("should inject context into view action handler", async () => {
     const DashboardView = IgniterCollectionView.create("dashboard")
       .withTitle("Dashboard")
+      .withSpec(createMetricViewSpec())
       .withData(async ({ manager, context }) => ({ items: [] }))
       .addAction("test", {
         description: "Test action",
@@ -141,10 +150,11 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
+    const posts4 = docs.collections.get('posts');
     const handler = vi.fn();
     docs.on("created", handler);
 
-    await docs.posts.create({ data: { title: "Hello" } });
+    await posts4.create({ data: { title: "Hello" } });
 
     expect(handler).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -160,10 +170,11 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
+    const posts5 = docs.collections.get('posts');
     const handler = vi.fn();
     docs.on("posts:created", handler);
 
-    await docs.posts.create({ data: { title: "Hello" } });
+    await posts5.create({ data: { title: "Hello" } });
 
     expect(handler).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -178,10 +189,11 @@ describe("Context Injection", () => {
       .build();
 
     const docs = createDocs().addCollection(Posts).build();
+    const posts6 = docs.collections.get('posts');
     const handler = vi.fn();
-    docs.posts.on("created", handler);
+    posts6.on("created", handler);
 
-    await docs.posts.create({ data: { title: "Hello" } });
+    await posts6.create({ data: { title: "Hello" } });
 
     expect(handler).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -206,7 +218,8 @@ describe("Context Injection", () => {
       .addCollection(Posts)
       .build();
 
-    await docs.posts.create({ data: { title: "Hello" } });
+    const posts7 = docs.collections.get('posts');
+    await posts7.create({ data: { title: "Hello" } });
   });
 
   it("should return undefined context when no factory configured", async () => {
@@ -223,7 +236,8 @@ describe("Context Injection", () => {
       .addCollection(Posts)
       .build();
 
-    await docs.posts.create({ data: { title: "Hello" } });
+    const posts8 = docs.collections.get('posts');
+    await posts8.create({ data: { title: "Hello" } });
   });
 
   it("should call factory fresh for each operation", async () => {
@@ -242,8 +256,9 @@ describe("Context Injection", () => {
       .addCollection(Posts)
       .build();
 
-    await docs.posts.create({ data: { title: "A" }, id: "1" });
-    await docs.posts.create({ data: { title: "B" }, id: "2" });
+    const posts9 = docs.collections.get('posts');
+    await posts9.create({ data: { title: "A" }, id: "1" });
+    await posts9.create({ data: { title: "B" }, id: "2" });
 
     expect(callCount).toBe(2);
   });
