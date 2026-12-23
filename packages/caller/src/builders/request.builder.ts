@@ -20,6 +20,8 @@ import type {
   IgniterCallerSchemaValidationOptions,
 } from '../types/schemas'
 import type { IgniterCallerRequestBuilderParams } from '../types/builder'
+import type { IgniterCallerResponseAdapter } from '../types/adapter'
+import { IgniterCallerIdentityAdapter } from '../adapters/identity.adapter'
 import type {
   IgniterCallerMockHandlerDefinition,
   IgniterCallerMockRequest,
@@ -30,6 +32,12 @@ import { IgniterCallerBodyUtils } from '../utils/body'
 import { IgniterCallerCacheUtils } from '../utils/cache'
 import { IgniterCallerSchemaUtils } from '../utils/schema'
 import { IgniterCallerUrlUtils } from '../utils/url'
+import {
+  callerFailure,
+  callerSuccess,
+  isCallerSuccessStatus,
+  parseErrorResponseBody,
+} from '../utils/response-envelope'
 
 /**
  * Content types that support schema validation.
@@ -134,6 +142,9 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
   private fallbackFn?: () => any
   private cacheKey?: string
   private staleTime?: number
+  private timeoutExplicit = false
+  private staleExplicit = false
+  private retryExplicit = false
   private requestInterceptors?: IgniterCallerRequestInterceptor[]
   private responseInterceptors?: IgniterCallerResponseInterceptor[]
   private eventEmitter?: (
@@ -145,6 +156,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
   private schemaValidation?: IgniterCallerSchemaValidationOptions
   private responseTypeSchema?: z.ZodSchema<any> | StandardSchemaV1
   private mock?: IgniterCallerMockConfig
+  private adapter: IgniterCallerResponseAdapter
 
   /**
    * Creates a new request builder instance.
@@ -176,6 +188,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
     this.schemas = params.schemas
     this.schemaValidation = params.schemaValidation
     this.mock = params.mock
+    this.adapter = params.adapter ?? IgniterCallerIdentityAdapter.create()
   }
 
   /**
@@ -197,7 +210,50 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
    */
   _setUrl(url: string): this {
     this.options.url = url
+    this.applyEndpointMetaDefaults()
     return this
+  }
+
+  /**
+   * Sets the request URL.
+   *
+   * @param url - Request URL or path.
+   */
+  url(url: string): this {
+    this.options.url = url
+    this.applyEndpointMetaDefaults()
+    return this
+  }
+
+  /**
+   * Applies endpoint `meta` defaults (timeout / stale / retry) when present.
+   * Explicit builder calls still win over meta defaults.
+   */
+  private applyEndpointMetaDefaults(): void {
+    if (!this.schemas || !this.options.url) return
+
+    const { schema } = IgniterCallerSchemaUtils.findSchema(
+      this.schemas,
+      this.normalizeMockPath(this.options.url, this.options.baseURL),
+      this.options.method,
+    )
+    const meta = schema?.meta
+    if (!meta) return
+
+    if (meta.timeoutMs !== undefined && !this.timeoutExplicit) {
+      this.options.timeout = meta.timeoutMs
+    }
+    if (meta.staleTime !== undefined && !this.staleExplicit) {
+      this.staleTime = meta.staleTime
+    }
+    if (meta.retry && !this.retryExplicit) {
+      this.retryOptions = {
+        maxAttempts: meta.retry.maxAttempts ?? 3,
+        backoff: meta.retry.backoff,
+        baseDelay: meta.retry.baseDelay,
+        retryOnStatus: meta.retry.retryOnStatus,
+      }
+    }
   }
 
   /**
@@ -211,18 +267,9 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
   }
 
   /**
-   * Sets the request URL.
-   *
-   * @param url - Request URL or path.
-   */
-  url(url: string): this {
-    this.options.url = url
-    return this
-  }
-
-  /**
    * Sets the request body.
    * For GET/HEAD requests, body will be automatically converted to query params.
+   * Plain objects containing File/Blob fields are converted to FormData at execute time.
    *
    * @param body - Body payload for the request.
    */
@@ -232,12 +279,28 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
   }
 
   /**
-   * Sets URL query parameters.
+   * Sets URL path parameters (and legacy mixed query for compatibility).
+   * Prefer `.params({ id }).query({ page })` for new code.
    *
-   * @param params - Query string parameters.
+   * @param params - Path parameters and/or query extras.
    */
   params(params: Record<string, string | number | boolean>): this {
-    this.options.params = params
+    this.options.params = { ...this.options.params, ...params }
+    return this
+  }
+
+  /**
+   * Sets URL query string parameters.
+   *
+   * @param query - Query string parameters (arrays become repeated keys).
+   */
+  query(
+    query: Record<
+      string,
+      string | number | boolean | readonly (string | number | boolean)[] | null | undefined
+    >,
+  ): this {
+    this.options.query = { ...this.options.query, ...query }
     return this
   }
 
@@ -258,6 +321,44 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
    */
   timeout(timeout: number): this {
     this.options.timeout = timeout
+    this.timeoutExplicit = true
+    return this
+  }
+
+  /**
+   * Attaches an external {@link AbortSignal} that cancels the request
+   * when aborted. The internal timeout controller still applies and is
+   * linked to the external signal via `AbortSignal.any` when available,
+   * otherwise via an `abort` listener.
+   *
+   * @param signal - External abort signal (e.g. from React unmount).
+   * @returns The same builder instance for chaining.
+   *
+   * @example
+   * ```ts
+   * const controller = new AbortController()
+   * await api.get('/users').signal(controller.signal).execute()
+   * controller.abort()
+   * ```
+   */
+  signal(signal: AbortSignal): this {
+    this.options.signal = signal
+    return this
+  }
+
+  /**
+   * Sets the Fetch {@link RequestCredentials} mode for this request.
+   *
+   * @param credentials - Credentials mode (`omit`, `same-origin`, or `include`).
+   * @returns The same builder instance for chaining.
+   *
+   * @example
+   * ```ts
+   * await api.get('/me').credentials('include').execute()
+   * ```
+   */
+  credentials(credentials: RequestCredentials): this {
+    this.options.credentials = credentials
     return this
   }
 
@@ -284,6 +385,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
     options?: Omit<IgniterCallerRetryOptions, 'maxAttempts'>,
   ): this {
     this.retryOptions = { maxAttempts, ...options }
+    this.retryExplicit = true
     return this
   }
 
@@ -304,6 +406,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
    */
   stale(milliseconds: number): this {
     this.staleTime = milliseconds
+    this.staleExplicit = true
     return this
   }
 
@@ -534,10 +637,8 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
           url: safeUrl,
           durationMs,
         })
-        const cachedResult: IgniterCallerApiResponse<TResponse> = {
-          data: cached,
-          error: undefined,
-        }
+        const cachedResult: IgniterCallerApiResponse<TResponse> =
+          callerSuccess(cached)
         // Emit event for cached response
         await this.emitEvent(cachedResult)
         return cachedResult
@@ -554,10 +655,8 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
         url: safeUrl,
         error: result.error,
       })
-      const fallbackResult: IgniterCallerApiResponse<TResponse> = {
-        data: this.fallbackFn() as TResponse,
-        error: undefined,
-      }
+      const fallbackResult: IgniterCallerApiResponse<TResponse> =
+        callerSuccess(this.fallbackFn() as TResponse)
       const durationMs = Date.now() - startTime
       this.telemetry?.emit(
         'igniter.caller.request.execute.success',
@@ -581,11 +680,16 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
     }
 
     // Store in cache if successful and cache key is provided
-    if (!result.error && result.data !== undefined && effectiveCacheKey) {
+    // Store TTL is in seconds; staleTime is milliseconds.
+    if (result.ok && result.data !== undefined && effectiveCacheKey) {
+      const ttlSeconds =
+        this.staleTime !== undefined
+          ? Math.max(1, Math.ceil(this.staleTime / 1000))
+          : undefined
       await IgniterCallerCacheUtils.set(
         effectiveCacheKey,
         result.data,
-        this.staleTime,
+        ttlSeconds,
       )
     }
 
@@ -706,10 +810,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
       lastError = result.error
     }
 
-    return {
-      data: undefined,
-      error: lastError,
-    }
+    return callerFailure(lastError as IgniterCallerError)
   }
 
   private async executeSingleRequest(): Promise<IgniterCallerApiResponse<TResponse>> {
@@ -732,19 +833,19 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
       timeoutId = rebuilt.timeoutId
     }
 
-    // Validate request body if schema exists
-    if (this.schemas && this.options.body) {
+    // Validate query + request body if schemas exist
+    if (this.schemas) {
       const { schema: endpointSchema } = IgniterCallerSchemaUtils.findSchema(
         this.schemas,
         url,
         this.options.method,
       )
 
-      if (endpointSchema?.request) {
+      if (endpointSchema?.query && this.options.query) {
         try {
-          await IgniterCallerSchemaUtils.validateRequest(
-            this.options.body,
-            endpointSchema.request,
+          await IgniterCallerSchemaUtils.validateQuery(
+            this.options.query,
+            endpointSchema.query as any,
             this.schemaValidation,
             { url, method: this.options.method },
             this.logger,
@@ -752,28 +853,63 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
         } catch (error) {
           clearTimeout(timeoutId)
           const err = error as IgniterCallerError
-          this.telemetry?.emit(
-            'igniter.caller.validation.request.error',
-            {
-              level: 'error',
-              attributes: {
-                'ctx.request.method': method,
-                'ctx.request.url': safeUrl,
-                'ctx.validation.type': 'request',
-                'ctx.validation.error': err.message,
-              },
+          this.telemetry?.emit('igniter.caller.validation.query.error', {
+            level: 'error',
+            attributes: {
+              'ctx.request.method': method,
+              'ctx.request.url': safeUrl,
+              'ctx.validation.type': 'query',
+              'ctx.validation.error': err.message,
             },
+          })
+          return callerFailure(err)
+        }
+      }
+
+      if (endpointSchema?.headers && this.options.headers) {
+        try {
+          await IgniterCallerSchemaUtils.validateRequest(
+            this.options.headers,
+            endpointSchema.headers as any,
+            this.schemaValidation,
+            { url, method: this.options.method },
+            this.logger,
           )
+        } catch (error) {
+          clearTimeout(timeoutId)
+          return callerFailure(error as IgniterCallerError)
+        }
+      }
+
+      const bodySchema =
+        IgniterCallerSchemaUtils.resolveBodySchema(endpointSchema)
+      if (bodySchema && this.options.body) {
+        try {
+          await IgniterCallerSchemaUtils.validateRequest(
+            this.options.body,
+            bodySchema,
+            this.schemaValidation,
+            { url, method: this.options.method },
+            this.logger,
+          )
+        } catch (error) {
+          clearTimeout(timeoutId)
+          const err = error as IgniterCallerError
+          this.telemetry?.emit('igniter.caller.validation.request.error', {
+            level: 'error',
+            attributes: {
+              'ctx.request.method': method,
+              'ctx.request.url': safeUrl,
+              'ctx.validation.type': 'request',
+              'ctx.validation.error': err.message,
+            },
+          })
           this.logger?.error('IgniterCaller.request.validation failed', {
             method,
             url: safeUrl,
             error: err,
           })
-          // Validation failed in strict mode
-          return {
-            data: undefined,
-            error: err,
-          }
+          return callerFailure(err)
         }
       }
     }
@@ -793,25 +929,45 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
       clearTimeout(timeoutId)
 
       if (!httpResponse.ok) {
-        const errorText = await httpResponse.text().catch(() => '')
+        let errorBody: unknown = await parseErrorResponseBody(httpResponse)
 
-        return {
-          data: undefined,
-          error: new IgniterCallerError({
-            code: 'IGNITER_CALLER_HTTP_ERROR',
-            operation: 'execute',
-            message: errorText || `HTTP error! status: ${httpResponse.status}`,
-            statusText: httpResponse.statusText,
-            statusCode: httpResponse.status,
-            logger: this.logger,
-            metadata: {
-              method: this.options.method,
-              url,
-            },
-          }),
-          status: httpResponse.status,
-          headers: httpResponse.headers,
+        // Validate against endpoint error response schema when available
+        if (this.schemas && errorBody !== undefined) {
+          const { schema: endpointSchema } = IgniterCallerSchemaUtils.findSchema(
+            this.schemas,
+            url,
+            this.options.method,
+          )
+          const errorSchema =
+            endpointSchema?.responses?.[httpResponse.status]
+          if (errorSchema) {
+            try {
+              errorBody = await IgniterCallerSchemaUtils.validateResponse(
+                errorBody,
+                errorSchema,
+                httpResponse.status,
+                this.schemaValidation,
+                { url, method: this.options.method },
+                this.logger,
+              )
+            } catch {
+              // Keep raw body when error schema validation fails
+            }
+          }
         }
+
+        const err = this.adapter.adaptError(errorBody, {
+          status: httpResponse.status,
+          statusText: httpResponse.statusText,
+          message:
+            typeof errorBody === 'string' && errorBody
+              ? errorBody
+              : `HTTP error! status: ${httpResponse.status}`,
+          url,
+          method: this.options.method,
+        })
+
+        return callerFailure(err, httpResponse.status, httpResponse.headers)
       }
 
       // Detect content type from headers
@@ -868,12 +1024,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
                 status: httpResponse.status,
                 error: err,
               })
-              return {
-                data: undefined,
-                error: err,
-                status: httpResponse.status,
-                headers: httpResponse.headers,
-              }
+              return callerFailure(err, httpResponse.status, httpResponse.headers)
             }
           }
         }
@@ -916,12 +1067,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
                 status: httpResponse.status,
                 error: err,
               })
-              return {
-                data: undefined,
-                error: err,
-                status: httpResponse.status,
-                headers: httpResponse.headers,
-              }
+              return callerFailure(err, httpResponse.status, httpResponse.headers)
             }
             data = result.data
           }
@@ -962,12 +1108,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
                   status: httpResponse.status,
                   error: err,
                 })
-                return {
-                  data: undefined,
-                  error: err,
-                  status: httpResponse.status,
-                  headers: httpResponse.headers,
-                }
+                return callerFailure(err, httpResponse.status, httpResponse.headers)
               }
               data = result.value
             } catch (error) {
@@ -1002,23 +1143,22 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
                 status: httpResponse.status,
                 error: err,
               })
-              return {
-                data: undefined,
-                error: err,
-                status: httpResponse.status,
-                headers: httpResponse.headers,
-              }
+              return callerFailure(err, httpResponse.status, httpResponse.headers)
             }
           }
         }
       }
 
-      let response: IgniterCallerApiResponse<TResponse> = {
-        data: data as TResponse,
-        error: undefined,
-        status: httpResponse.status,
-        headers: httpResponse.headers,
-      }
+      let response: IgniterCallerApiResponse<TResponse> = callerSuccess(
+        this.adapter.adaptSuccess(data, {
+          status: httpResponse.status,
+          statusText: httpResponse.statusText,
+          method: this.options.method,
+          url,
+        }) as TResponse,
+        httpResponse.status,
+        httpResponse.headers,
+      )
 
       // Apply response interceptors
       if (this.responseInterceptors && this.responseInterceptors.length > 0) {
@@ -1061,15 +1201,11 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
           timeoutMs: this.options.timeout || 30000,
           error: err,
         })
-        return {
-          data: undefined,
-          error: err,
-        }
+        return callerFailure(err)
       }
 
-      return {
-        data: undefined,
-        error: new IgniterCallerError({
+      return callerFailure(
+        new IgniterCallerError({
           code: 'IGNITER_CALLER_UNKNOWN_ERROR',
           operation: 'execute',
           message:
@@ -1083,34 +1219,43 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
           },
           cause: error instanceof Error ? error : undefined,
         }),
-      }
+      )
     }
   }
 
   private resolveUrl(): { url: string; safeUrl: string } {
-    const { method, url, body, params, baseURL } = this.options
+    const { method, url, body, params, query, baseURL } = this.options
 
     // For GET/HEAD requests, convert body to query params
-    let finalParams = params
-    if ((method === 'GET' || method === 'HEAD') && body && typeof body === 'object') {
-      const bodyParams: Record<string, string | number | boolean> = {}
+    let finalQuery = { ...(query || {}) }
+    if ((method === 'GET' || method === 'HEAD') && body && typeof body === 'object' && !IgniterCallerBodyUtils.isRawBody(body)) {
       for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
-        if (value !== undefined && value !== null) {
-          bodyParams[key] = String(value)
+        if (value !== undefined && value !== null && !(key in finalQuery)) {
+          finalQuery[key] = value as any
         }
       }
-      finalParams = { ...bodyParams, ...params }
     }
 
-    const fullUrl = IgniterCallerUrlUtils.buildUrl({
-      url,
-      baseURL,
-      query: finalParams,
-    })
+    try {
+      const fullUrl = IgniterCallerUrlUtils.buildUrl({
+        url,
+        baseURL,
+        params,
+        query: finalQuery,
+      })
 
-    return {
-      url: fullUrl,
-      safeUrl: fullUrl.split('?')[0],
+      return {
+        url: fullUrl,
+        safeUrl: fullUrl.split('?')[0],
+      }
+    } catch (error) {
+      throw new IgniterCallerError({
+        code: 'IGNITER_CALLER_SCHEMA_INVALID',
+        operation: 'buildRequest',
+        message: error instanceof Error ? error.message : String(error),
+        statusCode: 400,
+        metadata: { url, method },
+      })
     }
   }
 
@@ -1120,23 +1265,46 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
 
     // Only include body for non-GET/HEAD methods
     const shouldIncludeBody = body && method !== 'GET' && method !== 'HEAD'
-    const rawBody = shouldIncludeBody && IgniterCallerBodyUtils.isRawBody(body)
+    const normalizedBody = shouldIncludeBody
+      ? IgniterCallerBodyUtils.normalizeBodyForFetch(body)
+      : undefined
+    const rawBody =
+      shouldIncludeBody && IgniterCallerBodyUtils.isRawBody(normalizedBody)
     const finalHeaders = IgniterCallerBodyUtils.normalizeHeadersForBody(
       headers,
-      shouldIncludeBody ? body : undefined,
+      shouldIncludeBody ? normalizedBody : undefined,
     )
 
     const requestInit: RequestInit = {
       method,
       headers: finalHeaders,
       cache,
+      ...(this.options.credentials
+        ? { credentials: this.options.credentials }
+        : {}),
       ...(shouldIncludeBody
-        ? { body: rawBody ? (body as any) : JSON.stringify(body) }
+        ? {
+            body: rawBody
+              ? (normalizedBody as any)
+              : JSON.stringify(normalizedBody),
+          }
         : {}),
     }
 
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), timeout || 30000)
+
+    if (this.options.signal) {
+      if (this.options.signal.aborted) {
+        controller.abort(this.options.signal.reason)
+      } else {
+        this.options.signal.addEventListener(
+          'abort',
+          () => controller.abort(this.options.signal?.reason),
+          { once: true },
+        )
+      }
+    }
 
     return {
       url,
@@ -1160,7 +1328,11 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
 
     if (baseURL && /^https?:\/\//i.test(baseURL)) {
       try {
-        const resolved = IgniterCallerUrlUtils.buildUrl({ url, baseURL })
+        const resolved = IgniterCallerUrlUtils.buildUrl({
+          url,
+          baseURL,
+          strictPathParams: false,
+        })
         return new URL(resolved).pathname
       } catch {
         return url
@@ -1171,21 +1343,46 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
   }
 
   /**
-   * Resolves the final query object (merges GET/HEAD body into params).
+   * Resolves the final query object (merges GET/HEAD body into query).
    */
   private getFinalQuery(): Record<string, string | number | boolean> {
-    const { method, body, params } = this.options
-    if ((method === 'GET' || method === 'HEAD') && body && typeof body === 'object') {
-      const bodyParams: Record<string, string | number | boolean> = {}
-      for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
-        if (value !== undefined && value !== null) {
-          bodyParams[key] = String(value)
+    const { method, body, params, query } = this.options
+    const merged: Record<string, string | number | boolean> = {}
+
+    if (query) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined || value === null) continue
+        if (Array.isArray(value)) {
+          // Flatten first value for mock context compatibility
+          merged[key] = value[0] as any
+        } else {
+          merged[key] = value as any
         }
       }
-      return { ...bodyParams, ...(params || {}) }
     }
 
-    return params || {}
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (!(key in merged)) merged[key] = value
+      }
+    }
+
+    if (
+      (method === 'GET' || method === 'HEAD') &&
+      body &&
+      typeof body === 'object' &&
+      !IgniterCallerBodyUtils.isRawBody(body)
+    ) {
+      for (const [key, value] of Object.entries(
+        body as Record<string, unknown>,
+      )) {
+        if (value !== undefined && value !== null && !(key in merged)) {
+          merged[key] = String(value)
+        }
+      }
+    }
+
+    return merged
   }
 
   /**
@@ -1212,7 +1409,10 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
       baseURL: this.options.baseURL,
       headers: this.options.headers || {},
       query,
-      params: resolved.params || {},
+      params: {
+        ...(this.options.params || {}),
+        ...(resolved.params || {}),
+      },
       body: this.options.body as any,
       timeoutMs: this.options.timeout,
       cache: this.options.cache,
@@ -1237,25 +1437,18 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
     const status = response.status
     const headers = new Headers(response.headers)
 
-    if (status >= 400) {
-      return {
-        data: undefined,
-        error: new IgniterCallerError({
-          code: 'IGNITER_CALLER_MOCK_HTTP_ERROR',
-          operation: 'execute',
-          message:
-            response.errorMessage ||
-            `Mocked request failed with status ${status}`,
-          statusCode: status,
-          logger: this.logger,
-          metadata: {
-            method,
-            url,
-          },
-        }),
+    if (!isCallerSuccessStatus(status)) {
+      const mockBody = response.response
+      const err = this.adapter.adaptError(mockBody, {
         status,
-        headers,
-      }
+        message:
+          response.errorMessage ||
+          `Mocked request failed with status ${status}`,
+        url,
+        method,
+        fallbackCode: 'IGNITER_CALLER_MOCK_HTTP_ERROR',
+      })
+      return callerFailure(err, status, headers)
     }
 
     let data = response.response as TResponse
@@ -1298,12 +1491,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
             status,
             error: err,
           })
-          return {
-            data: undefined,
-            error: err,
-            status,
-            headers,
-          }
+          return callerFailure(err, status, headers)
         }
       }
     }
@@ -1344,12 +1532,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
             status,
             error: err,
           })
-          return {
-            data: undefined,
-            error: err,
-            status,
-            headers,
-          }
+          return callerFailure(err, status, headers)
         }
         data = result.data
       } else if ('~standard' in this.responseTypeSchema) {
@@ -1388,12 +1571,7 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
               status,
               error: err,
             })
-            return {
-              data: undefined,
-              error: err,
-              status,
-              headers,
-            }
+            return callerFailure(err, status, headers)
           }
           data = result.value as TResponse
         } catch (error) {
@@ -1417,22 +1595,20 @@ export class IgniterCallerRequestBuilder<TResponse = unknown> {
             status,
             error: err,
           })
-          return {
-            data: undefined,
-            error: err,
-            status,
-            headers,
-          }
+          return callerFailure(err, status, headers)
         }
       }
     }
 
-    let responseResult: IgniterCallerApiResponse<TResponse> = {
-      data: data as TResponse,
-      error: undefined,
+    let responseResult: IgniterCallerApiResponse<TResponse> = callerSuccess(
+      this.adapter.adaptSuccess(data, {
+        status,
+        method,
+        url,
+      }) as TResponse,
       status,
       headers,
-    }
+    )
 
     if (this.responseInterceptors && this.responseInterceptors.length > 0) {
       for (const interceptor of this.responseInterceptors) {

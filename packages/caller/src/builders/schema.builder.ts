@@ -156,6 +156,14 @@ function createInferHelpers<
       TSchemas,
       TRegistry
     >['Request'],
+    Body: (() => undefined) as unknown as IgniterCallerSchemaInfer<
+      TSchemas,
+      TRegistry
+    >['Body'],
+    Query: (() => undefined) as unknown as IgniterCallerSchemaInfer<
+      TSchemas,
+      TRegistry
+    >['Query'],
     Response: (() => undefined) as unknown as IgniterCallerSchemaInfer<
       TSchemas,
       TRegistry
@@ -178,7 +186,16 @@ function createGetHelpers<
   return {
     path: (path) => schemas[path],
     endpoint: (path, method) => schemas[path][method],
-    request: (path, method) => schemas[path][method]?.request,
+    request: (path, method) => {
+      const endpoint = schemas[path][method]
+      return (endpoint?.body ?? endpoint?.request) as any
+    },
+    body: (path, method) => {
+      const endpoint = schemas[path][method]
+      return (endpoint?.body ?? endpoint?.request) as any
+    },
+    query: (path, method) => schemas[path][method]?.query as any,
+    headers: (path, method) => schemas[path][method]?.headers as any,
     response: (path, method, status) => schemas[path][method]?.responses?.[status],
     schema: (key) => registry[key],
   }

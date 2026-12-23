@@ -14,32 +14,30 @@ import type {
  */
 export class IgniterCallerSchemaUtils {
   /**
+   * Resolves the effective body schema (`body ?? request`).
+   */
+  static resolveBodySchema(
+    endpoint: IgniterCallerEndpointSchema | undefined,
+  ): StandardSchemaV1 | undefined {
+    if (!endpoint) return undefined
+    return (endpoint.body ?? endpoint.request) as StandardSchemaV1 | undefined
+  }
+
+  /**
    * Matches a URL path against schema map paths (supports path parameters).
-   *
-   * @param actualPath - Incoming request path.
-   * @param schemaPath - Schema path pattern.
-   * @returns Match result with params when matched.
-   *
-   * @example
-   * ```ts
-   * matchPath('/users/123', '/users/:id') // { matched: true, params: { id: '123' } }
-   * matchPath('/users', '/users/:id')     // { matched: false }
-   * ```
    */
   static matchPath(
     actualPath: string,
     schemaPath: string,
   ): { matched: boolean; params?: Record<string, string> } {
-    // Exact match (no params)
     if (actualPath === schemaPath) {
       return { matched: true, params: {} }
     }
 
-    // Build regex from schema path pattern
     const paramNames: string[] = []
     const regexPattern = schemaPath
       .replace(/:[^/]+/g, (match) => {
-        paramNames.push(match.slice(1)) // Remove ':'
+        paramNames.push(match.slice(1))
         return '([^/]+)'
       })
       .replace(/\//g, '\\/')
@@ -51,7 +49,6 @@ export class IgniterCallerSchemaUtils {
       return { matched: false }
     }
 
-    // Extract params
     const params: Record<string, string> = {}
     for (let i = 0; i < paramNames.length; i++) {
       params[paramNames[i]] = match[i + 1]
@@ -63,10 +60,9 @@ export class IgniterCallerSchemaUtils {
   /**
    * Finds the schema for a given path and method from the schema map.
    *
-   * @param schemaMap - Schema map from the builder.
-   * @param path - Request path to match.
-   * @param method - HTTP method to match.
-   * @returns Matching schema and extracted params.
+   * Accepts relative paths (`/users/:id`) or absolute URLs
+   * (`https://api.test/users/1?page=1`). Absolute URLs are normalized to
+   * pathname before matching so schema maps can stay relative.
    */
   static findSchema(
     schemaMap: IgniterCallerSchemaMap | undefined,
@@ -80,15 +76,28 @@ export class IgniterCallerSchemaUtils {
       return { schema: undefined, params: {} }
     }
 
-    // Try exact match first
-    const exactMatch = schemaMap[path]?.[method as IgniterCallerSchemaMethod]
+    const lookupPath = IgniterCallerSchemaUtils.normalizeLookupPath(path)
+
+    const exactMatch =
+      schemaMap[lookupPath]?.[method as IgniterCallerSchemaMethod]
     if (exactMatch) {
       return { schema: exactMatch, params: {} }
     }
 
-    // Try pattern matching with path params
+    // Also try the raw path for callers that keyed schemas with absolute URLs
+    if (lookupPath !== path) {
+      const rawExact =
+        schemaMap[path.split('?')[0]]?.[method as IgniterCallerSchemaMethod]
+      if (rawExact) {
+        return { schema: rawExact, params: {} }
+      }
+    }
+
     for (const [schemaPath, methods] of Object.entries(schemaMap)) {
-      const matchResult = IgniterCallerSchemaUtils.matchPath(path, schemaPath)
+      const matchResult = IgniterCallerSchemaUtils.matchPath(
+        lookupPath,
+        schemaPath,
+      )
       if (matchResult.matched) {
         const schema = methods?.[method as IgniterCallerSchemaMethod]
         if (schema) {
@@ -101,15 +110,20 @@ export class IgniterCallerSchemaUtils {
   }
 
   /**
-   * Validates input using StandardSchemaV1.
-   *
-   * If the schema provides `~standard.validate`, it will be used.
-   * Otherwise, returns the input as-is.
-   *
-   * @param schema - StandardSchema instance.
-   * @param input - Input value to validate.
-   * @returns Validated input value.
+   * Strips query string and absolute origin so schema maps can use relative paths.
    */
+  private static normalizeLookupPath(path: string): string {
+    const withoutQuery = path.split('?')[0] || path
+    if (/^https?:\/\//i.test(withoutQuery)) {
+      try {
+        return new URL(withoutQuery).pathname
+      } catch {
+        return withoutQuery
+      }
+    }
+    return withoutQuery
+  }
+
   private static async validateWithStandardSchema<
     TSchema extends StandardSchemaV1,
   >(
@@ -145,13 +159,6 @@ export class IgniterCallerSchemaUtils {
 
   /**
    * Validates request body against schema.
-   *
-   * @param data - Request body data.
-   * @param schema - Request schema (if any).
-   * @param options - Validation options.
-   * @param context - Request context for error reporting.
-   * @param logger - Optional logger instance.
-   * @returns Validated data or throws/logs error based on validation mode.
    */
   static async validateRequest<T>(
     data: unknown,
@@ -169,7 +176,6 @@ export class IgniterCallerSchemaUtils {
         await IgniterCallerSchemaUtils.validateWithStandardSchema(schema, data)
       return validated as T
     } catch (error: any) {
-      // Handle validation error
       if (options?.onValidationError && error?._standardSchemaValidationError) {
         options.onValidationError(error, { ...context, statusCode: 0 })
       }
@@ -183,7 +189,6 @@ export class IgniterCallerSchemaUtils {
         return data as T
       }
 
-      // Strict mode: throw
       throw new IgniterCallerError({
         code: 'IGNITER_CALLER_REQUEST_VALIDATION_FAILED',
         message: `Request validation failed for ${context.method} ${context.url}`,
@@ -195,15 +200,50 @@ export class IgniterCallerSchemaUtils {
   }
 
   /**
+   * Validates query parameters against schema.
+   */
+  static async validateQuery<T>(
+    data: unknown,
+    schema: StandardSchemaV1 | undefined,
+    options: IgniterCallerSchemaValidationOptions | undefined,
+    context: { url: string; method: string },
+    logger?: IgniterLogger,
+  ): Promise<T> {
+    if (!schema || options?.mode === 'off') {
+      return data as T
+    }
+
+    try {
+      const validated =
+        await IgniterCallerSchemaUtils.validateWithStandardSchema(schema, data)
+      return validated as T
+    } catch (error: any) {
+      if (options?.onValidationError && error?._standardSchemaValidationError) {
+        options.onValidationError(error, { ...context, statusCode: 0 })
+      }
+
+      if (options?.mode === 'soft') {
+        logger?.warn('Query validation failed (soft mode)', {
+          url: context.url,
+          method: context.method,
+          errors: error?.issues,
+        })
+        return data as T
+      }
+
+      throw new IgniterCallerError({
+        code: 'IGNITER_CALLER_REQUEST_VALIDATION_FAILED',
+        message: `Query validation failed for ${context.method} ${context.url}`,
+        statusCode: 400,
+        details: error?.issues,
+        operation: 'validateRequest',
+        metadata: { validationType: 'query' },
+      })
+    }
+  }
+
+  /**
    * Validates response data against schema.
-   *
-   * @param data - Response payload to validate.
-   * @param schema - Response schema (if any).
-   * @param statusCode - HTTP status code.
-   * @param options - Validation options.
-   * @param context - Request context for error reporting.
-   * @param logger - Optional logger instance.
-   * @returns Validated data or throws/logs error based on validation mode.
    */
   static async validateResponse<T>(
     data: unknown,
@@ -222,7 +262,6 @@ export class IgniterCallerSchemaUtils {
         await IgniterCallerSchemaUtils.validateWithStandardSchema(schema, data)
       return validated as T
     } catch (error: any) {
-      // Handle validation error
       if (options?.onValidationError && error?._standardSchemaValidationError) {
         options.onValidationError(error, { ...context, statusCode })
       }
@@ -237,7 +276,6 @@ export class IgniterCallerSchemaUtils {
         return data as T
       }
 
-      // Strict mode: throw
       throw new IgniterCallerError({
         code: 'IGNITER_CALLER_RESPONSE_VALIDATION_FAILED',
         message: `Response validation failed for ${context.method} ${context.url} (${statusCode})`,

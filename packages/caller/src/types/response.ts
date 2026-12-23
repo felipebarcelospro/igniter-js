@@ -1,18 +1,27 @@
 import type { IgniterError } from "@igniter-js/common";
+import type { IgniterCallerError, IgniterCallerErrorCode } from "../errors/caller.error";
 
 /**
- * Response object containing either successful data or an error.
+ * Discriminated response envelope for `execute()`.
+ *
+ * - Success: `ok: true` with typed `data` (never `error`)
+ * - Failure: `ok: false` with typed `error` (never `data`)
  */
-export interface IgniterCallerApiResponse<T> {
-  /** Parsed response data when the request succeeds. */
-  data?: T
-  /** Error instance when the request fails. */
-  error?: IgniterError
-  /** HTTP status code from the response */
-  status?: number
-  /** Response headers */
-  headers?: Headers
-}
+export type IgniterCallerApiResponse<TData, TError = IgniterError> =
+  | {
+      ok: true
+      data: TData
+      error?: undefined
+      status: number
+      headers?: Headers
+    }
+  | {
+      ok: false
+      data?: undefined
+      error: TError
+      status: number
+      headers?: Headers
+    }
 
 /**
  * Response object for file downloads.
@@ -54,3 +63,38 @@ export type IgniterCallerResponseMarker =
   | ReadableStream
   | ArrayBuffer
   | FormData
+
+/**
+ * Extract a literal `code` field from an error body schema output, when present.
+ */
+export type ExtractErrorCode<T> = T extends { code: infer C }
+  ? C extends string
+    ? C
+    : never
+  : never
+
+/**
+ * Extract `details` from an Igniter-style error body, falling back to the body itself.
+ */
+export type ExtractErrorDetails<T> = T extends { details: infer D }
+  ? D
+  : T
+
+/**
+ * Map a validated error body to a typed {@link IgniterCallerError}.
+ *
+ * - Bodies with a string `code` become domain errors (`IgniterError<code, details>`)
+ * - Otherwise wrap as `IGNITER_CALLER_HTTP_ERROR` with the body as details
+ */
+export type MapErrorBodyToCallerError<TBody> =
+  ExtractErrorCode<TBody> extends never
+    ? IgniterCallerError<'IGNITER_CALLER_HTTP_ERROR', TBody>
+    : IgniterCallerError<ExtractErrorCode<TBody>, ExtractErrorDetails<TBody>>
+
+/**
+ * Transport / framework errors always available on failed execute results.
+ */
+export type IgniterCallerTransportError = IgniterCallerError<
+  IgniterCallerErrorCode,
+  unknown
+>

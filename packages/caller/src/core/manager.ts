@@ -1,6 +1,8 @@
 import type { IgniterLogger } from "@igniter-js/common";
 import type { IgniterTelemetryManager } from '@igniter-js/telemetry'
 import type { IgniterCallerTelemetryEvents } from '../telemetry'
+import { IgniterCallerIdentityAdapter } from '../adapters/identity.adapter'
+import type { IgniterCallerResponseAdapter } from '../types/adapter'
 import { IgniterCallerRequestBuilder } from '../builders/request.builder'
 import type {
   IgniterCallerRequestBuilderParams,
@@ -24,6 +26,7 @@ import type {
   HeadPaths,
   IgniterCallerSchemaMap,
   IgniterCallerSchemaValidationOptions,
+  OptionsPaths,
   PatchPaths,
   PostPaths,
   PutPaths,
@@ -39,10 +42,12 @@ import { IgniterCallerEvents } from './events'
  * in the Igniter.js ecosystem as `@igniter-js/caller`.
  *
  * @template TSchemas - The schema map type for type-safe requests/responses.
+ * @template TAdapter - Response adapter for wire → execute() remapping.
  */
 export class IgniterCallerManager<
   TSchemas extends IgniterCallerSchemaMap,
-> implements IIgniterCallerManager<TSchemas> {
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
+> implements IIgniterCallerManager<TSchemas, TAdapter> {
   /** Global event emitter for observing HTTP responses */
   private static readonly events = new IgniterCallerEvents()
 
@@ -56,6 +61,7 @@ export class IgniterCallerManager<
   private schemas?: TSchemas
   private schemaValidation?: IgniterCallerSchemaValidationOptions
   private mock?: IgniterCallerMockConfig<TSchemas>
+  private adapter: TAdapter
 
   /**
    * Creates a new manager instance.
@@ -75,6 +81,7 @@ export class IgniterCallerManager<
       schemas?: TSchemas
       schemaValidation?: IgniterCallerSchemaValidationOptions
       mock?: IgniterCallerMockConfig<TSchemas>
+      adapter?: TAdapter
     },
   ) {
     this.baseURL = baseURL
@@ -87,6 +94,31 @@ export class IgniterCallerManager<
     this.schemas = opts?.schemas
     this.schemaValidation = opts?.schemaValidation
     this.mock = opts?.mock
+    this.adapter =
+      opts?.adapter ??
+      (IgniterCallerIdentityAdapter.create() as TAdapter)
+  }
+
+  /**
+   * Returns the schema map attached to this manager, when present.
+   *
+   * Used by the React client reduce API to build the
+   * `resource.operationId` operations tree.
+   *
+   * @returns The schema map or `undefined` when schemas were not configured.
+   */
+  getSchemas(): TSchemas | undefined {
+    return this.schemas
+  }
+
+  /**
+   * Returns the response adapter attached to this manager.
+   *
+   * Used by the React client ({@link InferCallerAdapter}) so
+   * `AdaptSuccess` / `AdaptErrorBodies` apply to reduce-API hooks.
+   */
+  getAdapter(): TAdapter {
+    return this.adapter
   }
 
   /**
@@ -107,6 +139,7 @@ export class IgniterCallerManager<
       schemas: this.schemas,
       schemaValidation: this.schemaValidation,
       mock: this.mock,
+      adapter: this.adapter,
     }
   }
 
@@ -131,8 +164,8 @@ export class IgniterCallerManager<
    * const result = await api.get().url('/users').execute()
    * ```
    */
-  get<TPath extends GetPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'GET'>
-  get<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'GET'>>
+  get<TPath extends GetPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'GET', TAdapter>
+  get<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'GET', TAdapter>>
   get<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('GET')
@@ -158,10 +191,10 @@ export class IgniterCallerManager<
    */
   post<TPath extends PostPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, 'POST'>
+  ): TypedRequestBuilder<TSchemas, TPath, 'POST', TAdapter>
   post<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'POST'>>
+  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'POST', TAdapter>>
   post<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('POST')
@@ -185,8 +218,8 @@ export class IgniterCallerManager<
    *   .execute()
    * ```
    */
-  put<TPath extends PutPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'PUT'>
-  put<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'PUT'>>
+  put<TPath extends PutPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'PUT', TAdapter>
+  put<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'PUT', TAdapter>>
   put<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('PUT')
@@ -210,8 +243,8 @@ export class IgniterCallerManager<
    *   .execute()
    * ```
    */
-  patch<TPath extends PatchPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'PATCH'>
-  patch<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'PATCH'>>
+  patch<TPath extends PatchPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'PATCH', TAdapter>
+  patch<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'PATCH', TAdapter>>
   patch<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('PATCH')
@@ -234,8 +267,8 @@ export class IgniterCallerManager<
    *   .execute()
    * ```
    */
-  delete<TPath extends DeletePaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'DELETE'>
-  delete<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'DELETE'>>
+  delete<TPath extends DeletePaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'DELETE', TAdapter>
+  delete<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'DELETE', TAdapter>>
   delete<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('DELETE')
@@ -251,11 +284,29 @@ export class IgniterCallerManager<
    *
    * @param url Optional URL for the request.
    */
-  head<TPath extends HeadPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'HEAD'>
-  head<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'HEAD'>>
+  head<TPath extends HeadPaths<TSchemas>>(url: TPath): TypedRequestBuilder<TSchemas, TPath, 'HEAD', TAdapter>
+  head<TPath extends string>(url?: TPath): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'HEAD', TAdapter>>
   head<TPath extends string>(url?: TPath): any {
     const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
     builder._setMethod('HEAD')
+    if (url) builder._setUrl(url)
+    return builder
+  }
+
+  /**
+   * Creates an OPTIONS request.
+   *
+   * @param url Optional URL for the request.
+   */
+  options<TPath extends OptionsPaths<TSchemas>>(
+    url: TPath,
+  ): TypedRequestBuilder<TSchemas, TPath, 'OPTIONS', TAdapter>
+  options<TPath extends string>(
+    url?: TPath,
+  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, 'OPTIONS', TAdapter>>
+  options<TPath extends string>(url?: TPath): any {
+    const builder = new IgniterCallerRequestBuilder(this.createBuilderParams())
+    builder._setMethod('OPTIONS')
     if (url) builder._setUrl(url)
     return builder
   }
@@ -320,8 +371,13 @@ export class IgniterCallerManager<
       builder.params(options.params)
     }
 
+    // Set query if provided
+    if (options.query) {
+      builder.query(options.query)
+    }
+
     // Set timeout if provided
-    if (options.timeout) {
+    if (options.timeout !== undefined) {
       builder.timeout(options.timeout)
     }
 
@@ -331,7 +387,7 @@ export class IgniterCallerManager<
     }
 
     // Set stale time
-    if (options.staleTime) {
+    if (options.staleTime !== undefined) {
       builder.stale(options.staleTime)
     }
 

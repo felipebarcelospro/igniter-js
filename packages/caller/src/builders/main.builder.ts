@@ -1,5 +1,7 @@
 import type { IgniterLogger } from "@igniter-js/common";
 import type { IgniterTelemetryManager } from '@igniter-js/telemetry'
+import type { IgniterCallerResponseAdapter } from '../types/adapter'
+import { IgniterCallerIdentityAdapter } from '../adapters/identity.adapter'
 import type { IgniterCallerBuilderState } from '../types/builder'
 import type { IgniterCallerMockConfig } from '../types/mock'
 import type {
@@ -22,7 +24,6 @@ import type {
 } from '../types/store'
 import { IgniterCallerCacheUtils } from '../utils/cache'
 import { IgniterCallerManager } from '../core/manager'
-
 /**
  * Builder used by developers to initialize the `IgniterCaller` client.
  *
@@ -30,10 +31,11 @@ import { IgniterCallerManager } from '../core/manager'
  */
 export class IgniterCallerBuilder<
   TSchemas extends IgniterCallerSchemaMap = IgniterCallerSchemaMap,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
 > {
-  private readonly state: IgniterCallerBuilderState<TSchemas>;
+  private readonly state: IgniterCallerBuilderState<TSchemas, TAdapter>;
 
-  private constructor(state: IgniterCallerBuilderState<TSchemas>) {
+  private constructor(state: IgniterCallerBuilderState<TSchemas, TAdapter>) {
     this.state = state;
   }
 
@@ -42,8 +44,10 @@ export class IgniterCallerBuilder<
    *
    * @returns New builder instance with empty state.
    */
-  static create(): IgniterCallerBuilder<{}> {
-    return new IgniterCallerBuilder<{}>({});
+  static create(): IgniterCallerBuilder<{}, IgniterCallerIdentityAdapter> {
+    return new IgniterCallerBuilder<{}, IgniterCallerIdentityAdapter>({
+      adapter: IgniterCallerIdentityAdapter.create(),
+    });
   }
 
   /**
@@ -51,7 +55,7 @@ export class IgniterCallerBuilder<
    *
    * @param baseURL - Base URL prefix for outgoing requests.
    */
-  withBaseUrl(baseURL: string): IgniterCallerBuilder<TSchemas> {
+  withBaseUrl(baseURL: string): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({ ...this.state, baseURL });
   }
 
@@ -60,8 +64,11 @@ export class IgniterCallerBuilder<
    *
    * @param headers - Header map merged into every request.
    */
-  withHeaders(headers: Record<string, string>): IgniterCallerBuilder<TSchemas> {
-    return new IgniterCallerBuilder({ ...this.state, headers });
+  withHeaders(headers: Record<string, string>): IgniterCallerBuilder<TSchemas, TAdapter> {
+    return new IgniterCallerBuilder({
+      ...this.state,
+      headers: { ...this.state.headers, ...headers },
+    });
   }
 
   /**
@@ -69,7 +76,7 @@ export class IgniterCallerBuilder<
    *
    * @param cookies - Cookie key/value pairs.
    */
-  withCookies(cookies: Record<string, string>): IgniterCallerBuilder<TSchemas> {
+  withCookies(cookies: Record<string, string>): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({ ...this.state, cookies });
   }
 
@@ -78,7 +85,7 @@ export class IgniterCallerBuilder<
    *
    * @param logger - Logger implementation from `@igniter-js/common`.
    */
-  withLogger(logger: IgniterLogger): IgniterCallerBuilder<TSchemas> {
+  withLogger(logger: IgniterLogger): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({ ...this.state, logger });
   }
 
@@ -89,7 +96,7 @@ export class IgniterCallerBuilder<
    */
   withRequestInterceptor(
     interceptor: IgniterCallerRequestInterceptor,
-  ): IgniterCallerBuilder<TSchemas> {
+  ): IgniterCallerBuilder<TSchemas, TAdapter> {
     const requestInterceptors = [
       ...(this.state.requestInterceptors || []),
       interceptor,
@@ -104,7 +111,7 @@ export class IgniterCallerBuilder<
    */
   withResponseInterceptor(
     interceptor: IgniterCallerResponseInterceptor,
-  ): IgniterCallerBuilder<TSchemas> {
+  ): IgniterCallerBuilder<TSchemas, TAdapter> {
     const responseInterceptors = [
       ...(this.state.responseInterceptors || []),
       interceptor,
@@ -124,7 +131,7 @@ export class IgniterCallerBuilder<
   withStore(
     store: IgniterCallerStoreAdapter,
     options?: IgniterCallerStoreOptions,
-  ): IgniterCallerBuilder<TSchemas> {
+  ): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({
       ...this.state,
       store,
@@ -141,109 +148,73 @@ export class IgniterCallerBuilder<
    *
    * @param schemas - Schema map keyed by URL path and method.
    * @param validation - Validation options for request/response checks.
-   *
-   * @example
-   * ```ts
-   * const api = IgniterCaller.create()
-   *   .withSchemas({
-   *     '/users': {
-   *       GET: {
-   *         responses: {
-   *           200: z.array(UserSchema),
-   *           401: ErrorSchema,
-   *         },
-   *       },
-   *       POST: {
-   *         request: CreateUserSchema,
-   *         responses: {
-   *           201: UserSchema,
-   *           400: ValidationErrorSchema,
-   *         },
-   *       },
-   *     },
-   *   })
-   *   .build()
-   * ```
    */
   withSchemas<TNewSchemas extends IgniterCallerSchemaMap>(
     schemas: TNewSchemas,
     validation?: IgniterCallerSchemaValidationOptions,
-  ): IgniterCallerBuilder<TNewSchemas>
+  ): IgniterCallerBuilder<TNewSchemas, TAdapter>
   withSchemas<
     TNewSchemas extends IgniterCallerSchemaMap,
     TRegistry extends IgniterCallerSchemaRegistry,
   >(
     schemas: IgniterCallerSchemaBuildResult<TNewSchemas, TRegistry>,
     validation?: IgniterCallerSchemaValidationOptions,
-  ): IgniterCallerBuilder<TNewSchemas>
+  ): IgniterCallerBuilder<TNewSchemas, TAdapter>
   withSchemas<TNewSchemas extends IgniterCallerSchemaInput>(
     schemas: TNewSchemas,
     validation?: IgniterCallerSchemaValidationOptions,
-  ): IgniterCallerBuilder<IgniterCallerSchemaMapFrom<TNewSchemas>> {
+  ): IgniterCallerBuilder<IgniterCallerSchemaMapFrom<TNewSchemas>, TAdapter> {
     type ExtractedSchemas = IgniterCallerSchemaMapFrom<TNewSchemas>;
 
     // When schemas change, we need to reset the mock to avoid type incompatibility
     // The mock should be configured AFTER setting schemas using withMock()
     const { mock: _removedMock, ...stateWithoutMock } = this.state;
 
-    const nextState: IgniterCallerBuilderState<ExtractedSchemas> = {
+    const nextState: IgniterCallerBuilderState<ExtractedSchemas, TAdapter> = {
       ...stateWithoutMock,
       schemas: schemas as ExtractedSchemas,
       schemaValidation: validation,
     };
 
-    return new IgniterCallerBuilder<ExtractedSchemas>(nextState);
+    return new IgniterCallerBuilder<ExtractedSchemas, TAdapter>(nextState);
+  }
+
+  /**
+   * Attaches a response adapter that remaps wire bodies for `execute()` DX.
+   *
+   * Use {@link IgniterCallerCoreAdapter} for Igniter.js `{ data, error }` APIs.
+   * Without an adapter (identity default), wire shapes are preserved.
+   *
+   * @param adapter - Response adapter instance.
+   */
+  withAdapter<TNewAdapter extends IgniterCallerResponseAdapter>(
+    adapter: TNewAdapter,
+  ): IgniterCallerBuilder<TSchemas, TNewAdapter> {
+    return new IgniterCallerBuilder<TSchemas, TNewAdapter>({
+      ...this.state,
+      adapter,
+    })
   }
 
   /**
    * Attaches telemetry for request monitoring and observability.
    *
-   * Telemetry is optional and only emits events when a manager is provided.
-   *
-   * Telemetry events emitted by the caller package include:
-   * - `request.execute.started`
-   * - `request.execute.success`
-   * - `request.execute.error`
-   * - `request.timeout.error`
-   * - `cache.read.hit`
-   * - `retry.attempt.started`
-   * - `validation.request.error`
-   * - `validation.response.error`
-   *
    * @param telemetry - Telemetry manager instance.
-   *
-   * @example
-   * ```ts
-   * import { IgniterTelemetry } from '@igniter-js/telemetry'
-   * import { IgniterCallerTelemetryEvents } from '@igniter-js/caller/telemetry'
-   *
-   * const telemetry = IgniterTelemetry.create()
-   *   .withService('my-api')
-   *   .addEvents(IgniterCallerTelemetryEvents)
-   *   .build()
-   *
-   * const api = IgniterCaller.create()
-   *   .withBaseUrl('https://api.example.com')
-   *   .withTelemetry(telemetry)
-   *   .build()
-   * ```
    */
   withTelemetry(
     telemetry: IgniterTelemetryManager<any>,
-  ): IgniterCallerBuilder<TSchemas> {
+  ): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({ ...this.state, telemetry });
   }
 
   /**
    * Enables request mocking using a mock registry.
    *
-   * When enabled, matching requests are routed to the mock handlers instead of fetch.
-   *
    * @param config - Mock configuration with registry and enable flag.
    */
   withMock(
     config: IgniterCallerMockConfig<TSchemas>,
-  ): IgniterCallerBuilder<TSchemas> {
+  ): IgniterCallerBuilder<TSchemas, TAdapter> {
     return new IgniterCallerBuilder({ ...this.state, mock: config })
   }
 
@@ -252,12 +223,16 @@ export class IgniterCallerBuilder<
    *
    * @returns Configured manager instance.
    */
-  build(): IgniterCallerManager<TSchemas> {
+  build(): IgniterCallerManager<TSchemas, TAdapter> {
     if (this.state.store) {
       IgniterCallerCacheUtils.setStore(this.state.store, this.state.storeOptions);
     }
 
-    const manager = new IgniterCallerManager<TSchemas>(this.state.baseURL, {
+    const adapter =
+      this.state.adapter ??
+      (IgniterCallerIdentityAdapter.create() as TAdapter)
+
+    const manager = new IgniterCallerManager<TSchemas, TAdapter>(this.state.baseURL, {
       headers: this.state.headers,
       cookies: this.state.cookies,
       logger: this.state.logger,
@@ -267,6 +242,7 @@ export class IgniterCallerBuilder<
       schemas: this.state.schemas,
       schemaValidation: this.state.schemaValidation,
       mock: this.state.mock,
+      adapter,
     });
 
     this.state.logger?.info('IgniterCaller initialized', {
@@ -274,6 +250,7 @@ export class IgniterCallerBuilder<
       hasTelemetry: Boolean(this.state.telemetry),
       hasStore: Boolean(this.state.store),
       hasSchemas: Boolean(this.state.schemas),
+      adapterKind: adapter.kind,
     });
 
     return manager;

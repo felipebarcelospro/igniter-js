@@ -26,11 +26,27 @@ export type IgniterCallerOperation =
   | 'buildSchema'
 
 /**
- * Payload used to create an {@link IgniterCallerError}.
+ * Resolves how `details` is exposed on {@link IgniterCallerError}.
+ *
+ * - Default `unknown` → optional (`details?`)
+ * - Concrete `TDetails` → required (`details: TDetails`)
  */
-export type IgniterCallerErrorPayload = {
+export type IgniterCallerErrorDetailsValue<TDetails> = unknown extends TDetails
+  ? TDetails | undefined
+  : TDetails
+
+/**
+ * Payload used to create an {@link IgniterCallerError}.
+ *
+ * `details` is required when `TDetails` is a concrete type; optional when
+ * `TDetails` is the default `unknown`.
+ */
+export type IgniterCallerErrorPayload<
+  TCode extends string = IgniterCallerErrorCode,
+  TDetails = unknown,
+> = {
   /** Machine-readable error code. */
-  code: IgniterCallerErrorCode
+  code: TCode
   /** Where the error happened. */
   operation: IgniterCallerOperation
   /** Human-readable message. */
@@ -39,46 +55,59 @@ export type IgniterCallerErrorPayload = {
   statusCode?: number
   /** Optional HTTP status text (when available). */
   statusText?: string
-  /** Extra diagnostic details (e.g. response body or schema issues). */
-  details?: unknown
   /** Arbitrary metadata for debugging. */
   metadata?: Record<string, unknown>
   /** Optional original cause. */
   cause?: Error
   /** Optional logger used by IgniterError. */
   logger?: IgniterLogger
-}
+} & (unknown extends TDetails
+  ? { details?: TDetails }
+  : { details: TDetails })
 
 /**
  * Typed error for predictable failures in `IgniterCaller`.
  *
- * Designed to be extracted into `@igniter-js/caller`.
+ * Propagates generics from {@link IgniterError} so domain codes and details
+ * can be narrowed via `error.code`.
+ *
+ * Overrides the base `details?` so concrete `TDetails` are required on the
+ * typed instance (e.g. after adapter narrowing on `error.code`).
  */
-export class IgniterCallerError extends IgniterError {
-  /** Machine-readable error code. */
-  declare readonly code: IgniterCallerErrorCode
+export class IgniterCallerError<
+  TCode extends string = IgniterCallerErrorCode,
+  TDetails = unknown,
+> extends IgniterError<TCode, TDetails> {
   /** Operation that produced the error. */
   readonly operation: IgniterCallerOperation
   /** Optional HTTP status text. */
   readonly statusText?: string
   /** Optional original error cause. */
-  readonly cause?: Error
+  declare readonly cause?: Error
+
+  /**
+   * Diagnostic details.
+   *
+   * Required when `TDetails` is concrete; optional only for the default
+   * `unknown` (untyped) case.
+   */
+  declare readonly details: IgniterCallerErrorDetailsValue<TDetails>
 
   /**
    * Creates a new typed caller error.
    *
    * @param payload - Error payload with code, message, and metadata.
    */
-  constructor(payload: IgniterCallerErrorPayload) {
+  constructor(payload: IgniterCallerErrorPayload<TCode, TDetails>) {
     const metadata = {
       ...payload.metadata,
       operation: payload.operation,
       statusText: payload.statusText,
     }
 
-    const details =
-      payload.details ??
-      (payload.cause !== undefined ? { cause: payload.cause } : undefined)
+    const details = (
+      'details' in payload ? payload.details : undefined
+    ) as TDetails | undefined
 
     super({
       code: payload.code,

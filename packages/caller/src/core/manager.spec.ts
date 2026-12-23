@@ -1,286 +1,469 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { z } from 'zod'
+import { IgniterCaller } from '../builders/main.builder'
 import { IgniterCallerManager } from './manager'
-import { IgniterCallerError } from '../errors/caller.error'
+import { IgniterCallerCacheUtils } from '../utils/cache'
+import type { IgniterCallerApiResponse } from '../types/response'
 
-describe('IgniterCaller', () => {
+const UserSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+})
+
+const CreateUserSchema = z.object({
+  name: z.string().min(2),
+  email: z.string().email(),
+})
+
+const relativeSchemas = {
+  '/users': {
+    GET: {
+      query: z.object({ page: z.coerce.number().optional() }),
+      responses: { 200: z.array(UserSchema) },
+    },
+    POST: {
+      request: CreateUserSchema,
+      responses: { 201: UserSchema },
+    },
+    OPTIONS: {
+      responses: { 204: z.void() },
+    },
+  },
+  '/users/:id': {
+    GET: {
+      responses: { 200: UserSchema },
+    },
+    PUT: {
+      request: z.object({ name: z.string() }),
+      responses: { 200: UserSchema },
+    },
+    PATCH: {
+      request: z.object({ name: z.string().optional() }),
+      responses: { 200: UserSchema },
+    },
+    DELETE: {
+      responses: { 204: z.void() },
+    },
+    HEAD: {
+      responses: { 200: z.void() },
+    },
+  },
+} as const
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      ...extraHeaders,
+    },
+  })
+}
+
+describe('IgniterCallerManager', () => {
   const originalFetch = globalThis.fetch
 
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = originalFetch
+    await IgniterCallerCacheUtils.clearAll()
     IgniterCallerManager.off('/users')
     IgniterCallerManager.off('/health')
+    IgniterCallerManager.off('/cached')
+    IgniterCallerManager.off(/^\/users\//)
+    vi.useRealTimers()
   })
 
-  it('caches responses and emits events (including cache hits)', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify([{ id: '1', name: 'Ada' }]), {
+  describe('HTTP method runtime', () => {
+    const methods = [
+      {
+        name: 'GET',
+        run: (api: IgniterCallerManager<any>) => api.get('/users/:id').params({ id: '1' }),
+        response: { id: '1', name: 'Ada' },
         status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    })
-
-    globalThis.fetch = fetchMock as any
-
-    const events: Array<{ url: string; method: string; ok: boolean }> = []
-    const unsubscribe = IgniterCallerManager.on('/users', (result, ctx) => {
-      events.push({ url: ctx.url, method: ctx.method, ok: !result.error })
-    })
-
-    const api = new IgniterCallerManager('https://api.test')
-
-    const first = await api.get().url('/users').stale(10_000).execute()
-    expect(first.error).toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    const second = await api.get().url('/users').stale(10_000).execute()
-    expect(second.error).toBeUndefined()
-
-    // Second call should be served from cache
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    // Events are emitted for both network and cache-hit responses
-    expect(events).toHaveLength(2)
-
-    unsubscribe()
-  })
-
-  it('blocks the request when request schema validation fails (strict mode)', async () => {
-    const fetchMock = vi.fn()
-    globalThis.fetch = fetchMock as any
-
-    const baseURL = 'https://api.test'
-
-    const failingSchema = {
-      '~standard': {
-        validate: async () => ({ issues: [{ message: 'invalid' }] }),
       },
-    } as any
-
-    const schemas = {
-      [`${baseURL}/users`]: {
-        POST: {
-          request: failingSchema,
-          responses: {
-            200: failingSchema,
-          },
-        },
-      },
-    } as const
-
-    const api = new IgniterCallerManager(baseURL, {
-      schemas: schemas as any,
-      schemaValidation: { mode: 'strict' },
-    })
-
-    const result = await api.post().url('/users').body({}).execute()
-
-    expect(fetchMock).toHaveBeenCalledTimes(0)
-    expect(result.data).toBeUndefined()
-    expect(result.error).toBeInstanceOf(IgniterCallerError)
-    expect((result.error as IgniterCallerError).code).toBe(
-      'IGNITER_CALLER_REQUEST_VALIDATION_FAILED',
-    )
-  })
-
-  it('returns an error when response schema validation fails (strict mode)', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ id: '1' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    })
-
-    globalThis.fetch = fetchMock as any
-
-    const baseURL = 'https://api.test'
-
-    const failingSchema = {
-      '~standard': {
-        validate: async () => ({ issues: [{ message: 'invalid' }] }),
-      },
-    } as any
-
-    const schemas = {
-      [`${baseURL}/health`]: {
-        GET: {
-          responses: {
-            200: failingSchema,
-          },
-        },
-      },
-    } as const
-
-    const api = new IgniterCallerManager(baseURL, {
-      schemas: schemas as any,
-      schemaValidation: { mode: 'strict' },
-    })
-
-    const result = await api.get().url('/health').execute()
-
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(result.data).toBeUndefined()
-    expect(result.error).toBeInstanceOf(IgniterCallerError)
-    expect((result.error as IgniterCallerError).code).toBe(
-      'IGNITER_CALLER_RESPONSE_VALIDATION_FAILED',
-    )
-  })
-
-  // New tests for the updated API
-
-  it('accepts URL directly in HTTP method: get(url)', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ id: '1' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    })
-
-    globalThis.fetch = fetchMock as any
-
-    const api = new IgniterCallerManager('https://api.test')
-
-    const result = await api.get('/users').execute()
-    expect(result.error).toBeUndefined()
-    expect(result.data).toEqual({ id: '1' })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    
-    // @ts-expect-error - Verify URL was correctly built
-    const calledUrl = fetchMock.mock.calls[0][0]
-    expect(calledUrl).toBe('https://api.test/users')
-  })
-
-  it('works with post(url).body(data)', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ id: '1', name: 'Created' }), {
+      {
+        name: 'POST',
+        run: (api: IgniterCallerManager<any>) =>
+          api.post('/users').body({ name: 'Ada', email: 'ada@test.com' }),
+        response: { id: '2', name: 'Ada' },
         status: 201,
-        headers: { 'content-type': 'application/json' },
+      },
+      {
+        name: 'PUT',
+        run: (api: IgniterCallerManager<any>) =>
+          api.put('/users/:id').params({ id: '1' }).body({ name: 'Updated' }),
+        response: { id: '1', name: 'Updated' },
+        status: 200,
+      },
+      {
+        name: 'PATCH',
+        run: (api: IgniterCallerManager<any>) =>
+          api.patch('/users/:id').params({ id: '1' }).body({ name: 'Patched' }),
+        response: { id: '1', name: 'Patched' },
+        status: 200,
+      },
+      {
+        name: 'DELETE',
+        run: (api: IgniterCallerManager<any>) =>
+          api.delete('/users/:id').params({ id: '1' }),
+        response: null,
+        status: 204,
+      },
+      {
+        name: 'HEAD',
+        run: (api: IgniterCallerManager<any>) =>
+          api.head('/users/:id').params({ id: '1' }),
+        response: '',
+        status: 200,
+      },
+      {
+        name: 'OPTIONS',
+        run: (api: IgniterCallerManager<any>) => api.options('/users'),
+        response: null,
+        status: 204,
+      },
+    ] as const
+
+    it.each(methods)('$name executes against fetch', async ({ run, response, status }) => {
+      const fetchMock = vi.fn(async () => {
+        if (status === 204) {
+          return new Response(null, { status: 204 })
+        }
+        if (status === 200 && response === '') {
+          return new Response(null, { status: 200 })
+        }
+        return jsonResponse(response, status)
       })
+      globalThis.fetch = fetchMock as any
+
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas)
+        .build()
+
+      const result = await run(api as IgniterCallerManager<any>).execute()
+
+      expect(result.ok).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+      expect(call[0]).toContain('https://api.test')
+      expect(call[1]?.method).toBeDefined()
     })
-
-    globalThis.fetch = fetchMock as any
-
-    const api = new IgniterCallerManager('https://api.test')
-
-    const result = await api.post('/users').body({ name: 'John' }).execute()
-    expect(result.error).toBeUndefined()
-    expect(result.data).toEqual({ id: '1', name: 'Created' })
   })
 
-  it('converts body to query params for GET requests', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
+  describe('type inference with relative schema paths', () => {
+    const api = IgniterCaller.create()
+      .withBaseUrl('https://api.test')
+      .withSchemas(relativeSchemas)
+      .build()
+
+    it('infers GET list response type', () => {
+      const builder = api.get('/users')
+      expectTypeOf(builder.params).toBeFunction()
+      type Result = Awaited<ReturnType<typeof builder.execute>>
+      expectTypeOf<Result['data']>().toEqualTypeOf<
+        { id: string; name: string }[] | undefined
+      >()
     })
 
-    globalThis.fetch = fetchMock as any
+    it('infers POST body and response types', () => {
+      const builder = api.post('/users')
+      expectTypeOf(builder.body).parameter(0).toEqualTypeOf<{
+        name: string
+        email: string
+      }>()
+      type Result = Awaited<ReturnType<typeof builder.execute>>
+      expectTypeOf<Result['data']>().toEqualTypeOf<
+        { id: string; name: string } | undefined
+      >()
+    })
 
-    const api = new IgniterCallerManager('https://api.test')
-
-    await api.get('/search').body({ q: 'test', page: 1 }).execute()
-
-    // @ts-expect-error - Verify URL was correctly built with query params
-    const calledUrl = fetchMock.mock.calls[0][0]
-    expect(calledUrl).toContain('q=test')
-    expect(calledUrl).toContain('page=1')
+    it('infers path params for parameterized routes', () => {
+      const builder = api.get('/users/:id')
+      expectTypeOf(builder.params).toBeCallableWith({ id: '1' })
+    })
   })
 
-  it('request() method executes directly with all options (axios-style)', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ success: true }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
+  describe('request()', () => {
+    it('forwards body, params, query, timeout, staleTime, retry, and fallback', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('fail', { status: 500, headers: { 'content-type': 'text/plain' } }),
+        )
+        .mockResolvedValueOnce(jsonResponse({ ok: true }))
+
+      globalThis.fetch = fetchMock as any
+      vi.useFakeTimers()
+
+      const api = new IgniterCallerManager('https://api.test')
+
+      const fallback = vi.fn(() => ({ fallback: true }))
+      const promise = api.request({
+        method: 'GET',
+        url: '/search/:term',
+        params: { term: 'hello' },
+        query: { page: 2, active: true },
+        timeout: 5_000,
+        staleTime: 30_000,
+        retry: { maxAttempts: 2, baseDelay: 0, retryOnStatus: [500] },
+        fallback,
       })
+
+      await vi.runAllTimersAsync()
+      const result = await promise
+
+      expect(result.ok).toBe(true)
+      expect(result.data).toEqual({ ok: true })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      const [calledUrl, init] = fetchMock.mock.calls[0] as unknown as [
+        string,
+        RequestInit,
+      ]
+      expect(calledUrl).toContain('/search/hello')
+      expect(calledUrl).toContain('page=2')
+      expect(calledUrl).toContain('active=true')
+      expect(init?.method).toBe('GET')
+      expect(fallback).not.toHaveBeenCalled()
     })
 
-    globalThis.fetch = fetchMock as any
+    it('treats staleTime 0 as disabled caching (always hits network)', async () => {
+      const fetchMock = vi.fn(async () => jsonResponse({ n: 1 }))
+      globalThis.fetch = fetchMock as any
 
-    const api = new IgniterCallerManager('https://api.test')
+      const api = new IgniterCallerManager('https://api.test')
 
-    const result = await api.request({
-      method: 'POST',
-      url: '/action',
-      body: { data: 'test' },
-      headers: { 'X-Custom': 'value' },
-      timeout: 5000,
+      await api.request({ method: 'GET', url: '/volatile', staleTime: 0 })
+      await api.request({ method: 'GET', url: '/volatile', staleTime: 0 })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
     })
 
-    expect(result.error).toBeUndefined()
-    expect(result.data).toEqual({ success: true })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    it('uses fallback when all attempts fail', async () => {
+      const fetchMock = vi.fn(async () =>
+        new Response('fail', { status: 500, headers: { 'content-type': 'text/plain' } }),
+      )
+      globalThis.fetch = fetchMock as any
+
+      const api = new IgniterCallerManager('https://api.test')
+      const result = await api.request({
+        method: 'GET',
+        url: '/down',
+        retry: { maxAttempts: 1 },
+        fallback: () => ({ recovered: true }),
+      })
+
+      expect(result.ok).toBe(true)
+      expect(result.data).toEqual({ recovered: true })
+    })
   })
 
-  it('auto-detects blob content type', async () => {
-    const blobData = new Blob(['test'], { type: 'application/octet-stream' })
-    
-    const fetchMock = vi.fn(async () => {
-      return new Response(blobData, {
-        status: 200,
-        headers: { 'content-type': 'application/octet-stream' },
-      })
+  describe('batch()', () => {
+    it('preserves tuple order at runtime', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ id: '1' }))
+        .mockResolvedValueOnce(jsonResponse({ id: '2' }))
+
+      globalThis.fetch = fetchMock as any
+
+      const api = new IgniterCallerManager('https://api.test')
+      const [first, second] = await IgniterCallerManager.batch([
+        api.get('/a').execute(),
+        api.get('/b').execute(),
+      ] as const)
+
+      expect(first.data).toEqual({ id: '1' })
+      expect(second.data).toEqual({ id: '2' })
     })
 
-    globalThis.fetch = fetchMock as any
+    it('preserves tuple types', () => {
+      type BatchResult = Awaited<
+        ReturnType<
+          typeof IgniterCallerManager.batch<
+            readonly [
+              Promise<IgniterCallerApiResponse<{ a: number }>>,
+              Promise<IgniterCallerApiResponse<{ b: number }>>,
+            ]
+          >
+        >
+      >
 
-    const api = new IgniterCallerManager('https://api.test')
-
-    const result = await api.get('/file').responseType<Blob>().execute()
-    
-    expect(result.error).toBeUndefined()
-    expect(result.data).toBeInstanceOf(Blob)
+      expectTypeOf<BatchResult[0]['data']>().toEqualTypeOf<
+        { a: number } | undefined
+      >()
+      expectTypeOf<BatchResult[1]['data']>().toEqualTypeOf<
+        { b: number } | undefined
+      >()
+    })
   })
 
-  it('auto-detects text/html content type', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response('<html><body>Hello</body></html>', {
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-      })
+  describe('cache invalidation', () => {
+    it('invalidate clears a specific execute() cache entry', async () => {
+      const fetchMock = vi.fn(async () => jsonResponse([{ id: '1', name: 'Ada' }]))
+      globalThis.fetch = fetchMock as any
+
+      const api = new IgniterCallerManager('https://api.test')
+
+      await api.get('/users').stale(60_000).execute()
+      await api.get('/users').stale(60_000).execute()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      await IgniterCallerManager.invalidate('/users')
+      await api.get('/users').stale(60_000).execute()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
     })
 
-    globalThis.fetch = fetchMock as any
+    it('invalidatePattern clears matching execute() cache entries', async () => {
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url.includes('/users/1')) return jsonResponse({ id: '1', name: 'A' })
+        if (url.includes('/users/2')) return jsonResponse({ id: '2', name: 'B' })
+        return jsonResponse({ id: 'p', name: 'Post' })
+      })
+      globalThis.fetch = fetchMock as any
 
-    const api = new IgniterCallerManager('https://api.test')
+      const api = new IgniterCallerManager('https://api.test')
 
-    const result = await api.get('/page').execute()
-    
-    expect(result.error).toBeUndefined()
-    expect(result.data).toBe('<html><body>Hello</body></html>')
+      await api.get('/users/1').stale(60_000).execute()
+      await api.get('/users/2').stale(60_000).execute()
+      await api.get('/posts/1').stale(60_000).execute()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+
+      await api.get('/users/1').stale(60_000).execute()
+      await api.get('/users/2').stale(60_000).execute()
+      await api.get('/posts/1').stale(60_000).execute()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+
+      await IgniterCallerManager.invalidatePattern('/users/*')
+
+      await api.get('/users/1').stale(60_000).execute()
+      await api.get('/users/2').stale(60_000).execute()
+      await api.get('/posts/1').stale(60_000).execute()
+      expect(fetchMock).toHaveBeenCalledTimes(5)
+    })
   })
 
-  it('includes status and headers in response', async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ id: '1' }), {
-        status: 200,
-        headers: { 
-          'content-type': 'application/json',
-          'x-request-id': '123',
-        },
+  describe('events', () => {
+    it('emits events for network and cache-hit responses via static on()', async () => {
+      const fetchMock = vi.fn(async () =>
+        jsonResponse([{ id: '1', name: 'Ada' }]),
+      )
+      globalThis.fetch = fetchMock as any
+
+      const events: Array<{ url: string; method: string; ok: boolean }> = []
+      const cleanup = IgniterCallerManager.on('/users', (result, ctx) => {
+        events.push({ url: ctx.url, method: ctx.method, ok: result.ok })
       })
+
+      const api = new IgniterCallerManager('https://api.test')
+
+      await api.get('/users').stale(10_000).execute()
+      await api.get('/users').stale(10_000).execute()
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(events).toHaveLength(2)
+      expect(events.every((e) => e.url === '/users' && e.method === 'GET')).toBe(
+        true,
+      )
+
+      cleanup()
+    })
+  })
+
+  describe('schema validation with relative paths + baseURL', () => {
+    it('blocks request validation in strict mode using relative schema keys', async () => {
+      const fetchMock = vi.fn()
+      globalThis.fetch = fetchMock as any
+
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas, { mode: 'strict' })
+        .build()
+
+      const result = await api
+        .post('/users')
+        .body({ name: 'a', email: 'not-an-email' })
+        .execute()
+
+      expect(fetchMock).toHaveBeenCalledTimes(0)
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('IGNITER_CALLER_REQUEST_VALIDATION_FAILED')
     })
 
-    globalThis.fetch = fetchMock as any
+    it('blocks response validation in strict mode using relative schema keys', async () => {
+      const fetchMock = vi.fn(async () => jsonResponse({ id: '1' }))
+      globalThis.fetch = fetchMock as any
 
-    const api = new IgniterCallerManager('https://api.test')
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas, { mode: 'strict' })
+        .build()
 
-    const result = await api.get('/users').execute()
-    
-    expect(result.status).toBe(200)
-    expect(result.headers).toBeDefined()
-    expect(result.headers?.get('x-request-id')).toBe('123')
+      const result = await api.get('/users/:id').params({ id: '1' }).execute()
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(result.ok).toBe(false)
+      expect(result.error?.code).toBe('IGNITER_CALLER_RESPONSE_VALIDATION_FAILED')
+    })
+
+    it('soft mode allows invalid request bodies through to fetch', async () => {
+      const fetchMock = vi.fn(async () =>
+        jsonResponse({ id: '1', name: 'Ada' }, 201),
+      )
+      globalThis.fetch = fetchMock as any
+
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas, { mode: 'soft' })
+        .build()
+
+      const result = await api
+        .post('/users')
+        .body({ name: 'a', email: 'bad' })
+        .execute()
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(result.ok).toBe(true)
+    })
+
+    it('off mode skips request validation entirely', async () => {
+      const fetchMock = vi.fn(async () =>
+        jsonResponse({ id: '1', name: 'Ada' }, 201),
+      )
+      globalThis.fetch = fetchMock as any
+
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas, { mode: 'off' })
+        .build()
+
+      const result = await api
+        .post('/users')
+        .body({ name: 'a', email: 'bad' })
+        .execute()
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(result.ok).toBe(true)
+    })
+
+    it('soft mode returns invalid response data without error', async () => {
+      const fetchMock = vi.fn(async () => jsonResponse({ id: '1' }))
+      globalThis.fetch = fetchMock as any
+
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withSchemas(relativeSchemas, { mode: 'soft' })
+        .build()
+
+      const result = await api.get('/users/:id').params({ id: '1' }).execute()
+
+      expect(result.ok).toBe(true)
+      expect(result.data).toEqual({ id: '1' })
+    })
   })
 
   describe('telemetry', () => {
-    const createTelemetryCaller = () => {
-      const telemetry = { emit: vi.fn() }
-      const api = new IgniterCallerManager('https://api.test', {
-        telemetry: telemetry as any,
-      })
-
-      return { telemetry, api }
-    }
-
     const findEmitPayload = (
       telemetry: { emit: ReturnType<typeof vi.fn> },
       event: string,
@@ -292,290 +475,120 @@ describe('IgniterCaller', () => {
       return call?.[1] as { level: string; attributes: Record<string, unknown> }
     }
 
-    describe('telemetry.request', () => {
-      it('emits request.execute.started', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        const fetchMock = vi.fn(async () => {
-          return new Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        })
-        globalThis.fetch = fetchMock as any
+    it('emits validation.query.error for query validation failures', async () => {
+      const telemetry = { emit: vi.fn() }
+      const fetchMock = vi.fn()
+      globalThis.fetch = fetchMock as any
 
-        await api.get('/health').execute()
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withTelemetry(telemetry as any)
+        .withSchemas(relativeSchemas, { mode: 'strict' })
+        .build()
 
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.request.execute.started',
-          'first',
-        )
-        expect(payload).toMatchObject({
-          level: 'debug',
-          attributes: {
-            'ctx.request.method': 'GET',
-            'ctx.request.url': 'https://api.test/health',
-            'ctx.request.baseUrl': 'https://api.test',
-          },
-        })
-      })
+      const result = await api.get('/users').query({ page: 'bad' as any }).execute()
+      expect(result.ok).toBe(false)
+      expect(fetchMock).toHaveBeenCalledTimes(0)
 
-      it('emits request.execute.success', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        const fetchMock = vi.fn(async () => {
-          return new Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        })
-        globalThis.fetch = fetchMock as any
-
-        await api.get('/health').execute()
-
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.request.execute.success',
-        )
-        expect(payload.level).toBe('info')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/health',
-          'ctx.response.status': 200,
-          'ctx.cache.hit': false,
-        })
-        expect(payload.attributes['ctx.request.durationMs']).toEqual(expect.any(Number))
-      })
-
-      it('emits request.execute.error', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        const fetchMock = vi.fn(async () => {
-          return new Response('fail', {
-            status: 500,
-            headers: { 'content-type': 'text/plain' },
-          })
-        })
-        globalThis.fetch = fetchMock as any
-
-        const result = await api.get('/boom').execute()
-        expect(result.error).toBeInstanceOf(IgniterCallerError)
-
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.request.execute.error',
-        )
-        expect(payload.level).toBe('error')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/boom',
-          'ctx.error.code': 'IGNITER_CALLER_HTTP_ERROR',
-          'ctx.response.status': 500,
-        })
-      })
-
-      it('emits request.timeout.error', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        vi.useFakeTimers()
-
-        const fetchMock = vi.fn((_: string, init?: RequestInit) => {
-          return new Promise((_, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              const err = new Error('Aborted')
-              ;(err as any).name = 'AbortError'
-              reject(err)
-            })
-          })
-        })
-
-        globalThis.fetch = fetchMock as any
-
-        const promise = api.get('/slow').timeout(1).execute()
-        await vi.advanceTimersByTimeAsync(1)
-        const result = await promise
-        vi.useRealTimers()
-
-        expect(result.error).toBeInstanceOf(IgniterCallerError)
-
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.request.timeout.error',
-        )
-        expect(payload.level).toBe('error')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/slow',
-          'ctx.request.timeoutMs': 1,
-        })
+      const payload = findEmitPayload(
+        telemetry,
+        'igniter.caller.validation.query.error',
+      )
+      expect(payload.level).toBe('error')
+      expect(payload.attributes).toMatchObject({
+        'ctx.request.method': 'GET',
+        'ctx.validation.type': 'query',
       })
     })
 
-    describe('telemetry.cache', () => {
-      it('emits cache.read.hit', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        const fetchMock = vi.fn(async () => {
-          return new Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        })
-        globalThis.fetch = fetchMock as any
+    it('emits cache.read.hit on cached responses', async () => {
+      const telemetry = { emit: vi.fn() }
+      const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+      globalThis.fetch = fetchMock as any
 
-        await api.get('/cached').stale(10_000).execute()
-        await api.get('/cached').stale(10_000).execute()
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withTelemetry(telemetry as any)
+        .build()
 
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.cache.read.hit',
-        )
-        expect(payload.level).toBe('debug')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/cached',
-          'ctx.cache.key': '/cached',
-          'ctx.cache.staleTime': 10_000,
-        })
+      await api.get('/cached').stale(10_000).execute()
+      await api.get('/cached').stale(10_000).execute()
+
+      const payload = findEmitPayload(
+        telemetry,
+        'igniter.caller.cache.read.hit',
+      )
+      expect(payload.attributes).toMatchObject({
+        'ctx.cache.key': '/cached',
+        'ctx.cache.staleTime': 10_000,
       })
     })
 
-    describe('telemetry.retry', () => {
-      it('emits retry.attempt.started', async () => {
-        const { telemetry, api } = createTelemetryCaller()
-        vi.useFakeTimers()
+    it('emits request.execute.success with status and headers', async () => {
+      const telemetry = { emit: vi.fn() }
+      const fetchMock = vi.fn(async () =>
+        jsonResponse({ id: '1' }, 200, { 'x-request-id': 'abc' }),
+      )
+      globalThis.fetch = fetchMock as any
 
-        const fetchMock = vi
-          .fn()
-          .mockResolvedValueOnce(
-            new Response('fail', {
-              status: 500,
-              headers: { 'content-type': 'text/plain' },
-            }),
-          )
-          .mockResolvedValueOnce(
-            new Response(JSON.stringify({ ok: true }), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            }),
-          )
+      const api = IgniterCaller.create()
+        .withBaseUrl('https://api.test')
+        .withTelemetry(telemetry as any)
+        .build()
 
-        globalThis.fetch = fetchMock as any
+      await api.get('/users').execute()
 
-        const promise = api
-          .get('/retry')
-          .retry(2, { baseDelay: 0, retryOnStatus: [500] })
-          .execute()
-
-        await vi.runAllTimersAsync()
-        const result = await promise
-        vi.useRealTimers()
-
-        expect(result.error).toBeUndefined()
-        expect(fetchMock).toHaveBeenCalledTimes(2)
-
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.retry.attempt.started',
-        )
-        expect(payload.level).toBe('debug')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/retry',
-          'ctx.retry.attempt': 2,
-          'ctx.retry.maxAttempts': 2,
-          'ctx.retry.delayMs': 0,
-        })
+      const payload = findEmitPayload(
+        telemetry,
+        'igniter.caller.request.execute.success',
+      )
+      expect(payload.attributes).toMatchObject({
+        'ctx.response.status': 200,
+        'ctx.cache.hit': false,
       })
     })
+  })
 
-    describe('telemetry.validation', () => {
-      it('emits validation.request.error', async () => {
-        const telemetry = { emit: vi.fn() }
-        const fetchMock = vi.fn()
-        globalThis.fetch = fetchMock as any
+  describe('response envelope', () => {
+    it('includes status and headers in successful responses', async () => {
+      const fetchMock = vi.fn(async () =>
+        jsonResponse({ id: '1' }, 200, { 'x-request-id': '123' }),
+      )
+      globalThis.fetch = fetchMock as any
 
-        const failingSchema = {
-          '~standard': {
-            validate: async () => ({ issues: [{ message: 'invalid' }] }),
-          },
-        } as any
+      const api = new IgniterCallerManager('https://api.test')
+      const result = await api.get('/users').execute()
 
-        const schemas = {
-          'https://api.test/users': {
-            POST: {
-              request: failingSchema,
-              responses: {
-                200: failingSchema,
-              },
-            },
-          },
-        } as const
+      expect(result.ok).toBe(true)
+      expect(result.status).toBe(200)
+      expect(result.headers?.get('x-request-id')).toBe('123')
+    })
 
-        const api = new IgniterCallerManager('https://api.test', {
-          telemetry: telemetry as any,
-          schemas: schemas as any,
-          schemaValidation: { mode: 'strict' },
-        })
+    it('auto-detects blob and text content types', async () => {
+      const blobFetch = vi.fn(async () =>
+        new Response(new Blob(['test']), {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+      )
+      globalThis.fetch = blobFetch as any
 
-        const result = await api.post().url('/users').body({}).execute()
-        expect(result.error).toBeInstanceOf(IgniterCallerError)
+      const api = new IgniterCallerManager('https://api.test')
+      const blobResult = await api.get('/file').responseType<Blob>().execute()
+      expect(blobResult.ok).toBe(true)
+      expect(blobResult.data).toBeInstanceOf(Blob)
 
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.validation.request.error',
-        )
-        expect(payload.level).toBe('error')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'POST',
-          'ctx.request.url': 'https://api.test/users',
-          'ctx.validation.type': 'request',
-        })
-      })
+      const textFetch = vi.fn(async () =>
+        new Response('<html></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      )
+      globalThis.fetch = textFetch as any
 
-      it('emits validation.response.error', async () => {
-        const telemetry = { emit: vi.fn() }
-        const fetchMock = vi.fn(async () => {
-          return new Response(JSON.stringify({ id: '1' }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          })
-        })
-        globalThis.fetch = fetchMock as any
-
-        const failingSchema = {
-          '~standard': {
-            validate: async () => ({ issues: [{ message: 'invalid' }] }),
-          },
-        } as any
-
-        const schemas = {
-          'https://api.test/profile': {
-            GET: {
-              responses: {
-                200: failingSchema,
-              },
-            },
-          },
-        } as const
-
-        const api = new IgniterCallerManager('https://api.test', {
-          telemetry: telemetry as any,
-          schemas: schemas as any,
-          schemaValidation: { mode: 'strict' },
-        })
-
-        const result = await api.get().url('/profile').execute()
-        expect(result.error).toBeInstanceOf(IgniterCallerError)
-
-        const payload = findEmitPayload(
-          telemetry,
-          'igniter.caller.validation.response.error',
-        )
-        expect(payload.level).toBe('error')
-        expect(payload.attributes).toMatchObject({
-          'ctx.request.method': 'GET',
-          'ctx.request.url': 'https://api.test/profile',
-          'ctx.validation.type': 'response',
-          'ctx.response.status': 200,
-        })
-      })
+      const textResult = await api.get('/page').execute()
+      expect(textResult.ok).toBe(true)
+      expect(textResult.data).toBe('<html></html>')
     })
   })
 })

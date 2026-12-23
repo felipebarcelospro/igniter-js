@@ -62,7 +62,7 @@ const RetryAttemptSchema = RequestBaseSchema.extend({
  * Attributes for validation errors.
  */
 const ValidationErrorSchema = RequestBaseSchema.extend({
-  "ctx.validation.type": z.enum(["request", "response"]),
+  "ctx.validation.type": z.enum(["request", "response", "query"]),
   "ctx.validation.error": z.string(),
   "ctx.response.status": z.number().optional(),
 });
@@ -99,6 +99,7 @@ export const IgniterCallerTelemetryEvents = IgniterTelemetryEvents.namespace(
   .group("validation", (g) =>
     g
       .event("request.error", ValidationErrorSchema)
+      .event("query.error", ValidationErrorSchema)
       .event("response.error", ValidationErrorSchema),
   )
   .build();

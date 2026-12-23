@@ -21,10 +21,14 @@ import type {
 
 /**
  * Builder for schema methods within a single path.
+ *
+ * Method configs are preserved as their inferred object types (including
+ * literal `tags` / `operationId`) so the React reduce API can derive
+ * `client.accounts.list` from schema builder output.
  */
 export class IgniterCallerSchemaPathBuilder<
   TMethods extends Partial<
-    Record<IgniterCallerSchemaMethod, IgniterCallerEndpointSchema<any, any>>
+    Record<IgniterCallerSchemaMethod, IgniterCallerEndpointSchema<any, any, any, any>>
   > = {},
   TRegistry extends IgniterCallerSchemaRegistry = {},
 > {
@@ -77,73 +81,67 @@ export class IgniterCallerSchemaPathBuilder<
   /**
    * Defines a GET endpoint.
    */
-  get<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
-  ): IgniterCallerSchemaPathBuilder<
-    TMethods & { GET: IgniterCallerEndpointSchema<TRequest, TResponses> },
-    TRegistry
-  > {
+  get<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { GET: TConfig }, TRegistry> {
     return this.addMethod('GET', config)
   }
 
   /**
    * Defines a POST endpoint.
    */
-  post<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
-  ): IgniterCallerSchemaPathBuilder<
-    TMethods & { POST: IgniterCallerEndpointSchema<TRequest, TResponses> },
-    TRegistry
-  > {
+  post<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { POST: TConfig }, TRegistry> {
     return this.addMethod('POST', config)
   }
 
   /**
    * Defines a PUT endpoint.
    */
-  put<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
-  ): IgniterCallerSchemaPathBuilder<
-    TMethods & { PUT: IgniterCallerEndpointSchema<TRequest, TResponses> },
-    TRegistry
-  > {
+  put<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { PUT: TConfig }, TRegistry> {
     return this.addMethod('PUT', config)
   }
 
   /**
    * Defines a PATCH endpoint.
    */
-  patch<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
-  ): IgniterCallerSchemaPathBuilder<
-    TMethods & { PATCH: IgniterCallerEndpointSchema<TRequest, TResponses> },
-    TRegistry
-  > {
+  patch<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { PATCH: TConfig }, TRegistry> {
     return this.addMethod('PATCH', config)
   }
 
   /**
    * Defines a DELETE endpoint.
    */
-  delete<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
-  ): IgniterCallerSchemaPathBuilder<
-    TMethods & { DELETE: IgniterCallerEndpointSchema<TRequest, TResponses> },
-    TRegistry
-  > {
+  delete<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { DELETE: TConfig }, TRegistry> {
     return this.addMethod('DELETE', config)
   }
 
   /**
    * Defines a HEAD endpoint.
    */
-  head<TRequest extends StandardSchemaV1 | undefined, TResponses extends Record<number | string, StandardSchemaV1>>(
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
+  head<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
+  ): IgniterCallerSchemaPathBuilder<TMethods & { HEAD: TConfig }, TRegistry> {
+    return this.addMethod('HEAD', config)
+  }
+
+  /**
+   * Defines an OPTIONS endpoint.
+   */
+  options<TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>>(
+    config: TConfig,
   ): IgniterCallerSchemaPathBuilder<
-    TMethods & { HEAD: IgniterCallerEndpointSchema<TRequest, TResponses> },
+    TMethods & { OPTIONS: TConfig },
     TRegistry
   > {
-    return this.addMethod('HEAD', config)
+    return this.addMethod('OPTIONS', config)
   }
 
   /**
@@ -155,13 +153,12 @@ export class IgniterCallerSchemaPathBuilder<
 
   private addMethod<
     TMethod extends IgniterCallerSchemaMethod,
-    TRequest extends StandardSchemaV1 | undefined,
-    TResponses extends Record<number | string, StandardSchemaV1>,
+    TConfig extends IgniterCallerSchemaEndpointConfig<any, any, any, any>,
   >(
     method: TMethod,
-    config: IgniterCallerSchemaEndpointConfig<TRequest, TResponses>,
+    config: TConfig,
   ): IgniterCallerSchemaPathBuilder<
-    TMethods & { [K in TMethod]: IgniterCallerEndpointSchema<TRequest, TResponses> },
+    TMethods & { [K in TMethod]: TConfig },
     TRegistry
   > {
     if (method in this.methods) {
@@ -180,7 +177,7 @@ export class IgniterCallerSchemaPathBuilder<
         [method]: {
           ...config,
         },
-      } as TMethods & { [K in TMethod]: IgniterCallerEndpointSchema<TRequest, TResponses> },
+      } as TMethods & { [K in TMethod]: TConfig },
       this.registry,
     )
   }

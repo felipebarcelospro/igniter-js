@@ -1,14 +1,42 @@
 import type { StandardSchemaV1 } from "@igniter-js/common";
+import type { IgniterCallerIdentityAdapter } from "../adapters/identity.adapter";
+import type {
+  AdaptErrorBodies,
+  AdaptSuccess,
+  IgniterCallerResponseAdapter,
+} from "./adapter";
 
 /**
  * HTTP methods supported for schema mapping.
  */
-export type IgniterCallerSchemaMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD'
+export type IgniterCallerSchemaMethod =
+  | 'GET'
+  | 'POST'
+  | 'PUT'
+  | 'PATCH'
+  | 'DELETE'
+  | 'HEAD'
+  | 'OPTIONS'
+
+/**
+ * Optional per-endpoint runtime defaults.
+ */
+export type IgniterCallerEndpointMeta = {
+  timeoutMs?: number
+  staleTime?: number
+  retry?: {
+    maxAttempts?: number
+    backoff?: 'linear' | 'exponential'
+    baseDelay?: number
+    retryOnStatus?: number[]
+  }
+}
 
 /**
  * Schema definition for a single endpoint.
  *
- * Maps status codes to response schemas with optional request schema.
+ * Maps status codes to response schemas with optional body/query schemas.
+ * `request` is a legacy alias of `body` (`body ?? request`).
  */
 export type IgniterCallerEndpointSchema<
   TRequest extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
@@ -16,18 +44,68 @@ export type IgniterCallerEndpointSchema<
     number | string,
     StandardSchemaV1
   >,
+  TQuery extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
+  THeaders extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
 > = {
-  /** Request body schema (optional) */
+  /** Request body schema (preferred) */
+  body?: TRequest
+  /** Legacy alias of `body` — resolved as `body ?? request` */
   request?: TRequest
+  /** Query string schema (optional) */
+  query?: TQuery
+  /** Request headers schema (optional) */
+  headers?: THeaders
   /** Response schemas by status code */
   responses: TResponses
+  /** Optional per-endpoint defaults */
+  meta?: IgniterCallerEndpointMeta
   /** Optional summary or description for docs */
   doc?: string
-  /** Optional tags for grouping */
-  tags?: string[]
+  /** Optional tags for grouping (readonly tuples from `as const` are accepted) */
+  tags?: readonly string[]
   /** Optional operation identifier */
   operationId?: string
 }
+
+/**
+ * Resolves the effective body schema (`body ?? request`).
+ */
+export type ResolveEndpointBodySchema<T> = T extends {
+  body?: infer B
+  request?: infer R
+}
+  ? B extends StandardSchemaV1
+    ? B
+    : R extends StandardSchemaV1
+      ? R
+      : undefined
+  : undefined
+
+/**
+ * Infers body input type from an endpoint schema (`body ?? request`).
+ */
+export type InferEndpointBodyType<T> =
+  ResolveEndpointBodySchema<T> extends StandardSchemaV1
+    ? StandardSchemaV1.InferInput<ResolveEndpointBodySchema<T>>
+    : never
+
+/**
+ * Infers query input type from an endpoint schema.
+ */
+export type InferEndpointQueryType<T> = T extends { query?: infer Q }
+  ? Q extends StandardSchemaV1
+    ? StandardSchemaV1.InferInput<Q>
+    : never
+  : never
+
+/**
+ * Infers headers input type from an endpoint schema.
+ */
+export type InferEndpointHeadersType<T> = T extends { headers?: infer H }
+  ? H extends StandardSchemaV1
+    ? StandardSchemaV1.InferInput<H>
+    : never
+  : never
 
 /**
  * Schema map for multiple endpoints.
@@ -93,13 +171,9 @@ export type ExtractPathParams<T extends string> =
       : Record<never, never>
 
 /**
- * Infer request type from endpoint schema.
+ * Infer request/body type from endpoint schema (`body ?? request`).
  */
-export type InferRequestType<T> = T extends IgniterCallerEndpointSchema<infer R, any>
-  ? R extends StandardSchemaV1
-    ? StandardSchemaV1.InferInput<R>
-    : never
-  : never
+export type InferRequestType<T> = InferEndpointBodyType<T>
 
 /**
  * Infer response type by status code from endpoint schema.
@@ -206,6 +280,12 @@ export type DeletePaths<TSchemas extends IgniterCallerSchemaMap> = PathsForMetho
 export type HeadPaths<TSchemas extends IgniterCallerSchemaMap> = PathsForMethod<TSchemas, 'HEAD'>
 
 /**
+ * Get paths available for OPTIONS method.
+ */
+export type OptionsPaths<TSchemas extends IgniterCallerSchemaMap> =
+  PathsForMethod<TSchemas, 'OPTIONS'>
+
+/**
  * Get endpoint schema for a specific path and method.
  */
 export type SchemaMapEndpoint<
@@ -233,49 +313,163 @@ export type SchemaMapResponseType<
   : never
 
 /**
- * Infer request type from schema map for a specific path and method.
+ * Infer request/body type from schema map for a specific path and method.
  */
 export type SchemaMapRequestType<
   TSchemas extends IgniterCallerSchemaMap,
   TPath extends keyof TSchemas,
   TMethod extends keyof TSchemas[TPath],
-> = TSchemas[TPath][TMethod] extends IgniterCallerEndpointSchema<infer Request, any>
-  ? Request extends StandardSchemaV1
-    ? StandardSchemaV1.InferInput<Request>
+> = InferEndpointBodyType<TSchemas[TPath][TMethod]>
+
+/**
+ * Infer query type from schema map for a specific path and method.
+ */
+export type SchemaMapQueryType<
+  TSchemas extends IgniterCallerSchemaMap,
+  TPath extends keyof TSchemas,
+  TMethod extends keyof TSchemas[TPath],
+> = InferEndpointQueryType<TSchemas[TPath][TMethod]>
+
+/**
+ * Infer body type from schema map (alias of request/body resolution).
+ */
+export type SchemaMapBodyType<
+  TSchemas extends IgniterCallerSchemaMap,
+  TPath extends keyof TSchemas,
+  TMethod extends keyof TSchemas[TPath],
+> = SchemaMapRequestType<TSchemas, TPath, TMethod>
+
+/**
+ * Infer success response output (200 | 201 | 202 | 204).
+ */
+export type InferEndpointSuccessResponse<T> = T extends {
+  responses: infer R
+}
+  ? R extends Record<number | string, StandardSchemaV1>
+    ? 200 extends keyof R
+      ? R[200] extends StandardSchemaV1
+        ? StandardSchemaV1.InferOutput<R[200]>
+        : unknown
+      : "200" extends keyof R
+        ? R["200"] extends StandardSchemaV1
+          ? StandardSchemaV1.InferOutput<R["200"]>
+          : unknown
+        : 201 extends keyof R
+          ? R[201] extends StandardSchemaV1
+            ? StandardSchemaV1.InferOutput<R[201]>
+            : unknown
+          : "201" extends keyof R
+            ? R["201"] extends StandardSchemaV1
+              ? StandardSchemaV1.InferOutput<R["201"]>
+              : unknown
+            : 202 extends keyof R
+              ? R[202] extends StandardSchemaV1
+                ? StandardSchemaV1.InferOutput<R[202]>
+                : unknown
+              : "202" extends keyof R
+                ? R["202"] extends StandardSchemaV1
+                  ? StandardSchemaV1.InferOutput<R["202"]>
+                  : unknown
+                : 204 extends keyof R | "204"
+                  ? void
+                  : unknown
+    : unknown
+  : unknown
+
+/**
+ * HTTP success status codes used for response inference.
+ */
+export type IgniterCallerSuccessStatus = 200 | 201 | 202 | 204
+
+/**
+ * Infer union of error body outputs from non-success response schemas.
+ */
+export type InferEndpointErrorBodies<T> = T extends {
+  responses: infer R
+}
+  ? R extends Record<number | string, StandardSchemaV1>
+    ? {
+        [K in keyof R]: K extends IgniterCallerSuccessStatus | `${IgniterCallerSuccessStatus}`
+          ? never
+          : R[K] extends StandardSchemaV1
+            ? StandardSchemaV1.InferOutput<R[K]>
+            : never
+      }[keyof R]
     : never
   : never
 
 /**
+ * Map error body union to typed caller errors (domain code or HTTP_ERROR).
+ */
+export type InferEndpointMappedErrors<T> =
+  InferEndpointErrorBodies<T> extends never
+    ? never
+    : InferEndpointErrorBodies<T> extends infer Body
+      ? Body extends unknown
+        ? ExtractErrorCodeFromBody<Body> extends never
+          ? import("../errors/caller.error").IgniterCallerError<
+              "IGNITER_CALLER_HTTP_ERROR",
+              Body
+            >
+          : import("../errors/caller.error").IgniterCallerError<
+              ExtractErrorCodeFromBody<Body>,
+              ExtractErrorDetailsFromBody<Body>
+            >
+        : never
+      : never
+
+type ExtractErrorCodeFromBody<T> = T extends { code: infer C }
+  ? C extends string
+    ? C
+    : never
+  : never
+
+type ExtractErrorDetailsFromBody<T> = T extends { details: infer D } ? D : T
+
+/**
  * Infer endpoint info for a specific path and method.
- * Returns an object with response, request, and params types.
  */
 export type EndpointInfo<
   TSchemas extends IgniterCallerSchemaMap,
   TPath extends string,
   TMethod extends IgniterCallerSchemaMethod,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
 > = TPath extends keyof TSchemas
   ? TMethod extends keyof TSchemas[TPath]
     ? {
-        response: TSchemas[TPath][TMethod] extends IgniterCallerEndpointSchema<any, infer R>
-          ? 200 extends keyof R
-            ? R[200] extends StandardSchemaV1
-              ? StandardSchemaV1.InferOutput<R[200]>
-              : unknown
-            : 201 extends keyof R
-              ? R[201] extends StandardSchemaV1
-                ? StandardSchemaV1.InferOutput<R[201]>
-                : unknown
-              : unknown
-          : unknown
-        request: TSchemas[TPath][TMethod] extends IgniterCallerEndpointSchema<infer Req, any>
-          ? Req extends StandardSchemaV1
-            ? StandardSchemaV1.InferInput<Req>
-            : never
-          : never
+        response: AdaptSuccess<
+          TAdapter,
+          InferEndpointSuccessResponse<TSchemas[TPath][TMethod]>
+        >
+        error: AdaptErrorBodies<
+          TAdapter,
+          InferEndpointErrorBodies<TSchemas[TPath][TMethod]>
+        >
+        /** @deprecated Use `body` — legacy alias resolved as `body ?? request` */
+        request: InferEndpointBodyType<TSchemas[TPath][TMethod]>
+        body: InferEndpointBodyType<TSchemas[TPath][TMethod]>
+        query: InferEndpointQueryType<TSchemas[TPath][TMethod]>
+        headers: InferEndpointHeadersType<TSchemas[TPath][TMethod]>
         params: ExtractPathParams<TPath & string>
       }
-    : { response: unknown; request: never; params: Record<never, never> }
-  : { response: unknown; request: never; params: Record<never, never> }
+    : {
+        response: unknown
+        error: never
+        request: never
+        body: never
+        query: never
+        headers: never
+        params: Record<never, never>
+      }
+  : {
+      response: unknown
+      error: never
+      request: never
+      body: never
+      query: never
+      headers: never
+      params: Record<never, never>
+    }
 
 /**
  * Options for schema validation behavior.

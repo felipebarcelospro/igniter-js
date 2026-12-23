@@ -3,10 +3,20 @@
  * @module @igniter-js/caller/types/manager
  */
 
+import type { IgniterCallerIdentityAdapter } from "../adapters/identity.adapter";
+import type { IgniterCallerResponseAdapter } from "./adapter";
 import type { IgniterCallerApiResponse } from "./response";
 import type { IgniterCallerDirectRequestOptions } from "./request";
 import type { IgniterCallerSchemaMap } from "./schemas";
-import type { DeletePaths, GetPaths, HeadPaths, PatchPaths, PostPaths, PutPaths } from "./schemas";
+import type {
+  DeletePaths,
+  GetPaths,
+  HeadPaths,
+  OptionsPaths,
+  PatchPaths,
+  PostPaths,
+  PutPaths,
+} from "./schemas";
 import type { IgniterCallerTypedRequestBuilder } from "./builder";
 import type { InferResponse, TypedRequestBuilder } from "./infer";
 
@@ -15,91 +25,71 @@ import type { InferResponse, TypedRequestBuilder } from "./infer";
  */
 export interface IIgniterCallerManager<
   TSchemas extends IgniterCallerSchemaMap = IgniterCallerSchemaMap,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
 > {
-  /**
-   * Creates a GET request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   get<TPath extends GetPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "GET">;
+  ): TypedRequestBuilder<TSchemas, TPath, "GET", TAdapter>;
   get<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "GET">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "GET", TAdapter>
+  >;
 
-  /**
-   * Creates a POST request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   post<TPath extends PostPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "POST">;
+  ): TypedRequestBuilder<TSchemas, TPath, "POST", TAdapter>;
   post<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "POST">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "POST", TAdapter>
+  >;
 
-  /**
-   * Creates a PUT request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   put<TPath extends PutPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "PUT">;
+  ): TypedRequestBuilder<TSchemas, TPath, "PUT", TAdapter>;
   put<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "PUT">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "PUT", TAdapter>
+  >;
 
-  /**
-   * Creates a PATCH request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   patch<TPath extends PatchPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "PATCH">;
+  ): TypedRequestBuilder<TSchemas, TPath, "PATCH", TAdapter>;
   patch<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "PATCH">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "PATCH", TAdapter>
+  >;
 
-  /**
-   * Creates a DELETE request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   delete<TPath extends DeletePaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "DELETE">;
+  ): TypedRequestBuilder<TSchemas, TPath, "DELETE", TAdapter>;
   delete<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "DELETE">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "DELETE", TAdapter>
+  >;
 
-  /**
-   * Creates a HEAD request.
-   *
-   * @param url - Optional URL for the request.
-   * @returns Typed request builder.
-   */
   head<TPath extends HeadPaths<TSchemas>>(
     url: TPath,
-  ): TypedRequestBuilder<TSchemas, TPath, "HEAD">;
+  ): TypedRequestBuilder<TSchemas, TPath, "HEAD", TAdapter>;
   head<TPath extends string>(
     url?: TPath,
-  ): IgniterCallerTypedRequestBuilder<InferResponse<TSchemas, TPath, "HEAD">>;
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "HEAD", TAdapter>
+  >;
 
-  /**
-   * Executes a request directly with all options in one object.
-   *
-   * @param options - Request configuration.
-   * @returns Response envelope with data or error.
-   */
+  options<TPath extends OptionsPaths<TSchemas>>(
+    url: TPath,
+  ): TypedRequestBuilder<TSchemas, TPath, "OPTIONS", TAdapter>;
+  options<TPath extends string>(
+    url?: TPath,
+  ): IgniterCallerTypedRequestBuilder<
+    InferResponse<TSchemas, TPath, "OPTIONS", TAdapter>
+  >;
+
   request<T = unknown>(
     options: IgniterCallerDirectRequestOptions,
   ): Promise<IgniterCallerApiResponse<T>>;

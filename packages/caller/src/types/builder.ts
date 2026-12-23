@@ -5,6 +5,7 @@
 
 import type { IgniterLogger } from "@igniter-js/common";
 import type { IgniterTelemetryManager } from "@igniter-js/telemetry";
+import type { IgniterCallerResponseAdapter } from "./adapter";
 import type { IgniterCallerRequestInterceptor, IgniterCallerResponseInterceptor } from "./interceptors";
 import type { IgniterCallerMockConfig } from "./mock";
 import type { IgniterCallerSchemaMap, IgniterCallerSchemaValidationOptions } from "./schemas";
@@ -17,6 +18,7 @@ import type { IgniterCallerRequestBuilder } from "../builders/request.builder";
  */
 export type IgniterCallerBuilderState<
   TSchemas extends IgniterCallerSchemaMap = IgniterCallerSchemaMap,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerResponseAdapter,
 > = {
   /** Base URL prefix for outgoing requests. */
   baseURL?: string;
@@ -42,6 +44,8 @@ export type IgniterCallerBuilderState<
   schemaValidation?: IgniterCallerSchemaValidationOptions;
   /** Optional mock configuration (routes requests to mock handlers). */
   mock?: IgniterCallerMockConfig<TSchemas>;
+  /** Optional response adapter for wire → execute() DX remapping. */
+  adapter?: TAdapter;
 };
 
 /**
@@ -74,6 +78,8 @@ export interface IgniterCallerRequestBuilderParams {
   schemaValidation?: IgniterCallerSchemaValidationOptions;
   /** Optional mock configuration. */
   mock?: IgniterCallerMockConfig<any>;
+  /** Optional response adapter for wire → execute() DX remapping. */
+  adapter?: IgniterCallerResponseAdapter;
 }
 
 /**

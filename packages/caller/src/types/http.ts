@@ -10,3 +10,4 @@ export type IgniterCallerHttpMethod =
 	| 'PATCH'
 	| 'DELETE'
 	| 'HEAD'
+	| 'OPTIONS'

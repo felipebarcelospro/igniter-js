@@ -6,6 +6,7 @@ import type {
   IgniterCallerApiResponse,
   IgniterCallerFileResponse,
 } from '../types/response'
+import { callerFailure, callerSuccess } from './response-envelope'
 
 /**
  * Testing utilities for `IgniterCaller`.
@@ -19,7 +20,7 @@ export class IgniterCallerHttpMock {
    * @param data - Mock response data.
    */
   static mockResponse<T>(data: T): IgniterCallerApiResponse<T> {
-    return { data, error: undefined }
+    return callerSuccess(data)
   }
 
   /**
@@ -32,14 +33,13 @@ export class IgniterCallerHttpMock {
     code: IgniterCallerErrorCode,
     message = 'Mock error',
   ): IgniterCallerApiResponse<T> {
-    return {
-      data: undefined,
-      error: new IgniterCallerError({
+    return callerFailure(
+      new IgniterCallerError({
         code,
         operation: 'execute',
         message,
       }),
-    }
+    )
   }
 
   /**

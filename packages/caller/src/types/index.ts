@@ -7,6 +7,7 @@
 // CORE TYPES
 // =============================================================================
 
+export type * from "./adapter";
 export type * from "./events";
 export type * from "./http";
 export type * from "./interceptors";

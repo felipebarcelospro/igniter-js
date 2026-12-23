@@ -3,32 +3,26 @@
  * @module @igniter-js/caller/types/infer
  */
 
-import type { StandardSchemaV1 } from "@igniter-js/common";
+import type { IgniterCallerIdentityAdapter } from "../adapters/identity.adapter";
+import type {
+  AdaptSuccess,
+  IgniterCallerResponseAdapter,
+} from "./adapter";
 import type {
   EndpointInfo,
-  IgniterCallerEndpointSchema,
   IgniterCallerSchemaMap,
   IgniterCallerSchemaMethod,
+  InferEndpointSuccessResponse,
 } from "./schemas";
 import type { IgniterCallerMethodRequestBuilder } from "./builder";
-
+import type {
+  IgniterCallerApiResponse,
+  IgniterCallerTransportError,
+} from "./response";
 /**
- * Infer success response type from endpoint schema (200 or 201).
+ * Infer success response type from endpoint schema (200 | 201 | 202 | 204).
  */
-export type InferSuccessResponse<T> = T extends IgniterCallerEndpointSchema<
-  any,
-  infer R
->
-  ? 200 extends keyof R
-    ? R[200] extends StandardSchemaV1
-      ? StandardSchemaV1.InferOutput<R[200]>
-      : unknown
-    : 201 extends keyof R
-      ? R[201] extends StandardSchemaV1
-        ? StandardSchemaV1.InferOutput<R[201]>
-        : unknown
-      : unknown
-  : unknown;
+export type InferSuccessResponse<T> = InferEndpointSuccessResponse<T>;
 
 /**
  * Get the endpoint schema for a path and method from a schema map.
@@ -51,39 +45,115 @@ export type InferResponse<
   TSchemas extends IgniterCallerSchemaMap,
   TPath extends string,
   TMethod extends IgniterCallerSchemaMethod,
-> = InferSuccessResponse<GetEndpoint<TSchemas, TPath, TMethod>>;
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
+> = AdaptSuccess<
+  TAdapter,
+  InferSuccessResponse<GetEndpoint<TSchemas, TPath, TMethod>>
+>;
 
 /**
- * Typed request builder with inferred body and params types.
+ * Resolve execute() error union: adapted schema errors + transport errors.
+ *
+ * Note: do not union bare `IgniterError` here — its default `TCode = string`
+ * would widen every domain/framework literal to `string`.
+ */
+export type InferExecuteError<
+  TSchemas extends IgniterCallerSchemaMap,
+  TPath extends string,
+  TMethod extends IgniterCallerSchemaMethod,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
+> = EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["error"] extends never
+  ? IgniterCallerTransportError
+  :
+      | EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["error"]
+      | IgniterCallerTransportError;
+
+/**
+ * Typed request builder with inferred body, query, params, headers, and execute errors.
  */
 export type TypedRequestBuilder<
   TSchemas extends IgniterCallerSchemaMap,
   TPath extends string,
   TMethod extends IgniterCallerSchemaMethod,
+  TAdapter extends IgniterCallerResponseAdapter = IgniterCallerIdentityAdapter,
 > = Omit<
   IgniterCallerMethodRequestBuilder<
-    EndpointInfo<TSchemas, TPath, TMethod>["response"]
+    EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["response"]
   >,
-  "body" | "params"
+  "body" | "params" | "query" | "headers" | "execute"
 > & {
   /**
-   * Sets the request body with type inference from schema.
+   * Sets the request body with type inference from schema (`body ?? request`).
    */
-  body: EndpointInfo<TSchemas, TPath, TMethod>["request"] extends never
-    ? <TBody>(body: TBody) => TypedRequestBuilder<TSchemas, TPath, TMethod>
+  body: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["body"] extends never
+    ? <TBody>(
+        body: TBody,
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>
     : (
-        body: EndpointInfo<TSchemas, TPath, TMethod>["request"]
-      ) => TypedRequestBuilder<TSchemas, TPath, TMethod>;
+        body: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["body"]
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>;
 
   /**
    * Sets URL path parameters with type inference from URL pattern.
+   * Extra keys are still accepted for backward-compatible mixed path+query usage.
    */
-  params: keyof EndpointInfo<TSchemas, TPath, TMethod>["params"] extends never
+  params: keyof EndpointInfo<
+    TSchemas,
+    TPath,
+    TMethod,
+    TAdapter
+  >["params"] extends never
     ? (
         params: Record<string, string | number | boolean>
-      ) => TypedRequestBuilder<TSchemas, TPath, TMethod>
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>
     : (
-        params: EndpointInfo<TSchemas, TPath, TMethod>["params"] &
+        params: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["params"] &
           Record<string, string | number | boolean>
-      ) => TypedRequestBuilder<TSchemas, TPath, TMethod>;
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>;
+
+  /**
+   * Sets query string parameters with type inference from endpoint `query` schema.
+   */
+  query: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["query"] extends never
+    ? (
+        query: Record<
+          string,
+          | string
+          | number
+          | boolean
+          | readonly (string | number | boolean)[]
+          | null
+          | undefined
+        >
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>
+    : (
+        query: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["query"]
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>;
+
+  /**
+   * Merges headers with type inference from endpoint `headers` schema when present.
+   */
+  headers: EndpointInfo<
+    TSchemas,
+    TPath,
+    TMethod,
+    TAdapter
+  >["headers"] extends never
+    ? (
+        headers: Record<string, string>
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>
+    : (
+        headers: EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["headers"] &
+          Record<string, string>
+      ) => TypedRequestBuilder<TSchemas, TPath, TMethod, TAdapter>;
+
+  /**
+   * Executes the request with typed success `data` and typed failure `error`.
+   */
+  execute: () => Promise<
+    IgniterCallerApiResponse<
+      EndpointInfo<TSchemas, TPath, TMethod, TAdapter>["response"],
+      InferExecuteError<TSchemas, TPath, TMethod, TAdapter>
+    >
+  >;
 };
