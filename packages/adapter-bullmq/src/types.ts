@@ -1,6 +1,15 @@
 import type { Queue, Worker, Job, QueueOptions, WorkerOptions } from "bullmq";
 import type { IgniterLogger } from "@igniter-js/common";
-import type { IgniterStoreAdapter, WorkerHandle, WorkerMetrics, JobDefinition, JobLimiter } from "@igniter-js/core";
+import type { WorkerHandle, WorkerMetrics, JobDefinition, JobLimiter } from "@igniter-js/core";
+
+/**
+ * Minimal store contract required by the adapter: any store exposing its Redis
+ * client, such as the Redis adapter from `@igniter-js/store`.
+ */
+export interface BullMQStoreConnection {
+  /** Redis client shared with BullMQ queues and workers. */
+  readonly client: unknown;
+}
 
 /**
  * Options for configuring the BullMQ Adapter.
@@ -10,7 +19,7 @@ export interface BullMQAdapterOptions {
    * Store adapter (Redis) to use with BullMQ.
    * If not provided, a separate Redis connection configuration will be required.
    */
-  store?: IgniterStoreAdapter;
+  store?: BullMQStoreConnection;
 
   /**
    * Context factory to use with BullMQ.
@@ -96,7 +105,12 @@ export interface BullMQInstances {
 /**
  * BullMQ-specific types for better integration.
  */
-export type BullMQJob = Job;
+export type BullMQJob = Job & {
+  opts: Job["opts"] & {
+    /** Igniter metadata persisted by BullMQ alongside the native options. */
+    metadata?: Record<string, any>;
+  };
+};
 export type BullMQQueue = Queue;
 export type BullMQWorker = Worker;
 

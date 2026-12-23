@@ -1325,6 +1325,8 @@ export interface AdvancedScheduleOptions extends JobInvokeOptions {
     between?: [Date, Date];
     /** Cron expression for complex scheduling */
     cron?: string;
+    /** Timezone used to evaluate the cron expression */
+    tz?: string;
     /** Skip executions on weekends (Saturday/Sunday) */
     skipWeekends?: boolean;
     /** Only execute during business hours (9 AM - 5 PM) */

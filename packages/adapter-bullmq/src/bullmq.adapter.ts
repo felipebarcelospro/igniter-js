@@ -425,6 +425,7 @@ export function createBullMQAdapter<TContext extends object>(
       // Handle basic repeat configurations
       if (opts.repeat.cron) {
         repeatConfig.pattern = opts.repeat.cron;
+        repeatConfig.tz = opts.repeat.tz;
       } else if (opts.repeat.every) {
         repeatConfig.every = opts.repeat.every;
       }
@@ -454,7 +455,12 @@ export function createBullMQAdapter<TContext extends object>(
         };
       }
 
-      bullMQOptions.repeat = repeatConfig;
+      // Scheduling rules alone (e.g. skipWeekends) do not make a job repeatable.
+      if (repeatConfig.pattern || repeatConfig.every) {
+        bullMQOptions.repeat = repeatConfig;
+      } else {
+        delete bullMQOptions.repeat;
+      }
     }
 
     // ==========================================
@@ -1521,15 +1527,14 @@ export function createBullMQAdapter<TContext extends object>(
               });
             }
 
-            // Process advanced scheduling options
-            const processedOptions =
-              processAdvancedScheduleOptions(scheduleOptions);
-
             return await adapter.invoke({
               id: jobResult.namespacedJobId,
               input,
-              ...processedOptions,
-            });
+              ...scheduleOptions,
+              // The `at` key makes `invoke` run the advanced schedule processing,
+              // which must happen exactly once or repeat options are lost.
+              at: scheduleOptions.at,
+            } as Parameters<typeof adapter.invoke>[0]);
           },
 
           async bulk(jobs) {
@@ -1647,9 +1652,15 @@ export function createBullMQAdapter<TContext extends object>(
           jobId: jobDefinition?.jobId,
           metadata: jobDefinition?.metadata,
         };
+        const scheduleOptions = processAdvancedScheduleOptions(params as any);
         processedOptions = {
           ...baseOptions,
-          ...processAdvancedScheduleOptions(params as any),
+          // Unset call options must not override the job definition/defaults
+          ...Object.fromEntries(
+            Object.entries(scheduleOptions).filter(
+              ([, value]) => value !== undefined,
+            ),
+          ),
         };
       } else {
         // Build options with proper priority:
