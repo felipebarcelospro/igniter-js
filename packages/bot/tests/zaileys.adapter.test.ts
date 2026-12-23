@@ -12,8 +12,9 @@ vi.mock('zaileys', () => ({
     reply = vi.fn((_key: any) => ({ text: this.text }))
     send = vi.fn((_jid: string) => ({ text: this.text, reply: this.reply }))
     disconnect = vi.fn(async () => {})
+    socket = { sendPresenceUpdate: vi.fn(async () => {}) }
     react = vi.fn(async () => {})
-    constructor() { clients.push(this) }
+    constructor(public options: any) { clients.push(this) }
     on(event: string, handler: any) { this.handlers[event] = handler }
   },
 }))
@@ -27,10 +28,10 @@ const inbound = (roomId = JID) => ({
 
 let session = 0
 let bot: any
-const startBot = async (handle: (ctx: any) => Promise<void>) => {
+const startBot = async (handle: (ctx: any) => Promise<void>, config: object = {}) => {
   bot = IgniterBot.create()
     .withHandle('@bot')
-    .addAdapter('wa', zaileys({ authType: 'qr', sessionId: `s${session++}` }))
+    .addAdapter('wa', zaileys({ authType: 'qr', sessionId: `s${session++}`, ...config }))
     .addCommand('run', { name: 'run', aliases: [], description: 'run', help: 'run', handle })
     .build()
   await bot.start()
@@ -68,6 +69,54 @@ describe('Zaileys adapter', () => {
 
     await vi.advanceTimersByTimeAsync(300_000)
     expect(client.presence.typing).toHaveBeenCalledTimes(calls)
+  })
+
+  it('stops typing without a message, from inside and outside the handler', async () => {
+    const client = await startBot(async (ctx) => { await ctx.sendTyping() })
+    await bot.stopTyping({ provider: 'wa', channel: JID }) // nothing to stop yet
+    expect(client.socket.sendPresenceUpdate).not.toHaveBeenCalled()
+
+    await client.handlers.message(inbound())
+    await bot.stopTyping({ provider: 'wa', channel: JID })
+    expect(client.socket.sendPresenceUpdate.mock.calls).toEqual([['paused', JID]])
+
+    bot.on('message', async (ctx: any) => { await ctx.sendTyping(); await ctx.stopTyping() })
+    client.presence.typing.mockClear()
+    await client.handlers.message({ ...inbound(), text: 'hi' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(client.presence.typing).toHaveBeenCalledOnce()
+    expect(client.socket.sendPresenceUpdate).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the login in the given store', async () => {
+    const store = { creds: {}, signal: {} }
+    expect((await startBot(async () => {}, { auth: store })).options.auth).toBe(store)
+    expect((await startBot(async () => {}, { auth: async () => store })).options.auth).toBe(store)
+    expect((await startBot(async () => {})).options).not.toHaveProperty('auth')
+  })
+
+  it('reports the connection status, surviving a failing callback', async () => {
+    const seen: any[] = []
+    const client = await startBot(async () => {}, { onStatus: (s: any) => { seen.push(s); throw new Error('boom') } })
+    client.handlers.connect({ me: { id: '1' } })
+    client.handlers.reconnecting({ attempt: 1, delayMs: 1, reason: 'lost' })
+    client.handlers.disconnect({ reason: 'logged-out', willReconnect: false })
+    client.handlers['auth-exhausted']({ kind: 'qr', attempts: 5, max: 5 })
+    expect(seen).toEqual([
+      { status: 'connecting' },
+      { status: 'connected' },
+      { status: 'reconnecting', reason: 'lost', willReconnect: true },
+      { status: 'disconnected', reason: 'logged-out', willReconnect: false },
+      { status: 'auth-exhausted', willReconnect: false },
+    ])
+  })
+
+  it('prefers its own handle for mentions in groups', async () => {
+    const client = await startBot(async () => {}, { handle: 'helper' })
+    const seen: boolean[] = []
+    bot.on('message', async (ctx: any) => { seen.push(ctx.message.isMentioned) })
+    for (const text of ['helper hi', 'bot hi']) await client.handlers.message({ ...inbound('1@g.us'), isGroup: true, text })
+    expect(seen).toEqual([true, false])
   })
 
   it('does not throw or keep retrying when presence fails', async () => {

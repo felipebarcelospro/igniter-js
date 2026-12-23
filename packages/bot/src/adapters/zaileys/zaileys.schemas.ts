@@ -1,4 +1,17 @@
 import { z } from 'zod'
+import type { ClientOptions } from 'zaileys'
+
+/** Where the login is kept: any zaileys auth store (file, SQLite, Redis, Postgres, or your own). */
+export type ZaileysAuthStore = NonNullable<ClientOptions['auth']>
+
+/** Connection change reported to `onStatus`. */
+export interface ZaileysStatus {
+  status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'auth-exhausted'
+  /** Why the connection was lost, for `reconnecting` and `disconnected` */
+  reason?: string
+  /** Whether a new attempt follows. When false, the bot must be started again. */
+  willReconnect?: boolean
+}
 
 /**
  * Zaileys (Baileys-based WhatsApp) Adapter Configuration Schemas
@@ -10,7 +23,7 @@ import { z } from 'zod'
  * Design Notes:
  *  - No webhook URL or verify token needed — connection is persistent.
  *  - Session/auth persistence is handled by zaileys internally (file store
- *    by default, configurable via `auth` / `store` options for future use).
+ *    by default, configurable via `auth`).
  *  - `processContext` callback (injected by the framework) is used to push
  *    inbound messages into the bot pipeline.
  *
@@ -70,6 +83,21 @@ export const ZaileysAdapterParams = z
       .optional()
       .default(false)
       .describe('Enable verbose debug logging from zaileys. Sets ZAILEYS_DEBUG=1 internally.'),
+    /**
+     * Where the login is kept. A function runs on every `bot.start()`, so it can import zaileys lazily.
+     */
+    auth: z
+      .custom<ZaileysAuthStore | (() => ZaileysAuthStore | Promise<ZaileysAuthStore>)>(
+        (value) => typeof value === 'function' || (typeof value === 'object' && value !== null),
+        'Expected a zaileys auth store, or a function that returns one',
+      )
+      .optional()
+      .describe('Zaileys auth store, or a function that returns one. Defaults to files in ./.zaileys/auth/<sessionId>/.'),
+    /** Callback invoked when the connection changes, from the first attempt. */
+    onStatus: z
+      .custom<(status: ZaileysStatus) => unknown>((value) => typeof value === 'function', 'Expected a function')
+      .optional()
+      .describe('Callback receiving { status, reason, willReconnect } when the connection changes.'),
     /**
      * Callback invoked when a QR code is ready for scanning.
      * Use this to render the QR in a web dashboard, save to a file, etc.

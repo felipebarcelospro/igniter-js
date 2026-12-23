@@ -513,6 +513,7 @@ interface IBotAdapter<TConfig extends ZodObject<any>> {
 
   verify?: (params: AdapterVerifyParams<TypeOf<TConfig>>) => Promise<Response | null>
   sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
+  stopTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void> // Only if it does not expire by itself
 
   // ===== HTTP CLIENT =====
 
@@ -787,6 +788,7 @@ interface BotContext {
   deleteMessage?(messageId): Promise<void>
   react?(emoji, messageId?): Promise<void>
   sendTyping?(): Promise<void>
+  stopTyping?(): Promise<void>                         // Always present; no-op where typing expires by itself
   onFinish?(callback): void                            // After listeners and command, also on failure
 }
 ```
@@ -1325,11 +1327,19 @@ npm run typecheck     # Source and tests/types.test.ts
 npm run lint          # ESLint (.eslintrc.json)
 npm run test          # Test suite
 npm run build         # ESM, CJS and types
+npm run check:package # Every path in package.json is published (also runs on publish)
 ```
 
 Docs examples must use only the public API. Usual mistakes: `bot.handle(key)(request)` takes the request in a second call, `await next()` does not wait for commands (use `ctx.onFinish()`), webhook signatures need the raw body, and environment variables must match the adapter schemas.
 
-### 17.5 Publishing
+### 17.5 Adapter Rules Learned from Issues
+
+- **Identity (Telegram):** `handle` is only an extra mention keyword. The bot is recognized by the ID in its token and by its username, asked with `getMe` when needed, because on serverless `init` runs in another process. When it is unknown, never drop a command.
+- **Command registration:** never delete commands the bot did not create, unless the user asks (`registerCommands: 'replace'` on Discord). The adapter's `registerCommands` overrides the bot's `autoRegisterCommands`.
+- **Rich content:** without `sendRichMessage`, `rich` markdown goes through the regular text path.
+- **Handles:** the adapter's `handle` comes before the bot's.
+
+### 17.6 Publishing
 
 `publishConfig.tag` is `alpha`, so publish stable versions with `npm publish --tag latest`.
 

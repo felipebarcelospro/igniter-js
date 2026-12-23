@@ -38,8 +38,83 @@ describe('Telegram', () => {
   it('understands commands addressed to the bot in groups', async () => {
     const own = await receive(adapter(), update({ text: '/run@My_Bot\nx' }, 'group'))
     expect(own.contexts[0].message.content).toMatchObject({ command: 'run', params: ['x'] })
-    const other = await receive(adapter(), update({ text: '/run@other_bot' }, 'group'))
-    expect(other.contexts).toHaveLength(0)
+    expect(calls()).toHaveLength(0) // the handle was enough
+  })
+
+  describe('when the handle is not the username', () => {
+    let token = 0
+    /** Every bot has its own token, since usernames are remembered by token. */
+    const slug = () => telegram({ token: `${++token}:x`, handle: 'support' })
+    const answerGetMe = (response: () => Response | Promise<Response>) =>
+      fetchMock.mockImplementation(async (url: string) =>
+        String(url).includes('/getMe') ? response() : Response.json({ ok: true, result: {} }))
+    const seen = async (bot: any, message: object) =>
+      (await receive(bot, update(message, 'supergroup'))).contexts[0]?.message
+    const me = () => Response.json({ ok: true, result: { id: 1, username: 'My_Real_Bot' } })
+
+    it('accepts its own commands, ignores the ones of other bots and asks the username once', async () => {
+      answerGetMe(me)
+      const bot = slug()
+      expect((await seen(bot, { text: '/stop@my_real_bot now' })).content).toMatchObject({ command: 'stop', params: ['now'] })
+      expect(await seen(bot, { text: '/stop@another_bot' })).toBeUndefined()
+      expect(calls().filter((c) => c.url.includes('/getMe'))).toHaveLength(1)
+    })
+
+    it('keeps commands when the username is unknown, and asks again later', async () => {
+      answerGetMe(() => Response.json({ ok: false, description: 'x' }, { status: 500 }))
+      const bot = slug()
+      expect((await seen(bot, { text: '/stop@my_real_bot' })).content).toMatchObject({ command: 'stop' })
+      answerGetMe(me)
+      expect(await seen(bot, { text: '/stop@another_bot' })).toBeUndefined()
+    })
+
+    it('does not hold the webhook when Telegram does not answer', async () => {
+      vi.useFakeTimers()
+      try {
+        answerGetMe(() => new Promise(() => {}))
+        const message = seen(slug(), { text: '/stop@my_real_bot' })
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect((await message).content).toMatchObject({ command: 'stop' })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('detects mentions by username, ID, reply and handle', async () => {
+      answerGetMe(me)
+      const bot = slug()
+      const user = { id: token, is_bot: true, first_name: 'Bot' }
+      const textMention = [{ type: 'text_mention', offset: 0, length: 3, user }]
+      const isMentioned = async (message: object) => (await seen(bot, message)).isMentioned
+      expect(await isMentioned({ text: 'hi @my_real_bot' })).toBe(true)
+      expect(await isMentioned({ text: 'hi @support' })).toBe(true)
+      expect(await isMentioned({ text: 'Bot hi', entities: textMention })).toBe(true)
+      expect(await isMentioned({ photo: [{ file_id: 'f', file_unique_id: 'f' }], caption: 'Bot', caption_entities: textMention })).toBe(true)
+      expect(await isMentioned({ text: 'yes', reply_to_message: { message_id: 4, from: { id: token } } })).toBe(true)
+      expect(await isMentioned({ text: 'hi @my_real_bot_2 and @ana' })).toBe(false)
+      expect(await isMentioned({ text: 'hi', entities: [{ type: 'text_mention', user: { id: 999 } }] })).toBe(false)
+    })
+  })
+
+  it('reads the webhook from the environment when it is not passed', async () => {
+    vi.stubEnv('TELEGRAM_WEBHOOK_URL', 'https://env')
+    vi.stubEnv('TELEGRAM_WEBHOOK_SECRET', 's')
+    try {
+      await createBuilder(adapter()).build().start()
+      expect(call('/setWebhook')!.body).toMatchObject({ url: 'https://env', secret_token: 's' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('can opt out of registering commands by itself', async () => {
+    const start = (registerCommands: boolean, autoRegisterCommands: boolean) =>
+      createBuilder(telegram({ token: 't', registerCommands, webhook: { url: 'https://x' } }))
+        .withOptions({ autoRegisterCommands }).addCommand('run', command()).build().start()
+    await start(false, true)
+    expect(call('/setMyCommands')).toBeUndefined()
+    await start(true, false)
+    expect(call('/setMyCommands')).toBeDefined()
   })
 
   it.each([
@@ -181,7 +256,7 @@ describe('Discord', () => {
     const signature = sign(null, Buffer.from(`1${raw}`), keys.privateKey).toString('hex')
     return post(raw, { 'X-Signature-Ed25519': signature, 'X-Signature-Timestamp': '1' })
   }
-  const adapter = () => discord({ token: 't', publicKey, applicationId: 'app' })
+  const adapter = (config = {}) => discord({ token: 't', publicKey, applicationId: 'app', ...config })
   const interaction = { id: 'i', application_id: 'app', token: 'tok', channel_id: 'c', user: { id: 'u', username: 'ana' } }
 
   it('answers PING and rejects forged or unsigned requests', async () => {
@@ -209,13 +284,43 @@ describe('Discord', () => {
     ])
   })
 
-  it('registers commands in bulk with their options', async () => {
+  it('replaces every command only when asked to', async () => {
+    const start = (registerCommands?: boolean | 'replace') => {
+      fetchMock.mockClear()
+      return createBuilder(adapter({ registerCommands })).addCommand('run', command()).addCommand('b', command(undefined, { name: 'b' })).build().start()
+    }
+    const methods = () => calls().map((c) => c.method)
+    await start()
+    expect(methods()).toEqual(['POST', 'POST'])
+    await start('replace')
+    expect(methods()).toEqual(['PUT'])
+    expect(calls()[0]!.body).toHaveLength(2)
+    await start(false)
+    expect(methods()).toEqual([])
+  })
+
+  it('registers the other commands when one is refused', async () => {
+    fetchMock.mockImplementationOnce(async () => Response.json({ message: 'Invalid' }, { status: 400 }))
+    await createBuilder(adapter()).addCommand('run', command()).addCommand('b', command(undefined, { name: 'b' })).build().start()
+    expect(calls().map((c) => c.body.name)).toEqual(['run', 'b'])
+  })
+
+  it('sends rich content as split text', async () => {
+    fetchMock.mockImplementation(async () => Response.json({ id: `m${fetchMock.mock.calls.length}` }))
+    const bot = createBuilder(adapter()).build()
+    const send = (content: object, options?: object) => bot.send({ provider: 'fake', channel: 'c', content, options })
+    expect(await send({ type: 'rich', markdown: `**hi** ${'a '.repeat(1500)}` }, { parseMode: 'Rich' })).toBe('m2')
+    expect(calls()).toHaveLength(2)
+    await expect(send({ type: 'rich', html: '<b>a</b>' })).rejects.toMatchObject({ code: 'CONTENT_TYPE_NOT_SUPPORTED' })
+  })
+
+  it('registers commands with their options', async () => {
     await createBuilder(adapter()).addCommand('run', command(undefined, {
       args: z.object({ note: z.string().optional(), userId: z.string() }),
     })).build().start()
     const request = call('/applications/app/commands')!
-    expect(request.method).toBe('PUT')
-    expect(request.body[0].options.map((o: any) => [o.name, o.required])).toEqual([['userid', true], ['note', false]])
+    expect(request.method).toBe('POST')
+    expect(request.body.options.map((o: any) => [o.name, o.required])).toEqual([['userid', true], ['note', false]])
   })
 
   it('sends valid link buttons and file captions', async () => {

@@ -196,6 +196,23 @@ describe('type inference', () => {
       .use(async (ctx, next) => { expectTypeOf(ctx).not.toBeAny(); expectTypeOf(ctx.user).toEqualTypeOf<User | undefined>(); await next() })
   }))
 
+  it('adapter options and typing', () => types(async () => {
+    zaileys({
+      auth: async () => new (await import('zaileys')).FileAuthStore({ basePath: 'x' }),
+      onStatus: ({ status }) => {
+        expectTypeOf(status).toEqualTypeOf<'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'auth-exhausted'>()
+      },
+    })
+    // @ts-expect-error not an auth store
+    zaileys({ auth: { path: 'x' } })
+    discord({ registerCommands: 'replace' })
+    telegram({ registerCommands: false })
+    // @ts-expect-error only Discord can replace the list
+    telegram({ registerCommands: 'replace' })
+    const bot = create().onMessage(async (ctx) => { await ctx.stopTyping?.() }).build()
+    await bot.stopTyping({ provider: 'x', channel: 'c' })
+  }))
+
   it('sessions', () => types(() => {
     type Data = { step: 'name' | 'email'; count: number }
     create()

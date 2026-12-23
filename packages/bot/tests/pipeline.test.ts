@@ -204,6 +204,16 @@ describe('failures and deliveries', () => {
     expect(order).toEqual(['run', 'boom'])
   })
 
+  it('ignores stopTyping on platforms without it', async () => {
+    const { adapter } = fakeAdapter()
+    let failure: unknown
+    const bot = createBuilder(adapter).addCommand('run', command(async (ctx) => { await ctx.stopTyping() }))
+      .onError(async (ctx: any) => { failure = ctx.error }).build()
+    await bot.handle('fake')(post())
+    expect(failure).toBeUndefined()
+    await expect(bot.stopTyping({ provider: 'nope', channel: 'c' })).rejects.toMatchObject({ code: 'PROVIDER_NOT_FOUND' })
+  })
+
   it('honors autoRegisterCommands', async () => {
     const seen: any[] = []
     const { adapter } = fakeAdapter('/run', { init: async (p: any) => { seen.push(p.registerCommands) } })

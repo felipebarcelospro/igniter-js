@@ -39,6 +39,12 @@ export const DiscordAdapterParams = z
       .string()
       .optional()
       .describe('Bot username for mention detection (e.g., @your_bot). If not provided, uses global bot handle or DISCORD_BOT_HANDLE env var.'),
+    registerCommands: z
+      .union([z.boolean(), z.literal('replace')])
+      .optional()
+      .describe(
+        'Whether bot.start() registers the slash commands. true creates or updates only the commands of the bot; "replace" also deletes every other global command of the application. Defaults to the autoRegisterCommands option of the bot.',
+      ),
   })
   .describe('Configuration parameters for the Discord adapter. Supports environment variables: DISCORD_TOKEN, DISCORD_APPLICATION_ID, DISCORD_PUBLIC_KEY, DISCORD_BOT_HANDLE')
 

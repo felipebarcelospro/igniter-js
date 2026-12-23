@@ -5,6 +5,7 @@ import type {
   BotImageContent,
 } from '../../types/bot.types'
 import type { BotButton, BotInboundContent, BotSendOptions, BotVideoContent, BotCallbackContent, BotPollAnswerContent } from '../../types/content'
+import type { BotLogger } from '../../types/bot.types'
 import { tryCatch, isTryCatchError } from '../../utils/try-catch'
 import { TelegramAdapterParams, TelegramUpdateSchema } from './telegram.schemas'
 import {
@@ -114,6 +115,43 @@ function getButtonAction(button: BotButton) {
   }
 }
 
+/** How long a webhook waits for the bot's username before going on without it. */
+const USERNAME_TIMEOUT_MS = 5_000
+
+/** Username of each bot, by token. Asked on demand: on serverless, `init` runs in another process. */
+const usernames = new Map<string, Promise<string | undefined>>()
+
+/** Resolves the real username of the bot, or undefined when Telegram does not answer. */
+async function getUsername(token: string, client?: AdapterClient<any>, logger?: BotLogger): Promise<string | undefined> {
+  if (!client) return undefined
+
+  let lookup = usernames.get(token)
+  if (!lookup) {
+    lookup = client.get('/getMe').then(
+      (me: { username?: string }) => me?.username?.toLowerCase(),
+      (error: unknown) => {
+        logger?.warn?.('[telegram] failed to resolve the bot username', error)
+        return undefined
+      },
+    )
+    usernames.set(token, lookup)
+    // A failure must not be remembered: the next message tries again
+    void lookup.then((username) => { if (!username) usernames.delete(token) })
+  }
+
+  const pending = lookup
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), USERNAME_TIMEOUT_MS)
+    void pending.then((username) => {
+      clearTimeout(timer)
+      resolve(username)
+    })
+  })
+}
+
+const mentions = (text: string, username?: string): boolean =>
+  Boolean(username) && new RegExp(`@${username!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`, 'i').test(text)
+
 /**
  * Telegram adapter implementation.
  *
@@ -177,7 +215,8 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
   /**
    * Initializes the adapter: cleans previous webhook, registers commands, sets new webhook.
    */
-  init: async ({ config, commands, registerCommands = true, logger, client }) => {
+  init: async ({ config, commands, registerCommands: globalRegister = true, logger, client }) => {
+    const registerCommands = config.registerCommands ?? globalRegister
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Telegram client not provided')
     }
@@ -570,18 +609,24 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
       // Determine if this is a group chat
       const isGroup = ['group', 'supergroup'].includes(chat.type)
 
+      // The handle can be any keyword; the ID in the token and the username identify the bot
+      const handle = (config.handle || botHandle || '').replace('@', '').toLowerCase()
+      const botId = config.token.split(':')[0]
+
       // Determine if bot was mentioned
       let isMentioned = false
       const messageText = msg.text || msg.caption || ''
 
       if (isGroup) {
         // Commands and answers to the bot's own messages are also addressed to it
-        const username = (config.handle || botHandle || '').replace('@', '').toLowerCase()
+        const isBot = (id?: number) => id !== undefined && String(id) === botId
         isMentioned =
           messageText.startsWith('/') ||
-          (username !== '' &&
-            (new RegExp(`@${username}(?!\\w)`, 'i').test(messageText) ||
-              msg.reply_to_message?.from?.username?.toLowerCase() === username))
+          isBot(msg.reply_to_message?.from?.id) ||
+          (handle !== '' && msg.reply_to_message?.from?.username?.toLowerCase() === handle) ||
+          [...(msg.entities ?? []), ...(msg.caption_entities ?? [])].some((entity) => isBot(entity.user?.id)) ||
+          mentions(messageText, handle) ||
+          (messageText.includes('@') && mentions(messageText, await getUsername(config.token, client, logger)))
       } else {
         isMentioned = true
       }
@@ -616,10 +661,13 @@ export const telegram = Bot.adapter<typeof TelegramAdapterParams, AdapterClient<
         if (content?.type === 'command' && content.command.includes('@')) {
           // Groups append the target bot to the command: /start@my_bot
           const [command, target] = content.command.split('@') as [string, string]
-          const username = (config.handle || botHandle || '').replace('@', '').toLowerCase()
-          if (username && target.toLowerCase() !== username) {
-            logger?.debug?.('[telegram] ignoring command addressed to another bot', { target })
-            return null
+          if (target.toLowerCase() !== handle) {
+            const username = await getUsername(config.token, client, logger)
+            // Without the username there is no way to tell, so the command is kept
+            if (username && target.toLowerCase() !== username) {
+              logger?.debug?.('[telegram] ignoring command addressed to another bot', { target })
+              return null
+            }
           }
           content = { ...content, command }
         }

@@ -422,6 +422,11 @@ export interface IBotAdapter<TConfig extends ZodObject<any>, TRawClient = any> {
   sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
 
   /**
+   * Ends the typing indicator, on platforms where it does not expire by itself
+   */
+  stopTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
+
+  /**
    * Pre-configured HTTP client for custom requests to the provider API
    * Similar to axios.create() - comes with token, base URL, headers, etc pre-configured
    */

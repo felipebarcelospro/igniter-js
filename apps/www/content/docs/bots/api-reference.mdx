@@ -74,7 +74,7 @@ interface BotOptions {
   timeout?: number
   /** Retries when rate limited, waiting what the platform asks (default: 2) */
   retries?: number
-  /** Register commands on the platforms on bot.start() (default: true) */
+  /** Register commands on the platforms on bot.start() (default: true). Adapters can override it with registerCommands. */
   autoRegisterCommands?: boolean
   /** Called with every error, like onError */
   errorHandler?: (error: BotError, context?: BotContext) => unknown
@@ -91,6 +91,7 @@ interface BotOptions {
 | `stop()` | Runs the plugins' `onStop` hooks and closes connections |
 | `handle(key)` | Returns the `(request: Request) => Promise<Response>` handler of an adapter |
 | `send({ provider, channel, content, options? })` | Sends a message and resolves to its ID |
+| `stopTyping({ provider, channel })` | Ends "typing" without sending a message |
 | `adapter.<key>` | [Platform client](/docs/bots/adapters#platform-client) of an adapter |
 | `on(event, callback)` | Listens to `message`, `command`, `error` or `start` |
 | `emit(event, ctx)` | Emits an event to the listeners |
@@ -139,7 +140,7 @@ All of them resolve to the ID of the sent message, except `replyStream`, which r
 |--------|-------------|
 | `reply(textOrContent, options?)` | Markdown text or any [content](#sent-content) |
 | `replyStream(chunks, options?)` | Text still being generated, from any `AsyncIterable<string>` |
-| `replyRich(markdown, options?)` | Headings, tables and long texts (Telegram and Zaileys) |
+| `replyRich(markdown, options?)` | Headings, tables and long texts. WhatsApp Cloud API and Discord receive regular text. |
 | `replyWithButtons(text, buttons, options?)` | A list of buttons, or a list of rows |
 | `replyWithImage(urlOrFile, caption?, options?)` | Image |
 | `replyWithVoice(urlOrFile, caption?, options?)` | Voice message |
@@ -152,6 +153,7 @@ These exist only when the platform supports them, so call them with `?.`:
 | Method | Description |
 |--------|-------------|
 | `sendTyping?.()` | Shows "typing" |
+| `stopTyping?.()` | Ends "typing" without sending a message |
 | `editMessage?.(messageId, content)` | Edits a sent message |
 | `deleteMessage?.(messageId)` | Deletes a message |
 | `react?.(emoji, messageId?)` | Reacts to a message, by default the current one |

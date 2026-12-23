@@ -315,6 +315,7 @@ export class Bot<
     init: (params: AdapterInitParams<TypeOf<TConfig>>) => Promise<void>
     handle: (params: AdapterHandleParams<TypeOf<TConfig>>) => Promise<BotInboundContext | BotInboundContext[] | Response | null>
     sendTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
+    stopTyping?: (params: AdapterSendTypingParams<TypeOf<TConfig>>) => Promise<void>
     client?: (config: TypeOf<TConfig>, logger?: BotLogger, http?: BotHttpOptions) => AdapterClient<TypeOf<TConfig>>
     // Send methods (based on capabilities)
     sendText?: (params: AdapterSendTextParams<TypeOf<TConfig>>) => Promise<string | void>
@@ -397,6 +398,7 @@ export class Bot<
 
         // Send methods
         sendTyping: adapter.sendTyping ? wrapMethod(adapter.sendTyping) : undefined,
+        stopTyping: wrapMethod(adapter.stopTyping),
         sendText: adapter.sendText ? wrapMethod(adapter.sendText) : undefined,
         sendDraft: wrapMethod(adapter.sendDraft),
         stop: wrapMethod(adapter.stop),
@@ -880,6 +882,15 @@ export class Bot<
 
       case 'rich': {
         if (!adapter.sendRichMessage) {
+          // The regular text path formats and splits the markdown for the platform
+          if (content.markdown && adapter.sendText) {
+            const { parseMode, ...options } = params.options ?? {}
+            return this.deliver({
+              ...params,
+              content: { type: 'text', content: content.markdown, raw: content.markdown },
+              options: parseMode === 'Rich' ? options : params.options,
+            })
+          }
           throw new BotError(
             'CONTENT_TYPE_NOT_SUPPORTED',
             `Rich content not supported by adapter '${params.provider}'`,
@@ -911,6 +922,24 @@ export class Bot<
       `Bot:${this.name}#${this.id}`,
     )
     return sentId || undefined
+  }
+
+  /**
+   * Ends a typing indicator started with `ctx.sendTyping()`, from anywhere (e.g. a background job).
+   * Sending a message already ends it. Does nothing on platforms where it expires by itself.
+   */
+  async stopTyping(params: { provider: string; channel: string }): Promise<void> {
+    const adapter = this.adapters[params.provider]
+    if (!adapter) {
+      throw new BotError(BotErrorCodes.PROVIDER_NOT_FOUND, `Provider ${params.provider} not found`, {
+        provider: params.provider,
+      })
+    }
+    await adapter.stopTyping?.({
+      channel: params.channel,
+      config: (adapter as any)._config,
+      logger: this.logger,
+    })
   }
 
   /**
@@ -1129,6 +1158,7 @@ export class Bot<
         getAdapters: () => this.adapters as Record<string, IBotAdapter<any>>,
       },
       session,
+      stopTyping: () => this.stopTyping({ provider, channel: channelId }),
       onFinish(callback) {
         finishCallbacks.push(callback)
       },

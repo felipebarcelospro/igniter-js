@@ -20,7 +20,7 @@ import { telegram } from '@igniter-js/bot';
 
 const tg = telegram({
   token: '123456:ABC-DEF...',
-  handle: '@your_bot', // Optional: overrides global handle
+  handle: 'support', // Optional: extra word that mentions the bot in groups
   webhook: {
     url: 'https://your-domain.com/api/bot/telegram/your_bot',
     secret: 'my-webhook-secret', // Optional: validates webhook authenticity
@@ -32,7 +32,8 @@ const tg = telegram({
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `token` | `string` | ✅ | `TELEGRAM_TOKEN` env | Bot API token from @BotFather |
-| `handle` | `string` | ❌ | Global bot handle | Bot @username for mention detection |
+| `handle` | `string` | ❌ | Global bot handle | Extra word that mentions the bot in groups. Its real @username always works. |
+| `registerCommands` | `boolean` | ❌ | `autoRegisterCommands` | Whether `bot.start()` registers the commands |
 | `webhook.url` | `string` | ❌ | `TELEGRAM_WEBHOOK_URL` env | Public HTTPS endpoint |
 | `webhook.secret` | `string` | ❌ | `TELEGRAM_WEBHOOK_SECRET` env | Validates webhook authenticity |
 | `webhook.dropPendingUpdates` | `boolean` | ❌ | `true` | Clear pending updates on init |
@@ -218,8 +219,40 @@ There is no route to create. The login is kept in `./.zaileys/auth/<sessionId>/`
 | `qrTerminal` | `boolean` | `true` | Prints the QR code in the terminal |
 | `statusLog` | `boolean` | `true` | Prints the connection status |
 | `handle` | `string` | `ZAILEYS_BOT_HANDLE` env, or the bot handle | Word that mentions the bot in groups |
+| `auth` | store or `() => store` | Files in the folder above | Where the login is kept |
+| `onStatus` | `(status) => void` | - | Called when the connection changes |
+| `onQr` | `(qrString, expiresAt) => void` | - | Called with each QR code, to show it in your own page |
+| `onPairingCode` | `(code, expiresAt) => void` | - | Called with the pairing code |
 
-`ctx.sendTyping()` stays visible until the bot answers in that chat, for up to 2 minutes, so one call before slow work is enough.
+### Login Storage and Connection Status
+
+`auth` accepts any zaileys auth store. Pass a function to create it on every `bot.start()`:
+
+```typescript
+zaileys({
+  sessionId: 'my-bot',
+  auth: async () => {
+    const { FileAuthStore } = await import('zaileys');
+    return new FileAuthStore({ basePath: '/data/whatsapp/my-bot' });
+  },
+  onStatus: ({ status, reason, willReconnect }) => {
+    // 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'auth-exhausted'
+    console.log(status, reason);
+    if (willReconnect === false) console.error('Start the bot again to connect');
+  },
+});
+```
+
+### Typing Indicator
+
+`ctx.sendTyping()` stays visible until the bot answers in that chat, for up to 2 minutes, so one call before slow work is enough. If the bot decides not to answer, end it:
+
+```typescript
+await ctx.stopTyping?.();
+
+// From a background job
+await bot.stopTyping({ provider: 'whatsapp', channel: '5511999999999' });
+```
 
 Call `await bot.stop()` before the process ends to close the connection and keep the login.
 
@@ -246,6 +279,11 @@ const dc = discord({
 | `token` | `string` | ✅ | Bot token. Default: `DISCORD_TOKEN` env. |
 | `applicationId` | `string` | ✅ | Application ID. Default: `DISCORD_APPLICATION_ID` env. |
 | `publicKey` | `string` | ✅ | Public key. Default: `DISCORD_PUBLIC_KEY` env. |
+| `registerCommands` | `boolean \| 'replace'` | ❌ | Whether `bot.start()` registers the commands. Default: `autoRegisterCommands`. |
+
+<Callout type="info">
+  A command you remove from the bot stays on Discord until you delete it. `registerCommands: 'replace'` removes it automatically, but also **deletes every other global command** of the application.
+</Callout>
 
 ### Signature Verification
 
@@ -253,7 +291,7 @@ Requests without a valid signature receive a `401`. Discord tests this before ac
 
 ### Slash Commands
 
-`bot.start()` replaces the application's global slash commands with the bot's commands. Each field of `args` becomes an option:
+`bot.start()` creates or updates the bot's commands, and leaves the application's other commands alone. Each field of `args` becomes an option:
 
 ```typescript
 // This command becomes a Discord slash command
@@ -294,7 +332,7 @@ async handle(ctx) {
 
 ```typescript
 // Telegram, Discord and WhatsApp Cloud API: HTTP client already authenticated
-const me = await bot.adapter.telegram.get<{ result: { username: string } }>('/getMe');
+const me = await bot.adapter.telegram.get<{ username: string }>('/getMe');
 await bot.adapter.telegram.post('/pinChatMessage', { chat_id: 123, message_id: 45 });
 
 // Zaileys: the complete zaileys Client

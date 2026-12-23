@@ -28,7 +28,11 @@ export const TelegramAdapterParams = z
     handle: z
       .string()
       .optional()
-      .describe('Bot username for mention detection in groups (e.g., @your_bot). If not provided, uses global bot handle or TELEGRAM_BOT_HANDLE env var.'),
+      .describe('Extra keyword that mentions the bot in groups, besides its real username. Defaults to the global bot handle.'),
+    registerCommands: z
+      .boolean()
+      .optional()
+      .describe('Whether bot.start() registers the commands on Telegram. Defaults to the autoRegisterCommands option of the bot.'),
     webhook: z
       .object({
         url: z
@@ -47,9 +51,16 @@ export const TelegramAdapterParams = z
           .describe('Whether to drop pending updates when setting the webhook (default: true)'),
       })
       .optional()
-      .describe('Optional webhook configuration'),
+      // Without this, the variables would be ignored when `webhook` is not passed
+      .default(() => ({ url: process.env.TELEGRAM_WEBHOOK_URL || '', secret: process.env.TELEGRAM_WEBHOOK_SECRET || '' }))
+      .describe('Webhook configuration'),
   })
   .describe('Configuration parameters for the Telegram adapter. Supports environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_HANDLE, TELEGRAM_WEBHOOK_URL, TELEGRAM_WEBHOOK_SECRET')
+
+/** Only the user of `text_mention` entities is needed */
+const MessageEntitiesSchema = z
+  .array(z.object({ type: z.string(), user: z.object({ id: z.number() }).optional() }))
+  .optional()
 
 export const TelegramUpdateSchema = z
   .object({
@@ -93,6 +104,8 @@ export const TelegramUpdateSchema = z
           .describe('Chat to which the message belongs'),
         date: z.number().describe('Message date (Unix time)'),
         text: z.string().optional().describe('Text of the message (if text message)'),
+        entities: MessageEntitiesSchema.describe('Special parts of the text, such as mentions'),
+        caption_entities: MessageEntitiesSchema.describe('Special parts of the caption'),
         photo: z
           .array(
             z.object({

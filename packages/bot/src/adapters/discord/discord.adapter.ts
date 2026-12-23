@@ -104,7 +104,8 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
   /**
    * Initializes the adapter: registers slash commands.
    */
-  init: async ({ config, commands, registerCommands = true, logger, client }) => {
+  init: async ({ config, commands, registerCommands: globalRegister = true, logger, client }) => {
+    const registerCommands = config.registerCommands ?? globalRegister
     if (!client) {
       throw new BotError(BotErrorCodes.CLIENT_NOT_PROVIDED, 'Discord client not provided')
     }
@@ -117,21 +118,24 @@ export const discord = Bot.adapter<typeof DiscordAdapterParams, AdapterClient<an
     // A bot without commands must not erase commands registered by other tools
     if (!registerCommands || commands.length === 0) return
 
-    // Register slash commands. PUT replaces the whole list, removing commands that no longer exist.
-    const result = await tryCatch(() =>
-      client.request({
-        method: 'PUT',
-        endpoint: `/applications/${config.applicationId}/commands`,
-        body: commands.map(buildDiscordCommand),
-      })
-    )
+    const endpoint = `/applications/${config.applicationId}/commands`
+    const definitions = commands.map(buildDiscordCommand)
 
-    if (isTryCatchError(result)) {
+    // PUT replaces the whole list. POST creates or updates one command by name, leaving the others alone.
+    const requests =
+      registerCommands === 'replace'
+        ? [() => client.request({ method: 'PUT', endpoint, body: definitions })]
+        : definitions.map((definition) => () => client.post(endpoint, definition))
+
+    let failures = 0
+    for (const request of requests) {
+      const result = await tryCatch(request)
+      if (!isTryCatchError(result)) continue
       // Don't throw - command registration failure shouldn't break initialization
+      failures++
       logger?.error?.('[discord] failed to register commands', result.error)
-      return
     }
-    logger?.info?.('[discord] commands registered', { count: commands.length })
+    if (failures < requests.length) logger?.info?.('[discord] commands registered', { count: commands.length, failures })
   },
   // Send text message
   sendText: async ({ client, channel, text, options, logger }) => {

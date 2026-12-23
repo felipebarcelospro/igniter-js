@@ -393,7 +393,7 @@ telegram({
 // Override handle
 telegram({
   token: 'your_bot_token',
-  handle: '@custom_telegram_bot'
+  handle: 'support' // Extra word that mentions the bot in groups; its real @username always works
 })
 ```
 
@@ -471,6 +471,7 @@ zaileys({
   phoneNumber: '628123456789', // E.164, required for pairing auth
   ignoreMe: true,              // Drop own messages (default: true)
   qrTerminal: true,            // Print QR to terminal (default: true)
+  onStatus: ({ status, reason, willReconnect }) => console.log(status, reason, willReconnect),
   statusLog: true,             // Show connection status (default: true)
   handle: 'mybot',             // Bot keyword for group mentions
 })
@@ -486,12 +487,30 @@ zaileys({
 | `qrTerminal` | `boolean` | `true` | Print QR to terminal (set `false` for headless/remote) |
 | `statusLog` | `boolean` | `true` | Print human-readable connection status lines |
 | `handle` | `string` | — | Bot keyword for mention detection in groups |
+| `auth` | store or `() => store` | files | Where the login is kept: any zaileys auth store |
+| `onStatus` | `(status) => void` | — | Called when the connection changes, with `{ status, reason, willReconnect }` |
+| `onQr` | `(qrString, expiresAt) => void` | — | Called with each QR code, to show it in your own page |
+| `onPairingCode` | `(code, expiresAt) => void` | — | Called with the pairing code |
 | `debug` | `boolean` | `false` | Enable zaileys debug logging (`ZAILEYS_DEBUG=1`) |
 
 **Authentication flow:**
 1. Start your bot → a QR code prints in the terminal (or `pairing-code` event fires).
 2. Open **WhatsApp → Linked Devices → Link a Device** and scan the QR.
 3. Session persists in `./.zaileys/auth/<sessionId>/` — no re-scan on restart.
+   To keep it elsewhere, pass a zaileys store in `auth`:
+
+```typescript
+zaileys({
+  sessionId: 'my-bot',
+  // Runs on every bot.start()
+  auth: async () => {
+    const { FileAuthStore } = await import('zaileys')
+    return new FileAuthStore({ basePath: '/data/whatsapp/my-bot' })
+  },
+  // 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'auth-exhausted'
+  onStatus: ({ status }) => saveStatus('my-bot', status),
+})
+```
 
 **Capabilities:**
 - ✅ Text, images, videos, audio (voice notes), documents, stickers
@@ -510,7 +529,8 @@ zaileys({
 **Requires** `zaileys` 4.18 or newer.
 
 **Typing indicator:** `ctx.sendTyping()` stays visible until the bot sends a message to that chat
-(up to 2 minutes), so call it once before slow work such as an AI response. The bot stays offline to keep
+(up to 2 minutes), so call it once before slow work such as an AI response. If the bot decides not to answer, end it with
+`ctx.stopTyping?.()`, or `bot.stopTyping({ provider, channel })` from a background job. The bot stays offline to keep
 push notifications working on the phone; call `bot.adapter.<name>.presence.online()` if you want it online.
 
 **Shutdown:** `await bot.stop()` closes the connection and keeps the saved login.
@@ -558,8 +578,16 @@ discord({
 - ❌ No stickers, location or contact in this adapter
 - **Limits:** 2,000 chars (longer texts are split), 20 MB files, 5 buttons per row
 
-`bot.start()` replaces the application's global slash commands with the bot's commands. If the bot has none,
-the existing ones are kept.
+`bot.start()` creates or updates the bot's slash commands and leaves the application's other commands alone. A command
+you remove from the bot therefore stays on Discord until you delete it. Use `registerCommands` to change this:
+
+| `registerCommands` | On `bot.start()` |
+|--------------------|------------------|
+| `true` (default) | Creates or updates only the bot's commands |
+| `'replace'` | Also **deletes every other global command** of the application |
+| `false` | Does not register commands |
+
+It overrides `autoRegisterCommands` for this adapter. Telegram accepts `true` and `false`.
 
 ### Raw Client Access
 
@@ -576,7 +604,7 @@ await bot.adapter.whatsapp.broadcast(recipients, (b) => b.text('Hi!'))
 
 // Telegram — HTTP client for direct Bot API calls
 await bot.adapter.telegram.post('/sendMessage', { chat_id: 123, text: 'Hi' })
-const me = await bot.adapter.telegram.get<{ result: { username: string } }>('/getMe') // without a type, it is `any`
+const me = await bot.adapter.telegram.get<{ username: string }>('/getMe') // without a type, it is `any`
 ```
 
 ### Creating Custom Adapters
@@ -814,7 +842,8 @@ The `BotContext` includes convenient helper methods for common operations:
 // Simple text reply (auto-detects Rich Messages when content has headings/tables/etc)
 await ctx.reply('Hello!')
 
-// Rich Message reply (headings, tables, media blocks, 32K chars)
+// Rich Message reply (headings, tables, media blocks, 32K chars).
+// WhatsApp Cloud API and Discord receive it as regular text.
 await ctx.replyRich(`# Sales Report Q2
 
 | Month  | Revenue |
@@ -862,6 +891,9 @@ if (id) await ctx.deleteMessage?.(id)
 
 // Show typing indicator
 await ctx.sendTyping?.()
+
+// End it without sending a message (replies already end it)
+await ctx.stopTyping?.()
 ```
 
 **Pressed buttons** arrive as a message with `callback` content on every platform. `content.data` holds the
@@ -1322,6 +1354,7 @@ const notifyBot = IgniterBot
 | `stop()` | `(): Promise<void>` | Run plugin `onStop` hooks and close connections |
 | `handle(key)` | `(key: registered adapter): (req: Request) => Promise<Response>` | Create HTTP handler for a provider |
 | `send(params)` | `(params: BotSendParams): Promise<string \| undefined>` | Send a message and get its ID |
+| `stopTyping(params)` | `({ provider, channel }): Promise<void>` | End a typing indicator without sending a message |
 | `registerAdapter(key, adapter)` | `(key: K, adapter: A): Bot<extended>` | Add adapter at runtime. Use the returned bot to keep its types |
 | `registerCommand(name, cmd)` | `(name: string, cmd: BotCommand): this` | Add command at runtime |
 | `use(middleware)` | `(middleware: Middleware): this` | Add middleware at runtime |
@@ -1344,7 +1377,7 @@ const notifyBot = IgniterBot
 interface BotOptions {
   timeout?: number                          // Timeout of each platform request in ms (default: 60000)
   retries?: number                          // Retries when rate limited, waiting what the platform asks (default: 2)
-  autoRegisterCommands?: boolean            // Register commands on bot.start() (default: true)
+  autoRegisterCommands?: boolean            // Register commands on bot.start() (default: true). Adapters can override it
   errorHandler?: (error: BotError, context?: BotContext) => unknown
 }
 ```

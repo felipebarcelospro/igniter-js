@@ -225,6 +225,12 @@ export interface BotContext {
   sendTyping?(): Promise<void>
 
   /**
+   * End the typing indicator without sending a message.
+   * Replies already end it. Does nothing on platforms where it expires by itself.
+   */
+  stopTyping?(): Promise<void>
+
+  /**
    * Registers a callback that runs once after listeners and commands finish.
    * Useful in middlewares, since `next()` only waits for the next middlewares.
    *

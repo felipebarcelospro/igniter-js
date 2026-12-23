@@ -29,6 +29,7 @@ import { zaileysHelpers } from './zaileys.helpers'
 import {
   ZaileysAdapterParams,
   type ZaileysAdapterParamsType,
+  type ZaileysStatus,
 } from './zaileys.schemas'
 import type { BotLogger } from '../../types/bot.types'
 import type { BotSendOptions } from '../../types/content'
@@ -199,6 +200,7 @@ function setupLifecycleHandlers(
   logger?: BotLogger,
   onQr?: (qrString: string, expiresAt: number) => void,
   onPairingCode?: (code: string, expiresAt: number) => void,
+  onStatus?: (status: ZaileysStatus) => void,
 ): void {
   client.on('qr', ({ qrString, expiresAt }: { qrString: string; expiresAt: number }) => {
     logger?.info?.('[zaileys] QR code ready — scan with WhatsApp > Linked Devices')
@@ -212,10 +214,12 @@ function setupLifecycleHandlers(
 
   client.on('connect', ({ me }: { me: { id: string; name?: string } }) => {
     logger?.info?.(`[zaileys] Connected as ${me.id}${me.name ? ` (${me.name})` : ''}`)
+    onStatus?.({ status: 'connected' })
   })
 
   client.on('reconnecting', ({ attempt, delayMs, reason }: { attempt: number; delayMs: number; reason: string }) => {
     logger?.warn?.(`[zaileys] Reconnecting #${attempt} in ${delayMs}ms — ${reason}`)
+    onStatus?.({ status: 'reconnecting', reason, willReconnect: true })
   })
 
   client.on('disconnect', ({ reason, willReconnect }: { reason: string; willReconnect: boolean }) => {
@@ -224,10 +228,12 @@ function setupLifecycleHandlers(
     } else {
       logger?.error?.(`[zaileys] Disconnected permanently: ${reason} — restart required`)
     }
+    onStatus?.({ status: 'disconnected', reason, willReconnect })
   })
 
   client.on('auth-exhausted', ({ kind, attempts, max }: { kind: string; attempts: number; max: number }) => {
     logger?.error?.(`[zaileys] Auth exhausted: ${attempts}/${max} ${kind} attempts`)
+    onStatus?.({ status: 'auth-exhausted', willReconnect: false })
   })
 
   client.on('error', ({ error }: { error: Error }) => {
@@ -351,6 +357,15 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       if (isTryCatchError(closed)) logger?.warn?.('[zaileys] failed to close previous connection', closed.error)
     }
 
+    if (cfg.auth) clientOptions.auth = typeof cfg.auth === 'function' ? await cfg.auth() : cfg.auth
+
+    // A failing callback must not affect the connection
+    const onStatus = async (status: ZaileysStatus) => {
+      const result = await tryCatch(async () => cfg.onStatus?.(status))
+      if (isTryCatchError(result)) logger?.error?.('[zaileys] onStatus failed', result.error)
+    }
+    void onStatus({ status: 'connecting' })
+
     // Create and store the zaileys client
     const client = new Client(clientOptions)
     clientInstances.set(sessionId, client)
@@ -361,9 +376,9 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     }
 
     // Setup lifecycle event handlers
-    setupLifecycleHandlers(client, logger, cfg.onQr as any, cfg.onPairingCode as any)
+    setupLifecycleHandlers(client, logger, cfg.onQr as any, cfg.onPairingCode as any, onStatus)
 
-    const handle = botHandle || cfg.handle || ''
+    const handle = cfg.handle || botHandle || ''
 
     // Buttons named after a command run it; the others arrive as callbacks, like on every platform
     const commandNames = new Set(commands.flatMap((c) => [c.name, ...(c.aliases ?? [])]).map((n) => n.toLowerCase()))
@@ -648,6 +663,17 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
       stopTyping(client, jid)
       logger?.warn?.('[zaileys] sendTyping failed', result.error)
     }
+  },
+
+  stopTyping: async ({ channel, config, logger }) => {
+    const client = getClient(config as ZaileysAdapterParamsType)
+    const jid = resolveJid(channel)
+    if (!client || !typingTimers.get(client)?.has(jid)) return
+
+    stopTyping(client, jid)
+    // Without this, WhatsApp keeps showing it for a few more seconds
+    const result = await tryCatch(async () => client.socket?.sendPresenceUpdate('paused', jid))
+    if (isTryCatchError(result)) logger?.warn?.('[zaileys] stopTyping failed', result.error)
   },
 
   editMessage: async ({ messageId, content, options, config, logger }) => {
