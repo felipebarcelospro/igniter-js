@@ -31,7 +31,7 @@ export function FooterSection() {
         <div className="max-w-xs">
           <Link
             href="/"
-          className="inline-flex rounded-sm text-base font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            className="inline-flex rounded-sm text-base font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           >
             {config.projectName}
           </Link>
@@ -91,17 +91,6 @@ export function FooterSection() {
                 className={linkClassName}
               >
                 X <span className="sr-only">(opens in a new tab)</span>
-              </a>
-            </li>
-            <li>
-              <a
-                href={config.creator.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={linkClassName}
-              >
-                Created by {config.creator.name}{" "}
-                <span className="sr-only">(opens in a new tab)</span>
               </a>
             </li>
           </ul>

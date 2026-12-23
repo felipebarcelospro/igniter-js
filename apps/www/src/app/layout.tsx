@@ -5,6 +5,8 @@ import { HomeLayout } from 'fumadocs-ui/layouts/home';
 import { baseOptions } from '@/app/layout.shared';
 import { getDefaultMetadata } from '@/lib/metadata';
 import { GoogleAnalytics } from '@next/third-parties/google';
+import { FooterSection } from './(home)/(components)/footer-section';
+import { FooterVisibility } from './(home)/(components)/footer-visibility';
 
 const inter = Inter({
   subsets: ['latin'],
@@ -21,6 +23,9 @@ export default function Layout({ children }: LayoutProps<'/'>) {
       <RootProvider>
       <HomeLayout {...baseOptions()}>
           {children}
+          <FooterVisibility>
+            <FooterSection />
+          </FooterVisibility>
         </HomeLayout>
         </RootProvider>
       </body>
