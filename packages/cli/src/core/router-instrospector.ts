@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { build, type BuildFailure } from 'esbuild';
 import { IgniterRouter, IgniterControllerConfig, IgniterAction } from '@igniter-js/core';
-import zodToJsonSchema from 'zod-to-json-schema';
+import { toJSONSchema } from 'zod';
 import { createRequire } from 'module';
 import { nodeExternalsPlugin} from 'esbuild-node-externals';
 import * as p from '@clack/prompts';
@@ -140,8 +140,6 @@ export class RouterInstrospector {
     const introspectedControllers: Record<string, IntrospectedController> = {};
     let totalActions = 0;
 
-    
-
     for (const [controllerName, controller] of Object.entries(router.controllers)) {
       const introspectedActions: Record<string, IntrospectedAction> = {};
       const typedController = controller as IgniterControllerConfig<any>;
@@ -156,8 +154,8 @@ export class RouterInstrospector {
               path: typedAction.path,
               method: typedAction.method,
               description: typedAction.description,
-              bodySchema: typedAction.body ? zodToJsonSchema(typedAction.body, { target: 'openApi3' }) : undefined,
-              querySchema: typedAction.query ? zodToJsonSchema(typedAction.query, { target: 'openApi3' }) : undefined,
+              bodySchema: typedAction.body ? toJSONSchema(typedAction.body, { target: 'openapi-3.0' }) : undefined,
+              querySchema: typedAction.query ? toJSONSchema(typedAction.query, { target: 'openapi-3.0' }) : undefined,
             };
             totalActions++;
           } catch (err) {

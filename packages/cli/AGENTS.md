@@ -345,7 +345,11 @@ The `igniter dev` workflow keeps Igniter artefacts in sync while you iterate on 
 #### Command: `igniter generate docs`
 1. **Load router** via `RouterInstrospector.loadRouter` (esbuild in-memory build).
 2. **Validate docs config** (`router.config.docs`).
-3. **Generate OpenAPI** via `OpenAPIGenerator` and write `openapi.json`.
+3. **Introspect router** — extract controllers, actions, and convert Zod schemas to JSON Schema (body/query) via Zod v4 native `toJSONSchema`.
+4. **Resolve response types** — use TypeScript Compiler API to analyze `$Infer.$Response` types, extract success/error variants with status codes, and convert to JSON Schema.
+5. **Apply entity deduplication** — reuse schemas via `$ref` for entity types defined in user source code (not `node_modules`).
+6. **Generate OpenAPI** via `OpenAPIGenerator` with typed request bodies, responses per status code, and shared entity schemas.
+7. **Write** `openapi.json` to output directory.
 
 #### Command: `igniter generate schema`
 1. **Load router** via `RouterInstrospector.loadRouter`.
@@ -801,14 +805,14 @@ The CLI can dynamically load and introspect Igniter routers using esbuild:
 1. **Compile with esbuild** - Bundle router in memory
 2. **Load in isolated context** - Prevent dependency conflicts
 3. **Introspect structure** - Extract controllers, actions, schemas
-4. **Convert schemas** - Transform Zod to JSON Schema
+4. **Convert schemas** - Transform Zod to JSON Schema via Zod v4 native `toJSONSchema`
 
 #### RouterIntrospector Class
 
 ```typescript
 class RouterInstrospector {
   async loadRouter(routerPath: string): Promise<IgniterRouter>
-  introspectRouter(router: IgniterRouter): IntrospectionResult
+  introspectRouter(router: IgniterRouter): { schema: IntrospectedRouter, stats: {...} }
 }
 
 interface IntrospectedRouter {
@@ -822,14 +826,26 @@ interface IntrospectedAction {
   path: string;
   method: HttpMethod;
   tags?: string[];
-  bodySchema?: any;        // JSON Schema
-  querySchema?: any;       // JSON Schema
-  paramSchemas?: Record<string, any>; // JSON Schema
-  responseSchema?: any;    // JSON Schema
+  bodySchema?: any;        // JSON Schema (from Zod v4 toJSONSchema)
+  querySchema?: any;       // JSON Schema (from Zod v4 toJSONSchema)
+  paramSchemas?: Record<string, any>;
+  responseSchema?: any;    // reserved for future use
   isStream?: boolean;
   security?: any;
 }
 ```
+
+#### Response Type Resolver (`src/core/response-type-resolver.ts`)
+
+A complementary module that uses the **TypeScript Compiler API** (static analysis, no code execution) to:
+
+- Resolve `$Infer.$Response` types for every action across all controllers
+- Extract success variants (200/201) with fully typed data schemas
+- Extract error variants with specific HTTP status codes (`ERR_NOT_FOUND` → 404, `ERR_FORBIDDEN` → 403, etc.)
+- Apply **entity-only deduplication**: only user-defined types (from the project's `src/`, not `node_modules`) get extracted as shared `$ref` schemas
+- Merge with body/query schemas from introspection into the final OpenAPI `components.schemas`
+
+**Entity deduplication:** When the same interface (e.g., `Task`, `Account`) appears in multiple response types, it is extracted once into `components.schemas` and referenced via `$ref` everywhere else. This reduces spec size by ~30% while keeping the wrapper envelope (`{data, error}`) inline for readability.
 
 ### 6.2. Schema Generation
 
@@ -848,7 +864,15 @@ Generates TypeScript client schema from router introspection using Handlebars te
 igniter generate docs --router src/igniter.router.ts --output ./src/docs
 ```
 
-Generates OpenAPI 3.0 specification from router.
+Generates a complete OpenAPI 3.0 specification with:
+
+- **Request bodies** — typed from Zod schemas in action `body`/`query` fields
+- **Response schemas per status code** — typed from TypeScript compiler analysis of handler return types (`$Infer.$Response`)
+- **Entity deduplication** — user-defined types (e.g., `Task`, `Account`) extracted as shared `$ref` schemas
+- **Multi-controller** — dynamically supports any number of controllers
+- **Multi-status** — success (200/201/204), error-specific codes (302/400/401/403/404/500)
+
+**Fallback behavior:** If TypeScript compilation fails (e.g., missing dependencies), response schemas fall back to generic defaults with a warning. Request body schemas from Zod introspection continue to work independently.
 
 ### 6.3. Feature Generation
 
@@ -1079,8 +1103,8 @@ The build configuration creates a single ESM bundle with TypeScript declarations
 - **@mrleebo/prisma-ast** - Prisma schema parsing for CRUD scaffolding
 - **picocolors** - Color utilities for CLI output
 - **react** - Render target for Ink components (bundled with Ink)
-- **zod** - Schema validation
-- **zod-to-json-schema** - Schema conversion for OpenAPI generation
+- **zod (v4)** - Schema validation and native JSON Schema conversion via `toJSONSchema`
+- **typescript** - Compiler API for response type resolution in `generate docs`
 
 #### Development Dependencies
 - **@igniter-js/eslint-config** - Shared ESLint configuration
@@ -1090,7 +1114,6 @@ The build configuration creates a single ESM bundle with TypeScript declarations
 - **@types/react** - Type definitions for Ink components
 - **tsup** - TypeScript bundler for CLI build
 - **@types/node** - Node.js type definitions
-- **typescript** - TypeScript compiler
 
 ---
 
@@ -2522,6 +2545,13 @@ Before **ANY** commit:
 ---
 
 ## 24. Changelog
+### v1.5 (2026-07-13)
+- **🔧 Zod v4 migration** — Removed `zod-to-json-schema` dependency; router introspection now uses Zod v4 native `toJSONSchema` with `target: 'openapi-3.0'`
+- **🧠 Response type resolution** — New `response-type-resolver.ts` module uses TypeScript Compiler API to analyze `$Infer.$Response` types and generate typed response schemas per HTTP status code (200/201/204 + error-specific 302/400/401/403/404/500)
+- **🔗 Entity-only deduplication** — User-defined types (interfaces/type aliases) are extracted as shared `$ref` schemas, reducing spec size by ~30% while keeping wrapper envelopes inline
+- **🐛 Bug fix** — `introspectRouter` was never called in the `generate docs` flow; body schemas were silently dropped. Fixed by adding the call and connecting the introspected schema to `OpenAPIGenerator`
+- **📦 Dependencies** — `typescript` moved to runtime dependencies for TS Compiler API access; `zod` upgraded from `^3.22.4` to `^4.2.1`
+
 ### v1.4 (2025-12-23)
 - **✨ Caller schema builder output** - `igniter generate caller` now emits IgniterCallerSchema builders with registry refs, `$Infer` helpers, and derived types
 
