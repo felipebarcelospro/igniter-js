@@ -409,7 +409,7 @@ export type DeepPartial<T> = T extends object ? {
  * // { name: string; context: { userId: string } }
  * ```
  */
-export type WithContext<Payload extends any, Context extends any> = Payload & {
+export type WithContext<Payload, Context> = Payload & {
 	context: Context
 }
 

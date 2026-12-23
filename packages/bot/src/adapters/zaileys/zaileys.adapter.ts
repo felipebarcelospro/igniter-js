@@ -490,7 +490,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     return key?.id
   },
 
-  sendVoice: async ({ channel, voice, caption, options, config, logger }) => {
+  sendVoice: async ({ channel, voice, options, config, logger }) => {
     const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
     const src = typeof voice === 'string' ? voice : await fileToBuffer(voice as File)
@@ -620,7 +620,7 @@ export const zaileys = Bot.adapter<typeof ZaileysAdapterParams, ZaileysClient>({
     return key?.id
   },
 
-  sendRichMessage: async ({ channel, markdown, html, isRtl, skipEntityDetection, options, config, logger }) => {
+  sendRichMessage: async ({ channel, markdown, html, options, config, logger }) => {
     const client = requireClient(config as ZaileysAdapterParamsType)
     const jid = resolveJid(channel)
 

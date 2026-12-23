@@ -1,5 +1,5 @@
 import type { ZodType } from 'zod'
-import type { BotCommand, BotContext } from '../types/bot.types'
+import type { BotCommand } from '../types/bot.types'
 import type { BotCommandContent } from '../types/content'
 
 /** Fields of an object schema, or undefined for any other schema kind. */

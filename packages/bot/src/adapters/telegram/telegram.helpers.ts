@@ -576,7 +576,7 @@ export function stripMarkdown(text: string): string {
     // Remove heading markers
     .replace(/^#{1,6}\s+/gm, '')
     // Remove horizontal rules
-    .replace(/^[\-*_]{3,}\s*$/gm, '')
+    .replace(/^[-*_]{3,}\s*$/gm, '')
 }
 
 /**

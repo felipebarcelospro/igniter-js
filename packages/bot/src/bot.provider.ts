@@ -246,7 +246,8 @@ export class Bot<
     name: string,
     command: BotCommand<BotContext, TArgs, TSubcommands>,
   ): this {
-    ;(this.commands as Record<string, unknown>)[name] = command
+    const commands = this.commands as Record<string, unknown>
+    commands[name] = command
     this.rebuildCommandIndex()
     this.logger?.debug?.(`Command registered '${name}'`, `Bot:${this.name}#${this.id}`)
     return this
