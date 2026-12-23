@@ -1,6 +1,6 @@
 {
   "name": "@igniter-js/collections",
-  "version": "0.2.106",
+  "version": "0.2.109",
   "description": "Type-safe content collections for Igniter.js",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
