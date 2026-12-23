@@ -62,6 +62,8 @@ const jobs = IgniterJobs.create()
 // Workers start automatically — no manual start() needed
 ```
 
+The worker starts in every process that runs `build()`, so use it only where jobs should run. While the backend is unavailable, the start is retried and errors go to the configured logger. `jobs.shutdown()` stops the worker.
+
 ### Auto-Start Options
 
 | Option | Type | Description |
@@ -142,7 +144,7 @@ const worker = await jobs.worker.create()
 // Processes at most 100 jobs per minute
 ```
 
-Rate limiters can also be set per-job through the [dispatch options](/docs/jobs/job-definitions#available-dispatch-options).
+The limit applies to each queue of the worker.
 
 ---
 
@@ -174,7 +176,7 @@ Called when a job completes successfully:
 
 ### onFailure
 
-Called when a job fails:
+Called after every failed attempt:
 
 ```typescript
 .onFailure(({ job, error }) => {

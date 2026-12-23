@@ -185,18 +185,19 @@ Jobs dispatched from scoped instances carry scope information in the `IgniterJob
 
 ```typescript
 const result = await jobs.email.sendWelcome.get('job_abc123').retrieve()
-console.log(result.scope)
+console.log(result?.scope)
 // { type: 'organization', id: 'org_123', tags: { plan: 'pro' } }
 ```
 
-Use this for search and filtering:
+Search from a scoped instance to find only the jobs of that scope:
 
 ```typescript
-// Search for jobs from a specific scope
-const orgJobs = await jobs.search('jobs', {
-  scope: { type: 'organization', id: 'org_123' },
-})
+const orgJobs = await jobs
+  .scope('organization', 'org_123')
+  .search('jobs', { status: 'failed' })
 ```
+
+Scoped instances cannot read or change jobs of other scopes: these are reported as not found. Queue operations, such as `pause()` and `clean()`, still affect the whole queue.
 
 ---
 

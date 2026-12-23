@@ -48,22 +48,22 @@ For the BullMQ adapter (production), also install:
 <Tabs items={['npm', 'pnpm', 'yarn', 'bun']} groupId="package-manager">
   <Tab value="npm">
     ```bash
-    npm install @igniter-js/adapter-bullmq bullmq ioredis
+    npm install bullmq@6 ioredis
     ```
   </Tab>
   <Tab value="pnpm">
     ```bash
-    pnpm add @igniter-js/adapter-bullmq bullmq ioredis
+    pnpm add bullmq@6 ioredis
     ```
   </Tab>
   <Tab value="yarn">
     ```bash
-    yarn add @igniter-js/adapter-bullmq bullmq ioredis
+    yarn add bullmq@6 ioredis
     ```
   </Tab>
   <Tab value="bun">
     ```bash
-    bun add @igniter-js/adapter-bullmq bullmq ioredis
+    bun add bullmq@6 ioredis
     ```
   </Tab>
 </Tabs>
@@ -97,8 +97,10 @@ Create a queue with jobs and an optional cron task using `IgniterQueue`:
 // src/jobs/email.queue.ts
 import { IgniterQueue } from '@igniter-js/jobs'
 import { z } from 'zod'
+import type { EmailService } from '@/services/email'
 
 export const emailQueue = IgniterQueue.create('email')
+  .withContext<{ emailService: EmailService }>()
   .addJob('sendWelcome', {
     input: z.object({
       email: z.string().email(),
@@ -128,7 +130,7 @@ export const emailQueue = IgniterQueue.create('email')
 ```
 
 <Callout type="info" title="Type Inference">
-  TypeScript infers the input type from your Zod schema. Inside the handler, `input.email` and `input.name` are fully typed — no manual type annotations needed.
+  TypeScript infers the input type from your Zod schema. Inside the handler, `input.email` and `input.name` are fully typed — no manual type annotations needed. `withContext<T>()` sets the type of `context`, and `addQueue()` only accepts the queue when the runtime provides it.
 </Callout>
 
 ---
@@ -231,7 +233,8 @@ await jobs.email.sendWelcome.dispatch({
   input: { email: 'user@example.com', name: 'Alice' },
   priority: 10,           // Higher priority jobs processed first
   delay: 5000,            // Delay execution by 5 seconds
-  attempts: 5,            // Retry up to 5 times on failure
+  attempts: 5,            // Run up to 5 times in total
+  backoff: 1000,          // Wait 1 second between attempts
   jobId: 'custom-job-id', // Custom job identifier
   metadata: {             // Custom metadata for search/filtering
     source: 'signup-flow',
@@ -284,6 +287,10 @@ const jobs = IgniterJobs.create()
   .build()
 // Worker starts automatically — no manual start() call needed
 ```
+
+<Callout type="warn" title="Only In Worker Processes">
+  The worker starts in every process that runs `build()`. Use it only where jobs should run, not in code that is also imported during a build step or by serverless functions.
+</Callout>
 
 ---
 

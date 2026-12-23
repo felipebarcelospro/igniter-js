@@ -134,7 +134,10 @@ await unsubscribe()
 
 ```typescript
 const unsubscribe = await jobs.email.sendWelcome.subscribe((event) => {
-  console.log(`sendWelcome: ${event.type}`)
+  // Checking the type narrows event.data
+  if (event.type === 'email:sendWelcome:failed') {
+    console.log(event.data.error.message, event.data.isFinalAttempt)
+  }
 })
 ```
 
@@ -150,7 +153,7 @@ const unsubscribe = await jobs.email.subscribe((event) => {
 
 ```typescript
 interface IgniterJobsEvent {
-  type: string           // Event type (e.g., 'igniter.jobs.job.completed')
+  type: string           // Event type (e.g., 'email:sendWelcome:completed')
   data: unknown          // Event payload
   timestamp: Date        // When the event occurred
   scope?: {              // Scope info (if scoped)
@@ -205,7 +208,7 @@ For Redis-backed production deployments:
 import { IgniterJobsBullMQAdapter } from '@igniter-js/jobs/adapters/node'
 import { Redis } from 'ioredis'
 
-const redis = new Redis(process.env.REDIS_URL)
+const redis = new Redis(process.env.REDIS_URL!)
 
 const jobs = IgniterJobs.create()
   .withAdapter(IgniterJobsBullMQAdapter.create({ redis }))
@@ -213,7 +216,7 @@ const jobs = IgniterJobs.create()
   .build()
 ```
 
-**Requirements:** `@igniter-js/adapter-bullmq`, `bullmq`, `ioredis` (all peer dependencies)
+**Requirements:** `bullmq` (v6) and `ioredis`, both optional peer dependencies
 
 ### Bun SQLite Adapter
 
@@ -268,22 +271,18 @@ const jobs = IgniterJobs.create()
 
 ## Logger Integration
 
-Attach a custom logger to capture internal events:
+Attach any `IgniterLogger`, such as the console logger of `@igniter-js/core`:
 
 ```typescript
-import type { IgniterLogger } from '@igniter-js/jobs'
-
-const logger: IgniterLogger = {
-  info: (message, meta) => console.log(`[INFO] ${message}`, meta),
-  warn: (message, meta) => console.warn(`[WARN] ${message}`, meta),
-  error: (message, meta) => console.error(`[ERROR] ${message}`, meta),
-}
+import { createConsoleLogger, IgniterLogLevel } from '@igniter-js/core'
 
 const jobs = IgniterJobs.create()
-  .withLogger(logger)
+  .withLogger(createConsoleLogger({ level: IgniterLogLevel.INFO }))
   // ...
   .build()
 ```
+
+It receives errors that never reach your code otherwise: failures in hooks and subscribers, events that could not be published, and automatic workers that could not start.
 
 ---
 
@@ -330,6 +329,8 @@ const aiQueue = IgniterQueue.create('ai')
 
 ```typescript
 // Server-side: subscribe to job stream, forward to WebSocket
+import type { WebSocket } from 'ws'
+
 async function streamJobToClient(ws: WebSocket, jobId: string) {
   const unsubscribe = await jobs.ai.generate
     .get(jobId)
@@ -351,6 +352,7 @@ const resilientQueue = IgniterQueue.create('api')
   .addJob('sync', {
     input: z.object({ endpoint: z.string().url() }),
     attempts: 5,
+    backoff: { type: 'exponential', delay: 1000 }, // 1s, 2s, 4s, 8s
     handler: async ({ input }) => {
       const response = await fetch(input.endpoint)
       if (!response.ok) {
@@ -361,7 +363,7 @@ const resilientQueue = IgniterQueue.create('api')
     onFailure: async ({ input, job, error, isFinalAttempt }) => {
       if (isFinalAttempt) {
         await alerts.send({
-          message: `Sync job failed after ${job.attemptsMade} attempts: ${error.message}`,
+          message: `Sync job failed after ${job.attemptsMade + 1} attempts: ${error.message}`,
         })
       }
     },

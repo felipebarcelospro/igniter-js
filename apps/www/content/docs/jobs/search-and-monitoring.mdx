@@ -23,7 +23,13 @@ const allQueues = await jobs.search('queues', {})
 const activeWorkers = await jobs.search('workers', {})
 ```
 
-The `search()` method accepts a target (`'jobs'`, `'queues'`, or `'workers'`) and a filter object. The exact filter shape depends on the adapter implementation.
+The `search()` method accepts a target (`'jobs'`, `'queues'`, or `'workers'`) and a filter object. All filters are optional:
+
+| Target | Filters |
+| --- | --- |
+| `jobs` | `queue`, `status` (one or an array), `limit` (default 100), `offset` |
+| `queues` | `name` (partial match), `isPaused` |
+| `workers` | `queue`, `isRunning`. Only finds workers of the current process |
 
 ---
 
@@ -37,6 +43,8 @@ const jobInstance = jobs.email.sendWelcome.get('job_abc123')
 
 // Retrieve full job details
 const job = await jobInstance.retrieve()
+if (!job) throw new Error('Job not found')
+
 console.log(job.id)            // 'job_abc123'
 console.log(job.name)          // 'sendWelcome'
 console.log(job.queue)         // 'email'
@@ -120,9 +128,9 @@ Manage queues programmatically through the queue accessor:
 ```typescript
 // Get queue details
 const queueInfo = await jobs.email.get().retrieve()
-console.log(queueInfo.name)       // 'email'
-console.log(queueInfo.isPaused)   // false
-console.log(queueInfo.jobCounts)  // { waiting: 5, active: 2, completed: 100, failed: 3, delayed: 1, paused: 0 }
+console.log(queueInfo?.name)       // 'email'
+console.log(queueInfo?.isPaused)   // false
+console.log(queueInfo?.jobCounts)  // { waiting: 5, active: 2, completed: 100, failed: 3, delayed: 1, paused: 0 }
 
 // Control the queue
 await jobs.email.get().pause()    // Stop processing new jobs from this queue
@@ -205,13 +213,12 @@ async function getQueueHealth() {
   const queues = await jobs.search('queues', {})
 
   for (const queue of queues) {
-    const info = await jobs[queue.name].get().retrieve()
     console.log(`Queue: ${queue.name}`)
-    console.log(`  Paused: ${info.isPaused}`)
-    console.log(`  Waiting: ${info.jobCounts.waiting}`)
-    console.log(`  Active:  ${info.jobCounts.active}`)
-    console.log(`  Failed:  ${info.jobCounts.failed}`)
-    console.log(`  Delayed: ${info.jobCounts.delayed}`)
+    console.log(`  Paused: ${queue.isPaused}`)
+    console.log(`  Waiting: ${queue.jobCounts.waiting}`)
+    console.log(`  Active:  ${queue.jobCounts.active}`)
+    console.log(`  Failed:  ${queue.jobCounts.failed}`)
+    console.log(`  Delayed: ${queue.jobCounts.delayed}`)
   }
 }
 ```

@@ -47,10 +47,10 @@ const emailQueue = IgniterQueue.create('email')
 |----------|------|----------|-------------|
 | `handler` | `(ctx) => Promise<TResult> \| TResult` | **Yes** | The function that executes when the job runs |
 | `input` | `IgniterJobsSchema` | No | Schema for input validation (Zod, Standard Schema v1) |
-| `output` | `IgniterJobsSchema` | No | Schema for output validation |
+| `output` | `IgniterJobsSchema` | No | Documents the result. Not validated at runtime |
 | `onStart` | `(ctx) => void \| Promise<void>` | No | Called when job execution begins |
 | `onSuccess` | `(ctx) => void \| Promise<void>` | No | Called when job completes successfully |
-| `onFailure` | `(ctx) => void \| Promise<void>` | No | Called when job fails |
+| `onFailure` | `(ctx) => void \| Promise<void>` | No | Called after every failed attempt. Check `isFinalAttempt` |
 | `onProgress` | `(ctx) => void \| Promise<void>` | No | Called when the job reports progress |
 | `stream` | `IgniterJobsJobStreamDefinition` | No | Typed per-job event stream configuration |
 | `queue` | `string` | No | Optional child queue override (adapter-dependent) |
@@ -65,16 +65,17 @@ The handler receives an execution context with everything it needs:
 
 ```typescript
 interface IgniterJobsExecutionContext<TContext, TInput, TStreamEvents> {
-  input: InferInput<TInput>        // Validated input (fully typed)
+  input: InferOutput<TInput>       // Validated input, with schema defaults and transforms applied
   context: TContext                // Your application context
   job: {
     id: string                     // Unique job identifier
     name: string                   // Job name (e.g., 'sendWelcome')
     queue: string                  // Queue name
-    attemptsMade: number           // How many times this job has run
+    attemptsMade: number           // Attempts finished before this one (0 on the first)
+    maxAttempts?: number           // Total attempts allowed
     createdAt?: Date               // When the job was created
     metadata?: Record<string, unknown>
-    updateProgress?: (progress: number, message?: string) => Promise<void>
+    updateProgress: (progress: number, message?: string) => Promise<void>
     stream: IgniterJobsExecutionStreamEmitter  // Typed stream emitter
   }
   scope?: IgniterJobsScopeEntry    // Scope info if dispatched from a scoped instance
@@ -83,22 +84,31 @@ interface IgniterJobsExecutionContext<TContext, TInput, TStreamEvents> {
 
 ### Context Type Inference
 
-The context type is inferred from `withContext()` on the main builder — no explicit generics needed:
+Set the context type on the queue with `withContext<T>()`, before adding jobs. The value comes from `withContext()` on the main builder, and `addQueue()` fails to compile when it does not provide what the queue needs:
 
 ```typescript
+const emailQueue = IgniterQueue.create('email')
+  .withContext<{ mailer: Mailer }>()
+  .addJob('sendWelcome', {
+    handler: async ({ context }) => {
+      await context.mailer.send() // Mailer (fully typed)
+    },
+  })
+  .build()
+
 const jobs = IgniterJobs.create()
+  .withAdapter(IgniterJobsMemoryAdapter.create())
+  .withService('my-api')
+  .withEnvironment('development')
   .withContext(async () => ({
     db: new PrismaClient(),
     mailer: new Mailer(),
   }))
-  // TContext = { db: PrismaClient; mailer: Mailer }
   .addQueue(emailQueue)
   .build()
-
-// Inside the handler:
-// context.db   → PrismaClient (fully typed)
-// context.mailer → Mailer (fully typed)
 ```
+
+The context is created once per attempt and shared by the handler and its hooks.
 
 ---
 
@@ -236,15 +246,15 @@ await jobs.email.sendWelcome.dispatch({
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `input` | `TInput` | **Required** | Validated input payload |
+| `input` | `TInput` | **Required** with a schema | Validated input payload |
 | `jobId` | `string` | Auto-generated | Custom job identifier |
-| `priority` | `number` | — | Higher = processed first |
+| `priority` | `number` | — | Higher = processed first. Jobs without a priority run last |
 | `delay` | `number` | 0 | Delay in milliseconds before execution |
-| `attempts` | `number` | — | Maximum execution attempts |
+| `attempts` | `number` | 3 (memory adapter: 1) | Total attempts, including the first |
+| `backoff` | `number \| { type, delay }` | — | Delay between attempts: milliseconds, or a `fixed` or `exponential` strategy |
 | `removeOnComplete` | `boolean \| number` | — | Auto-remove completed jobs (or keep N) |
 | `removeOnFail` | `boolean \| number` | — | Auto-remove failed jobs (or keep N) |
 | `metadata` | `Record<string, unknown>` | — | Custom metadata for search/filtering |
-| `limiter` | `{ max, duration }` | — | Per-job rate limiter |
 | `scope` | `IgniterJobsScopeEntry` | — | Scope entry for multi-tenant isolation |
 
 ---

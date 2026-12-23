@@ -52,6 +52,7 @@ const jobId = await jobs.email.sendWelcome.dispatch({
 
 | Method | Signature | Purpose |
 | --- | --- | --- |
+| `withContext<T>()` | `()` | Set the context type received by handlers. Call it before adding jobs. |
 | `addJob<TInput, TResult, TStreamEvents>(name, definition)` | `(name: string, definition: IgniterJobDefinition<TContext, TInput, TResult, TStreamEvents>)` | Register a typed job with an optional input schema, handler, dispatch options, stream definition, and lifecycle hooks. |
 | `addCron<TResult>(name, definition)` | `(name: string, definition: IgniterCronDefinition<TContext, TResult>)` | Register a cron task with a cron expression and handler. |
 | `build()` | `(): IgniterJobsQueue<TContext, TJobs, TCron> & { name: TName }` | Produce the queue definition to register on the runtime builder. |
@@ -67,8 +68,8 @@ const jobId = await jobs.email.sendWelcome.dispatch({
 | `addQueue(queue)` | `(queue: IgniterJobsQueue<TContext, ...>)` | Register a queue. Duplicate names throw `IgniterJobsError`. |
 | `addScope(name, options?)` | `(name: string, options?: IgniterJobsScopeOptions)` | Configure the runtime’s single supported scope. A second scope throws. |
 | `withQueueDefaults(defaults)` | `(defaults: Partial<IgniterJobDefinition<TContext, any, any, any>>)` | Apply default job options. |
-| `withWorkerDefaults(defaults)` | `(defaults: Partial<IgniterJobsWorkerBuilderConfig)` | Apply worker defaults. |
-| `withAutoStartWorker(config)` | `(config: { queues; concurrency?; limiter? })` | Store the worker configuration on the runtime config. Start workers explicitly with `jobs.worker.create().start()`. |
+| `withWorkerDefaults(defaults)` | `(defaults: Partial<IgniterJobsWorkerBuilderConfig>)` | Apply worker defaults. |
+| `withAutoStartWorker(config)` | `(config: { queues; concurrency?; limiter? })` | Start a worker in the background when `build()` runs. Use it only in processes that should run jobs. |
 | `withTelemetry(telemetry)` / `withLogger(logger)` | `(telemetry: IgniterJobsTelemetry)` / `(logger: IgniterLogger)` | Attach observability integrations. |
 | `build()` | `(): IgniterJobsRuntime<...>` | Validate required configuration and return the typed runtime. |
 
@@ -85,7 +86,7 @@ The runtime is inferred from the registered queues. For each queue and job name,
 | `jobs.<queue>.<job>.get(id)` | `retrieve()`, `retry()`, `remove()`, `promote()`, `move("failed", reason)`, `state()`, `progress()`, `logs()`, `stream()` |
 | `jobs.<queue>.get()` | `retrieve()`, `pause()`, `resume()`, `drain()`, `clean(options)`, `obliterate(options?)`, `retryAll()` |
 | `jobs.worker` | `create()` returns a worker builder. |
-| `jobs` | `subscribe(handler)`, `search(target, filter)`, `shutdown()`, `scope(name, id, tags?)` |
+| `jobs` | `subscribe(handler)`, `search(target, filter?)`, `shutdown()`, `scope(name, id, tags?)` |
 
 `dispatch({ input, ...options })` returns the job ID. `schedule({ input, ...scheduleOptions })` also returns the job ID; scheduling options include `at`, `delay`, `cron`, `every`, and related recurrence controls. See [scheduling](/docs/jobs/scheduling), [workers](/docs/jobs/workers), [scopes](/docs/jobs/scopes), and [search and monitoring](/docs/jobs/search-and-monitoring).
 
