@@ -4,76 +4,178 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
   type PropsWithChildren,
 } from 'react'
-import type { IgniterError } from '@igniter-js/common'
+import type { IgniterCallerManager } from '../../core/manager'
+import type { IgniterCallerClient } from '../interfaces/client'
 import type {
   IgniterCallerClientContextValue,
-  IgniterCallerClientConfigs,
-  IgniterCallerClientMap,
+  IgniterCallerClientListeners,
   IgniterCallerClientRefetchFn,
 } from '../interfaces/context'
-import type {
-  IgniterCallerClientConfig,
-  IgniterCallerClientConfigKey,
-  IgniterCallerClientConfigValue,
-} from '../interfaces/config'
-import { IgniterCallerClientCache } from '../utils/cache'
+import type { IgniterCallerClientEventShortcuts } from '../interfaces/events'
+import type { IgniterCallerClientProviderProps } from '../interfaces/provider'
+import type { IgniterCallerClientResetOptions } from '../interfaces/session'
+import { IgniterCallerClientOperationsIndexManager } from '../utils/operations-index'
+import { IgniterCallerClientCacheManager } from '../managers/cache.manager'
+import { IgniterCallerClientEventsManager } from '../managers/events.manager'
+import { IgniterCallerClientMutationManager } from '../managers/mutation.manager'
+import { IgniterCallerClientPersistenceManager } from '../managers/persistence.manager'
+import { IgniterCallerClientQueryManager } from '../managers/query.manager'
+import { IgniterCallerClientRequestManager } from '../managers/request.manager'
+import { IgniterCallerClientSessionManager } from '../managers/session.manager'
 import { createIgniterCallerClient } from './client.builder'
-import type { IgniterCallerClient } from '../interfaces/client'
 
-const IgniterCallerClientContext = createContext<
-  IgniterCallerClientContextValue<any> | undefined
+const IgniterCallerClientReactContext = createContext<
+  IgniterCallerClientContextValue<any, any> | undefined
 >(undefined)
 
-export interface IgniterCallerProviderProps<
-  TCallers extends IgniterCallerClientMap,
-> extends PropsWithChildren {
-  callers: TCallers
-  configs?: IgniterCallerClientConfigs<TCallers>
-  hooks?: IgniterCallerClientConfig
-  onError?: (error: IgniterError) => void
-}
-
-function mergeConfig(
-  globalConfig: IgniterCallerClientConfig,
-  localConfig?: IgniterCallerClientConfig,
-): IgniterCallerClientConfig {
-  return {
-    ...globalConfig,
-    ...localConfig,
-    headers: {
-      ...(globalConfig.headers || {}),
-      ...(localConfig?.headers || {}),
-    },
-    cookies: {
-      ...(globalConfig.cookies || {}),
-      ...(localConfig?.cookies || {}),
-    },
-    query: {
-      ...(globalConfig.query || {}),
-      ...(localConfig?.query || {}),
-    },
-  }
-}
-
+/**
+ * React Provider that wires a single {@link IgniterCallerManager} into
+ * the Igniter Caller React client (reduce API, hooks, cache, session).
+ *
+ * @typeParam TCaller - Concrete manager instance type.
+ * @typeParam TSession - Typed session data (match `useIgniterCaller` second generic).
+ *
+ * @example
+ * ```tsx
+ * <IgniterCallerProvider
+ *   caller={api}
+ *   session={{
+ *     strategy: 'ttl',
+ *     ttlMs: 30_000,
+ *     schema: AppSessionSchema,
+ *     resolve: async () => ({
+ *       headers: { Authorization: `Bearer ${token}` },
+ *       data: { id: '1', name: 'Ada' },
+ *     }),
+ *   }}
+ *   onEvent={(e) => console.log(e)}
+ * >
+ *   <App />
+ * </IgniterCallerProvider>
+ * ```
+ */
 export function IgniterCallerProvider<
-  TCallers extends IgniterCallerClientMap,
->(props: IgniterCallerProviderProps<TCallers>) {
-  const { callers, configs, hooks, onError, children } = props
-  const [configState, setConfigState] = useState<
-    IgniterCallerClientConfigs<TCallers>
-  >(configs || {})
-  const [listeners] = useState(
-    () => new Map<string, Set<IgniterCallerClientRefetchFn>>(),
+  TCaller extends IgniterCallerManager<any, any> | object,
+  TSession = unknown,
+>(
+  props: IgniterCallerClientProviderProps<TCaller, TSession> &
+    PropsWithChildren,
+) {
+  const {
+    caller,
+    session,
+    persistence,
+    onEvent,
+    onError,
+    children,
+    onQueryLoading,
+    onQuerySuccess,
+    onQueryError,
+    onQuerySettled,
+    onMutationLoading,
+    onMutationSuccess,
+    onMutationError,
+    onMutationSettled,
+    onSessionResolving,
+    onSessionResolved,
+    onSessionError,
+    onSessionCleared,
+    onSessionUpdated,
+  } = props
+
+  const shortcuts = useMemo<IgniterCallerClientEventShortcuts<TSession>>(
+    () => ({
+      onQueryLoading,
+      onQuerySuccess,
+      onQueryError,
+      onQuerySettled,
+      onMutationLoading,
+      onMutationSuccess,
+      onMutationError,
+      onMutationSettled,
+      onSessionResolving,
+      onSessionResolved,
+      onSessionError,
+      onSessionCleared,
+      onSessionUpdated,
+    }),
+    [
+      onQueryLoading,
+      onQuerySuccess,
+      onQueryError,
+      onQuerySettled,
+      onMutationLoading,
+      onMutationSuccess,
+      onMutationError,
+      onMutationSettled,
+      onSessionResolving,
+      onSessionResolved,
+      onSessionError,
+      onSessionCleared,
+      onSessionUpdated,
+    ],
   )
 
-  const globalConfig = useMemo<IgniterCallerClientConfig>(
-    () => hooks || {},
-    [hooks],
-  )
+  const [listeners] = useState<IgniterCallerClientListeners>(() => new Map())
+  const [stateVersion, setStateVersion] = useState(0)
+
+  const [managers] = useState(() => {
+    const cache = new IgniterCallerClientCacheManager()
+    const sessionManager = new IgniterCallerClientSessionManager<TSession>(
+      session,
+    )
+    const requestManager = new IgniterCallerClientRequestManager()
+    const eventsManager = new IgniterCallerClientEventsManager<TSession>()
+    sessionManager.setEventsManager(eventsManager)
+
+    const queryManager = new IgniterCallerClientQueryManager<TSession>(
+      cache,
+      sessionManager,
+      requestManager,
+      eventsManager,
+    )
+    const mutationManager = new IgniterCallerClientMutationManager<TSession>(
+      sessionManager,
+      requestManager,
+      eventsManager,
+    )
+    const persistenceManager =
+      persistence?.enabled === true
+        ? new IgniterCallerClientPersistenceManager(persistence)
+        : undefined
+
+    const schemas =
+      typeof (caller as IgniterCallerManager<any, any>).getSchemas === 'function'
+        ? (caller as IgniterCallerManager<any, any>).getSchemas()
+        : undefined
+    const operationsIndex = schemas
+      ? IgniterCallerClientOperationsIndexManager.build(schemas)
+      : {}
+
+    return {
+      cache,
+      sessionManager,
+      requestManager,
+      eventsManager,
+      queryManager,
+      mutationManager,
+      persistenceManager,
+      operationsIndex,
+    }
+  })
+
+  useEffect(() => {
+    managers.eventsManager.configure({ onEvent, shortcuts })
+  }, [managers, onEvent, shortcuts])
+
+  const notifyState = useCallback(() => {
+    setStateVersion((v) => v + 1)
+  }, [])
 
   const register = useCallback(
     (key: string, refetch: IgniterCallerClientRefetchFn) => {
@@ -89,9 +191,18 @@ export function IgniterCallerProvider<
       const current = listeners.get(key)
       if (!current) return
       current.delete(refetch)
-      if (current.size === 0) {
-        listeners.delete(key)
-      }
+      if (current.size === 0) listeners.delete(key)
+    },
+    [listeners],
+  )
+
+  const notifyPrefix = useCallback(
+    (prefix: string) => {
+      listeners.forEach((refetchFns, registeredKey) => {
+        if (registeredKey.startsWith(prefix)) {
+          refetchFns.forEach((refetch) => refetch(true))
+        }
+      })
     },
     [listeners],
   )
@@ -99,116 +210,139 @@ export function IgniterCallerProvider<
   const invalidate = useCallback(
     (keys: string | string[], data?: unknown) => {
       const keysArray = Array.isArray(keys) ? keys : [keys]
-
       keysArray.forEach((prefix) => {
         if (data !== undefined) {
-          IgniterCallerClientCache.replacePrefix(prefix, data)
+          managers.cache.replacePrefix(prefix, data)
         } else {
-          IgniterCallerClientCache.clearPrefix(prefix)
+          managers.cache.clearPrefix(prefix)
         }
-
         listeners.forEach((refetchFns, registeredKey) => {
           if (registeredKey.startsWith(prefix)) {
             refetchFns.forEach((refetch) => refetch(true))
           }
         })
       })
+      managers.persistenceManager?.broadcastInvalidate(keysArray)
+      managers.persistenceManager?.persist(managers.cache)
     },
-    [listeners],
+    [listeners, managers],
   )
 
-  const setConfig = useCallback(
-    <TKey extends IgniterCallerClientConfigKey>(
-      callerKey: keyof TCallers,
-      key: TKey,
-      value: IgniterCallerClientConfigValue<TKey>,
-    ) => {
-      setConfigState((prev) => ({
-        ...prev,
-        [callerKey]: {
-          ...(prev[callerKey] || {}),
-          [key]: value,
-        },
-      }))
+  const reset = useCallback(
+    (options: IgniterCallerClientResetOptions) => {
+      const { scope } = options
+
+      if (scope === 'cache' || scope === 'all') {
+        managers.cache.clearAll()
+        listeners.forEach((refetchFns) => {
+          refetchFns.forEach((refetch) => refetch(true))
+        })
+        managers.persistenceManager?.broadcastInvalidate([''])
+        managers.persistenceManager?.clear()
+      }
+
+      if (scope === 'session' || scope === 'all') {
+        if (scope === 'all') {
+          managers.sessionManager.clear()
+        } else {
+          managers.sessionManager.clear()
+          managers.sessionManager.refresh()
+        }
+      }
+
+      if (scope === 'request' || scope === 'all') {
+        managers.requestManager.reset()
+      }
+
+      if (scope === 'all') {
+        listeners.clear()
+      }
+
+      notifyState()
     },
-    [],
+    [listeners, managers, notifyState],
   )
 
-  const setConfigBatch = useCallback(
-    (callerKey: keyof TCallers, config: Partial<IgniterCallerClientConfig>) => {
-      setConfigState((prev) => ({
-        ...prev,
-        [callerKey]: {
-          ...(prev[callerKey] || {}),
-          ...config,
-        },
-      }))
-    },
-    [],
-  )
+  const resolveTransport = useCallback(async () => {
+    const resolved = await managers.sessionManager.resolve()
+    return managers.requestManager.mergeWithSession(
+      managers.sessionManager.toTransport(resolved),
+    )
+  }, [managers])
 
-  const configStateRef = useMemo(() => ({ current: configState }), [])
-  configStateRef.current = configState
+  useEffect(() => {
+    const persistenceManager = managers.persistenceManager
+    if (!persistenceManager) return
 
-  const globalConfigRef = useMemo(() => ({ current: globalConfig }), [])
-  globalConfigRef.current = globalConfig
+    persistenceManager.start(
+      managers.cache,
+      (keys) => {
+        keys.forEach((prefix) => notifyPrefix(prefix))
+      },
+      () => {
+        listeners.forEach((refetchFns) => {
+          refetchFns.forEach((refetch) => refetch(true))
+        })
+      },
+    )
 
-  const getMergedConfig = useCallback(
-    (callerKey: keyof TCallers) =>
-      mergeConfig(globalConfigRef.current, configStateRef.current[callerKey]),
-    [globalConfigRef, configStateRef],
-  )
+    return () => persistenceManager.stop()
+  }, [managers, listeners, notifyPrefix])
 
-  const getConfig = useCallback(
-    <TKey extends IgniterCallerClientConfigKey>(
-      callerKey: keyof TCallers,
-      key: TKey,
-    ) => getMergedConfig(callerKey)[key],
-    [getMergedConfig],
-  )
-
-  const value = useMemo<IgniterCallerClientContextValue<TCallers>>(
+  const value = useMemo<IgniterCallerClientContextValue<TCaller, TSession>>(
     () => ({
-      callers,
-      configs: configState,
-      globalConfig,
-      setConfig,
-      setConfigBatch,
-      getConfig,
-      getMergedConfig,
+      caller,
+      operationsIndex: managers.operationsIndex,
+      cache: managers.cache,
+      sessionManager: managers.sessionManager,
+      requestManager: managers.requestManager,
+      eventsManager: managers.eventsManager,
+      queryManager: managers.queryManager,
+      mutationManager: managers.mutationManager,
+      persistenceManager: managers.persistenceManager,
+      onError,
       register,
       unregister,
       invalidate,
+      reset,
+      notifyState,
       listeners,
-      onError,
+      resolveTransport,
     }),
     [
-      callers,
-      getConfig,
-      getMergedConfig,
-      invalidate,
-      listeners,
+      caller,
+      managers,
       onError,
       register,
-      setConfig,
-      setConfigBatch,
       unregister,
+      invalidate,
+      reset,
+      notifyState,
+      listeners,
+      resolveTransport,
+      stateVersion,
     ],
   )
 
   return (
-    <IgniterCallerClientContext.Provider value={value}>
+    <IgniterCallerClientReactContext.Provider value={value}>
       {children}
-    </IgniterCallerClientContext.Provider>
+    </IgniterCallerClientReactContext.Provider>
   )
 }
 
+/**
+ * Returns the raw Provider context value.
+ *
+ * @throws When used outside {@link IgniterCallerProvider}.
+ */
 export function useIgniterCallerContext<
-  TCallers extends IgniterCallerClientMap,
->() {
+  TCaller = IgniterCallerManager<any, any>,
+  TSession = unknown,
+>(): IgniterCallerClientContextValue<TCaller, TSession> {
   const context = useContext(
-    IgniterCallerClientContext,
-  ) as IgniterCallerClientContextValue<TCallers> | undefined
+    IgniterCallerClientReactContext,
+  ) as IgniterCallerClientContextValue<TCaller, TSession> | undefined
 
   if (!context) {
     throw new Error(
@@ -219,11 +353,30 @@ export function useIgniterCallerContext<
   return context
 }
 
-export function useIgniterCaller<TCallers extends IgniterCallerClientMap>() {
-  const context = useIgniterCallerContext<TCallers>()
-
-  return <TKey extends keyof TCallers>(
-    callerKey: TKey,
-  ): IgniterCallerClient<TCallers[TKey]> =>
-    createIgniterCallerClient<TCallers[TKey], TCallers>(context, callerKey)
+/**
+ * Returns the typed React client for the Provider's single caller.
+ *
+ * @typeParam TCaller - Concrete manager type (pass `typeof api`).
+ * @typeParam TSession - Session data type (recommend `z.infer<typeof schema>`).
+ *
+ * @example
+ * ```tsx
+ * // lib/caller.ts
+ * export type AppSession = z.infer<typeof AppSessionSchema>
+ * export const useAppCaller = () => useIgniterCaller<typeof apiManager, AppSession>()
+ *
+ * const api = useAppCaller()
+ * api.accounts.list.useQuery()
+ * api.useSession()
+ * ```
+ */
+export function useIgniterCaller<
+  TCaller = IgniterCallerManager<any, any>,
+  TSession = unknown,
+>(): IgniterCallerClient<TCaller, TSession> {
+  const context = useIgniterCallerContext<TCaller, TSession>()
+  return useMemo(
+    () => createIgniterCallerClient<TCaller, TSession>(context),
+    [context],
+  )
 }

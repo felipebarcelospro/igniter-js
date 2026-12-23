@@ -3,269 +3,173 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { IgniterError } from '@igniter-js/common'
 import type { IgniterCallerApiResponse } from '../../types/response'
+import type { IgniterCallerClientContextValue } from '../interfaces/context'
 import type {
-  IgniterCallerClientConfig,
-  IgniterCallerClientQuery,
-} from '../interfaces/config'
-import type { IgniterCallerClientRefetchFn } from '../interfaces/context'
-import type {
-  IgniterCallerUseMutateOptions,
-  IgniterCallerUseMutateResult,
-  IgniterCallerUseQueryOptions,
-  IgniterCallerUseQueryResult,
+  IgniterCallerClientRequestVariables,
+  IgniterCallerClientUseMutationOptions,
+  IgniterCallerClientUseMutationResult,
+  IgniterCallerClientUseQueryOptions,
+  IgniterCallerClientUseQueryResult,
+  IgniterCallerClientUseSuspenseQueryOptions,
+  IgniterCallerClientUseSuspenseQueryResult,
 } from '../interfaces/hooks'
-import { IgniterCallerClientCache } from '../utils/cache'
-import { buildQueryKey, buildQueryPrefix } from '../utils/query-key'
-import { buildCookieHeader } from '../utils/cookies'
+import type { IgniterCallerClientOperationDescriptor } from '../interfaces/operations'
+import { IgniterCallerClientStructuralShareManager } from '../utils/structural-share'
+import { IgniterCallerClientVisibilityManager } from '../managers/visibility.manager'
+import { IgniterCallerClientCacheManager } from '../managers/cache.manager'
 
-export interface IgniterCallerClientRequestInput {
-  params?: Record<string, string | number | boolean>
-  query?: Record<string, string | number | boolean>
-  headers?: Record<string, string>
-  cookies?: Record<string, string>
-  body?: unknown
-}
-
-export type IgniterCallerClientRequestFactory<TResponse> = (
-  method: string,
-  path: string,
-  input: IgniterCallerClientRequestInput,
-) => {
-  execute: () => Promise<IgniterCallerApiResponse<TResponse>>
-}
-
-interface UseQueryParams<TResponse, TVariables> {
-  callerKey: string
-  method: 'GET' | 'HEAD'
+/**
+ * Parameters for creating a query hook bound to a method/path.
+ */
+export interface IgniterCallerClientCreateUseQueryParams {
+  method: string
   path: string
-  buildRequest: IgniterCallerClientRequestFactory<TResponse>
-  register: (key: string, refetch: IgniterCallerClientRefetchFn) => void
-  unregister: (key: string, refetch: IgniterCallerClientRefetchFn) => void
-  invalidate: (keys: string | string[], data?: unknown) => void
-  getMergedConfig: () => IgniterCallerClientConfig
-  onError?: (error: IgniterError) => void
+  meta?: IgniterCallerClientOperationDescriptor['meta']
+  context: IgniterCallerClientContextValue
 }
 
-interface UseMutateParams<TResponse, TVariables> {
-  callerKey: string
-  method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
-  path: string
-  buildRequest: IgniterCallerClientRequestFactory<TResponse>
-  getMergedConfig: () => IgniterCallerClientConfig
-  onError?: (error: IgniterError) => void
-}
-
-function mergeQueryInput(
-  config: IgniterCallerClientConfig,
-  options?: IgniterCallerClientRequestInput,
-  variables?: IgniterCallerClientRequestInput,
-): IgniterCallerClientRequestInput {
-  const headers = {
-    ...(config.headers || {}),
-    ...(options?.headers || {}),
-    ...(variables?.headers || {}),
-  }
-  const cookies = {
-    ...(config.cookies || {}),
-    ...(options?.cookies || {}),
-    ...(variables?.cookies || {}),
-  }
-  const query = {
-    ...(config.query || {}),
-    ...(options?.query || {}),
-    ...(variables?.query || {}),
-    ...(options?.params || {}),
-    ...(variables?.params || {}),
-  }
-
-  const cookieHeader = buildCookieHeader(cookies)
-  if (cookieHeader && !headers.Cookie) {
-    headers.Cookie = cookieHeader
-  }
-
-  return {
-    headers,
-    cookies,
-    query,
-    params: variables?.params || options?.params,
-  }
-}
-
-function mergeMutateInput(
-  config: IgniterCallerClientConfig,
-  options?: IgniterCallerClientRequestInput,
-  variables?: IgniterCallerClientRequestInput,
-): IgniterCallerClientRequestInput {
-  const merged = mergeQueryInput(config, options, variables)
-  return {
-    ...merged,
-    body: variables?.body ?? options?.body,
-  }
-}
-
+/**
+ * Creates a `useQuery` hook for a specific method/path.
+ *
+ * @typeParam TResponse - Response data type.
+ * @typeParam TVariables - Variables bag type.
+ * @param params - Binding parameters.
+ */
 export function createUseQuery<
   TResponse,
-  TVariables extends {
-    params?: Record<string, string | number | boolean>
-    query?: IgniterCallerClientQuery
-  },
->(
-  params: UseQueryParams<TResponse, TVariables>,
-): (
-  options?: IgniterCallerUseQueryOptions<TResponse, TVariables>,
-) => IgniterCallerUseQueryResult<TResponse, TVariables> {
-  const {
-    callerKey,
-    method,
-    path,
-    buildRequest,
-    register,
-    unregister,
-    invalidate,
-    getMergedConfig,
-    onError,
-  } = params
+  TVariables extends IgniterCallerClientRequestVariables = IgniterCallerClientRequestVariables,
+>(params: IgniterCallerClientCreateUseQueryParams) {
+  const { method, path, meta, context } = params
 
-  return (options) => {
-    const [status, setStatus] = useState<'loading' | 'error' | 'success'>(
-      options?.initialData ? 'success' : 'loading',
-    )
-    const [isFetching, setIsFetching] = useState(false)
-    const [response, setResponse] = useState<{
-      data: TResponse | null
-      error: IgniterError | null
-    }>({
-      data: options?.initialData ?? null,
-      error: null,
-    })
-    const [variables, setVariables] = useState<TVariables | undefined>(
-      undefined,
-    )
-
+  return function useQuery<TSelected = TResponse>(
+    options?: IgniterCallerClientUseQueryOptions<TResponse, TSelected, TVariables>,
+  ): IgniterCallerClientUseQueryResult<TSelected, TVariables> {
     const optionsRef = useRef(options)
     optionsRef.current = options
 
+    const staleTime = options?.staleTime ?? meta?.staleTime
+    const gcTime = options?.gcTime ?? IgniterCallerClientCacheManager.DEFAULT_GC_TIME
+
+    const [status, setStatus] = useState<'loading' | 'error' | 'success'>(
+      options?.initialData !== undefined ? 'success' : 'loading',
+    )
+    const [isFetching, setIsFetching] = useState(false)
+    const [isPlaceholderData, setIsPlaceholderData] = useState(false)
+    const [response, setResponse] = useState<{
+      data: TSelected | null
+      error: IgniterError | null
+    }>({
+      data:
+        options?.initialData !== undefined
+          ? ((options.select
+              ? options.select(options.initialData)
+              : options.initialData) as TSelected)
+          : null,
+      error: null,
+    })
+    const [variables, setVariables] = useState<TVariables | undefined>(undefined)
+    const previousDataRef = useRef<TResponse | undefined>(
+      options?.initialData,
+    )
+    const visibleRef = useRef(true)
+    const abortRef = useRef<AbortController | null>(null)
     const lastVariablesRef = useRef<TVariables | undefined>(undefined)
 
     const stableKey = useMemo(() => {
-      const mergedConfig = getMergedConfig()
-      const mergedInput = mergeQueryInput(
-        mergedConfig,
-        options as IgniterCallerClientRequestInput | undefined,
-        lastVariablesRef.current as IgniterCallerClientRequestInput | undefined,
-      )
-
-      return buildQueryKey({
-        callerKey,
+      return context.queryManager.buildKey({
         method,
         path,
-        query: mergedInput.query,
-        params: mergedInput.params,
+        meta,
+        variables: lastVariablesRef.current,
+        options: {
+          params: options?.params,
+          query: options?.query,
+          staleTime,
+        },
       })
-    }, [
-      callerKey,
-      method,
-      path,
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      JSON.stringify(options?.params || {}),
+    }, [method, path, JSON.stringify(options?.params || {}), JSON.stringify(options?.query || {})])
+
+    const applySelect = useCallback((data: TResponse): TSelected => {
+      const selected = optionsRef.current?.select
+        ? optionsRef.current.select(data)
+        : (data as unknown as TSelected)
+      return IgniterCallerClientStructuralShareManager.replaceEqualDeep(
+        response.data as TSelected,
+        selected,
+      )
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      JSON.stringify(options?.query || {}),
-    ])
+    }, [])
 
     const execute = useCallback(
       async (nextVariables?: TVariables) => {
-        if (optionsRef.current?.enabled === false) return
+        if (optionsRef.current?.enabled === false) return undefined
 
-        const mergedConfig = getMergedConfig()
-        const mergedInput = mergeQueryInput(
-          mergedConfig,
-          optionsRef.current as IgniterCallerClientRequestInput | undefined,
-          nextVariables as IgniterCallerClientRequestInput | undefined,
-        )
-
-        const queryKey = buildQueryKey({
-          callerKey,
-          method,
-          path,
-          query: mergedInput.query,
-          params: mergedInput.params,
-        })
+        abortRef.current?.abort()
+        const controller = new AbortController()
+        abortRef.current = controller
 
         lastVariablesRef.current = nextVariables
         setVariables(nextVariables)
-
         setIsFetching(true)
-        setStatus('loading')
+        if (response.data === null) setStatus('loading')
         optionsRef.current?.onLoading?.(true)
-        mergedConfig.onQueryLoading?.(true)
-
-        if (optionsRef.current?.staleTime) {
-          const cached = IgniterCallerClientCache.get<TResponse>(
-            queryKey,
-            optionsRef.current.staleTime,
-          )
-          if (cached !== undefined) {
-            setResponse({ data: cached, error: null })
-            setStatus('success')
-            optionsRef.current?.onSuccess?.(cached)
-            mergedConfig.onQuerySuccess?.(cached)
-            optionsRef.current?.onLoading?.(false)
-            mergedConfig.onQueryLoading?.(false)
-            setIsFetching(false)
-            return {
-              data: cached,
-              error: undefined,
-            }
-          }
-        }
 
         try {
-          const result = await buildRequest(method, path, mergedInput).execute()
+          const result = await context.queryManager.execute<TResponse>({
+            method,
+            path,
+            meta,
+            variables: nextVariables,
+            options: {
+              params: optionsRef.current?.params,
+              query: optionsRef.current?.query,
+              headers: optionsRef.current?.headers,
+              cookies: optionsRef.current?.cookies,
+              staleTime,
+            },
+            signal: controller.signal,
+          })
+
+          if (!result) return undefined
+
           optionsRef.current?.onRequest?.(result)
-          if (result.error) {
+
+          if (!result.ok) {
             setResponse({ data: null, error: result.error })
             setStatus('error')
+            setIsPlaceholderData(false)
             optionsRef.current?.onError?.(result.error)
-            mergedConfig.onQueryError?.(result.error)
-            onError?.(result.error)
-          } else {
-            const data = (result.data ?? null) as TResponse | null
-            setResponse({ data, error: null })
-            setStatus('success')
-            optionsRef.current?.onSuccess?.(data as TResponse)
-            mergedConfig.onQuerySuccess?.(data)
-
-            if (optionsRef.current?.staleTime && data !== null) {
-              IgniterCallerClientCache.set(queryKey, data)
-            }
+            context.onError?.(result.error)
+            optionsRef.current?.onSettled?.(null, result.error)
+            return result as IgniterCallerApiResponse<TSelected>
           }
 
-          optionsRef.current?.onSettled?.(
-            result.data ?? null,
-            result.error ?? null,
-          )
-          mergedConfig.onQuerySettled?.(
-            result.data ?? null,
-            result.error ?? null,
-          )
-
-          return result
+          previousDataRef.current = result.data
+          const selected = applySelect(result.data)
+          setResponse({ data: selected, error: null })
+          setStatus('success')
+          setIsPlaceholderData(false)
+          optionsRef.current?.onSuccess?.(selected)
+          optionsRef.current?.onSettled?.(selected, null)
+          return {
+            ...result,
+            data: selected,
+          } as IgniterCallerApiResponse<TSelected>
         } catch (error) {
-          const typedError = error as IgniterError
-          setResponse({ data: null, error: typedError })
+          if ((error as Error)?.name === 'AbortError') return undefined
+          const typed = error as IgniterError
+          setResponse({ data: null, error: typed })
           setStatus('error')
-          optionsRef.current?.onError?.(typedError)
-          mergedConfig.onQueryError?.(typedError)
-          onError?.(typedError)
-          optionsRef.current?.onSettled?.(null, typedError)
-          mergedConfig.onQuerySettled?.(null, typedError)
+          optionsRef.current?.onError?.(typed)
+          context.onError?.(typed)
+          optionsRef.current?.onSettled?.(null, typed)
         } finally {
           setIsFetching(false)
           optionsRef.current?.onLoading?.(false)
-          mergedConfig.onQueryLoading?.(false)
         }
       },
-      [callerKey, method, path],
+      [applySelect, context, method, path, meta, staleTime, response.data],
     )
 
     const refetch = useCallback(() => {
@@ -273,37 +177,69 @@ export function createUseQuery<
     }, [execute])
 
     const invalidateQuery = useCallback(
-      (data?: TResponse) => {
-        const prefix = buildQueryPrefix({ callerKey, method, path })
-        invalidate(prefix, data)
+      (data?: TSelected) => {
+        const prefix = context.queryManager.buildPrefix(method, path)
+        context.invalidate(prefix, data)
       },
-      [callerKey, method, path, invalidate],
+      [context, method, path],
     )
 
     useEffect(() => {
-      register(stableKey, refetch)
-      return () => unregister(stableKey, refetch)
-    }, [register, unregister, refetch, stableKey])
+      context.cache.subscribe(stableKey)
+      context.register(stableKey, refetch)
+      return () => {
+        context.unregister(stableKey, refetch)
+        context.cache.unsubscribe(stableKey, gcTime)
+        abortRef.current?.abort()
+      }
+    }, [context, stableKey, refetch, gcTime])
 
     const initialFetchDoneRef = useRef(false)
-
     useEffect(() => {
       if (optionsRef.current?.enabled === false) return
-      if (optionsRef.current?.refetchOnMount === false && initialFetchDoneRef.current) return
+      if (
+        optionsRef.current?.refetchOnMount === false &&
+        initialFetchDoneRef.current
+      ) {
+        return
+      }
+
+      // keepPreviousData / placeholder while key changes
+      if (optionsRef.current?.keepPreviousData && previousDataRef.current !== undefined) {
+        const selected = applySelect(previousDataRef.current)
+        setResponse({ data: selected, error: null })
+        setIsPlaceholderData(true)
+        setStatus('success')
+      } else if (optionsRef.current?.placeholderData !== undefined) {
+        const placeholder =
+          typeof optionsRef.current.placeholderData === 'function'
+            ? (
+                optionsRef.current.placeholderData as (
+                  prev: TResponse | undefined,
+                ) => TResponse | undefined
+              )(previousDataRef.current)
+            : optionsRef.current.placeholderData
+        if (placeholder !== undefined) {
+          const selected = applySelect(placeholder)
+          setResponse({ data: selected, error: null })
+          setIsPlaceholderData(true)
+          setStatus('success')
+        }
+      }
 
       initialFetchDoneRef.current = true
       void execute(lastVariablesRef.current)
-    }, [stableKey, execute])
+    }, [stableKey, execute, applySelect])
 
     useEffect(() => {
       const interval = optionsRef.current?.refetchInterval
       if (!interval) return
 
       const handler = setInterval(() => {
+        if (!visibleRef.current) return
         if (
           optionsRef.current?.refetchIntervalInBackground === false &&
-          typeof document !== 'undefined' &&
-          document.hidden
+          !IgniterCallerClientVisibilityManager.isDocumentVisible()
         ) {
           return
         }
@@ -318,6 +254,7 @@ export function createUseQuery<
       if (typeof window === 'undefined') return
 
       const handler = () => {
+        if (!visibleRef.current) return
         void execute(lastVariablesRef.current)
       }
       window.addEventListener('focus', handler)
@@ -332,6 +269,7 @@ export function createUseQuery<
       isFetching,
       isSuccess: status === 'success',
       isError: status === 'error',
+      isPlaceholderData,
       status,
       refetch,
       invalidate: invalidateQuery,
@@ -340,106 +278,174 @@ export function createUseQuery<
   }
 }
 
-export function createUseMutate<
+/**
+ * Creates a `useSuspenseQuery` hook for a specific method/path.
+ */
+export function createUseSuspenseQuery<
   TResponse,
-  TVariables extends {
-    params?: Record<string, string | number | boolean>
-    query?: IgniterCallerClientQuery
-    body?: unknown
-  },
->(
-  params: UseMutateParams<TResponse, TVariables>,
-): (
-  options?: IgniterCallerUseMutateOptions<TResponse, TVariables>,
-) => IgniterCallerUseMutateResult<TResponse, TVariables> {
-  const {
-    callerKey,
-    method,
-    path,
-    buildRequest,
-    getMergedConfig,
-    onError,
-  } = params
+  TVariables extends IgniterCallerClientRequestVariables = IgniterCallerClientRequestVariables,
+>(params: IgniterCallerClientCreateUseQueryParams) {
+  const { method, path, meta, context } = params
 
-  return (options) => {
-    const [status, setStatus] = useState<'loading' | 'error' | 'success'>(
-      'success',
+  return function useSuspenseQuery<TSelected = TResponse>(
+    options?: IgniterCallerClientUseSuspenseQueryOptions<
+      TResponse,
+      TSelected,
+      TVariables
+    >,
+  ): IgniterCallerClientUseSuspenseQueryResult<TSelected, TVariables> {
+    const key = context.queryManager.buildKey({
+      method,
+      path,
+      meta,
+      options: {
+        params: options?.params,
+        query: options?.query,
+        staleTime: options?.staleTime ?? meta?.staleTime,
+      },
+    })
+
+    const cached = context.cache.get<TResponse>(
+      key,
+      options?.staleTime ?? meta?.staleTime,
     )
+
+    if (cached === undefined) {
+      throw context.queryManager.execute<TResponse>({
+        method,
+        path,
+        meta,
+        options: {
+          params: options?.params,
+          query: options?.query,
+          headers: options?.headers,
+          cookies: options?.cookies,
+          staleTime: options?.staleTime ?? meta?.staleTime,
+        },
+      })
+    }
+
+    const data = (
+      options?.select ? options.select(cached) : (cached as unknown as TSelected)
+    ) as TSelected
+
+    return {
+      data,
+      error: null,
+      isFetching: false,
+      isSuccess: true,
+      isError: false,
+      status: 'success',
+      refetch: () => {
+        void context.queryManager.execute<TResponse>({
+          method,
+          path,
+          meta,
+          options: {
+            params: options?.params,
+            query: options?.query,
+            staleTime: 0,
+          },
+        })
+      },
+      invalidate: (next?: TSelected) => {
+        context.invalidate(
+          context.queryManager.buildPrefix(method, path),
+          next,
+        )
+      },
+    }
+  }
+}
+
+/**
+ * Parameters for creating a mutation hook.
+ */
+export interface IgniterCallerClientCreateUseMutationParams {
+  method: string
+  path: string
+  context: IgniterCallerClientContextValue
+}
+
+/**
+ * Creates a `useMutation` hook for a specific method/path.
+ */
+export function createUseMutation<
+  TResponse,
+  TVariables extends IgniterCallerClientRequestVariables = IgniterCallerClientRequestVariables,
+>(params: IgniterCallerClientCreateUseMutationParams) {
+  const { method, path, context } = params
+
+  return function useMutation<TContext = unknown>(
+    options?: IgniterCallerClientUseMutationOptions<
+      TResponse,
+      TVariables,
+      TContext
+    >,
+  ): IgniterCallerClientUseMutationResult<TResponse, TVariables> {
+    const optionsRef = useRef(options)
+    optionsRef.current = options
+
+    const [status, setStatus] = useState<
+      'idle' | 'loading' | 'error' | 'success'
+    >('idle')
     const [response, setResponse] = useState<{
       data: TResponse | null
       error: IgniterError | null
     }>({ data: null, error: null })
-    const [variables, setVariables] = useState<TVariables | undefined>(
-      undefined,
-    )
-
-    const optionsRef = useRef(options)
-    optionsRef.current = options
+    const [variables, setVariables] = useState<TVariables | undefined>(undefined)
     const lastVariablesRef = useRef<TVariables | undefined>(undefined)
+
+    const mutateAsync = useCallback(
+      async (nextVariables?: TVariables) => {
+        lastVariablesRef.current = nextVariables
+        setVariables(nextVariables)
+        setStatus('loading')
+
+        const result = await context.mutationManager.execute<
+          TResponse,
+          TVariables,
+          TContext
+        >(
+          {
+            method,
+            path,
+            variables: nextVariables,
+            options: {
+              params: optionsRef.current?.params,
+              query: optionsRef.current?.query,
+              headers: optionsRef.current?.headers,
+              cookies: optionsRef.current?.cookies,
+              body: optionsRef.current?.body,
+            },
+          },
+          optionsRef.current,
+        )
+
+        if (!result.ok) {
+          setResponse({ data: null, error: result.error })
+          setStatus('error')
+          context.onError?.(result.error)
+          return result
+        }
+
+        setResponse({ data: result.data, error: null })
+        setStatus('success')
+        return result
+      },
+      [context, method, path],
+    )
 
     const mutate = useCallback(
       async (nextVariables?: TVariables) => {
-        const mergedConfig = getMergedConfig()
-        const mergedInput = mergeMutateInput(
-          mergedConfig,
-          optionsRef.current as IgniterCallerClientRequestInput | undefined,
-          nextVariables as IgniterCallerClientRequestInput | undefined,
-        )
-
-        lastVariablesRef.current = nextVariables
-        setVariables(nextVariables)
-
-        setStatus('loading')
-        optionsRef.current?.onLoading?.(true)
-        mergedConfig.onMutationLoading?.(true)
-
         try {
-          const result = await buildRequest(method, path, mergedInput).execute()
-          optionsRef.current?.onRequest?.(result)
-          if (result.error) {
-            setResponse({ data: null, error: result.error })
-            setStatus('error')
-            optionsRef.current?.onError?.(result.error)
-            mergedConfig.onMutationError?.(result.error)
-            onError?.(result.error)
-          } else {
-            const data = (result.data ?? null) as TResponse | null
-            setResponse({ data, error: null })
-            setStatus('success')
-            optionsRef.current?.onSuccess?.(data as TResponse)
-            mergedConfig.onMutationSuccess?.(data)
-          }
-
-          optionsRef.current?.onSettled?.(
-            result.data ?? null,
-            result.error ?? null,
-          )
-          mergedConfig.onMutationSettled?.(
-            result.data ?? null,
-            result.error ?? null,
-          )
-
-          return result
-        } catch (error) {
-          const typedError = error as IgniterError
-          setResponse({ data: null, error: typedError })
-          setStatus('error')
-          optionsRef.current?.onError?.(typedError)
-          mergedConfig.onMutationError?.(typedError)
-          onError?.(typedError)
-          optionsRef.current?.onSettled?.(null, typedError)
-          mergedConfig.onMutationSettled?.(null, typedError)
-        } finally {
-          optionsRef.current?.onLoading?.(false)
-          mergedConfig.onMutationLoading?.(false)
+          return await mutateAsync(nextVariables)
+        } catch {
+          return undefined
         }
       },
-      [method, path, buildRequest, getMergedConfig, onError],
+      [mutateAsync],
     )
-
-    const retry = useCallback(() => {
-      void mutate(lastVariablesRef.current)
-    }, [mutate])
 
     return {
       data: response.data,
@@ -450,7 +456,15 @@ export function createUseMutate<
       isError: status === 'error',
       status,
       mutate,
-      retry,
+      mutateAsync,
+      reset: () => {
+        setStatus('idle')
+        setResponse({ data: null, error: null })
+        setVariables(undefined)
+      },
+      retry: () => {
+        void mutate(lastVariablesRef.current)
+      },
     }
   }
 }
